@@ -1,9 +1,11 @@
 [submodule "external/LineQuaaadrature"]
 	path = external/LineQuaaadrature
 	url = https://github.com/haiszhu/LineQuaaadrature
+	branch = rrq-pipeline16
 [submodule "external/QuatApproximation"]
 	path = external/QuatApproximation
 	url = https://github.com/haiszhu/QuatApproximation
+	branch = rrq-pipeline16
 [submodule "external/kdtree"]
 	path = external/kdtree
 	url = https://github.com/taiya/kdtree.git
