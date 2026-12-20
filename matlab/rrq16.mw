@@ -1,19 +1,27 @@
-@function [pot,info] = rrq16_apply_r64(ikernel,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv)
+@function [pot,info] = rrq16_apply_r64(ikernel,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv,zk)
 m = size(tx,2);
-nout = 1 + 2*(ikernel == 2 || ikernel == 4);
+nout = 1 + 2*(ikernel == 2 || ikernel == 4 || ikernel == 8 || ikernel == 9);
 if ikernel == 5, nout = 6; end
 self = double(self);
+if nargin == 13
+# FORTRAN rrq16_helm_apply_r64(int[1] ikernel, int[1] nout, int64_t[1] m, dcomplex[1] zk, double[3,m] tx, int[m] self, double[3,136] sx, double[3,136] snx, double[136] sw, double[3,136] rts, double[3,136] rps, dcomplex[136] sigma, double[3,3] r_vert, double[3,48] sxbd, double[3,48] sxbd_deriv, output dcomplex[nout,m] pot, output int[1] info);
+else
 # FORTRAN rrq16_apply_r64(int[1] ikernel, int[1] nout, int64_t[1] m, double[3,m] tx, int[m] self, double[3,136] sx, double[3,136] snx, double[136] sw, double[3,136] rts, double[3,136] rps, double[136] sigma, double[3,3] r_vert, double[3,48] sxbd, double[3,48] sxbd_deriv, output double[nout,m] pot, output int[1] info);
+end
 if nout == 1, pot = pot(:); end
 end
 
-@function [A,info] = rrq16_matrix_r64(ikernel,tx,self,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv)
+@function [A,info] = rrq16_matrix_r64(ikernel,tx,self,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,zk)
 m = size(tx,2);
-nout = 1 + 2*(ikernel == 2 || ikernel == 4);
+nout = 1 + 2*(ikernel == 2 || ikernel == 4 || ikernel == 8 || ikernel == 9);
 if ikernel == 5, nout = 6; end
 self = double(self);
 nrows = nout*m;
+if nargin == 12
+# FORTRAN rrq16_helm_matrix_r64(int[1] ikernel, int[1] nout, int64_t[1] m, dcomplex[1] zk, double[3,m] tx, int[m] self, double[3,136] sx, double[3,136] snx, double[136] sw, double[3,136] rts, double[3,136] rps, double[3,3] r_vert, double[3,48] sxbd, double[3,48] sxbd_deriv, output dcomplex[nrows,136] A, output int[1] info);
+else
 # FORTRAN rrq16_matrix_r64(int[1] ikernel, int[1] nout, int64_t[1] m, double[3,m] tx, int[m] self, double[3,136] sx, double[3,136] snx, double[136] sw, double[3,136] rts, double[3,136] rps, double[3,3] r_vert, double[3,48] sxbd, double[3,48] sxbd_deriv, output double[nrows,136] A, output int[1] info);
+end
 end
 
 @function [uv,weight,tgl,info] = rrq16_reference_r64()
@@ -29,16 +37,32 @@ end
 # FORTRAN lp16_lap3ddlp_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[3,n] snx, double[n] sw, double[n] sigma, output double[m] ud);
 end
 
+@function ud = lp16_helm3ddlp_direct_r64(m,tx,n,sx,snx,sw,zk,sigma)
+# FORTRAN lp16_helm3ddlp_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[3,n] snx, double[n] sw, dcomplex[1] zk, dcomplex[n] sigma, output dcomplex[m] ud);
+end
+
 @function us = lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma)
 # FORTRAN lp16_lap3dslp_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[n] sw, double[n] sigma, output double[m] us);
+end
+
+@function us = lp16_helm3dslp_direct_r64(m,tx,n,sx,sw,zk,sigma)
+# FORTRAN lp16_helm3dslp_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[n] sw, dcomplex[1] zk, dcomplex[n] sigma, output dcomplex[m] us);
 end
 
 @function gs = lp16_lap3dslpn_direct_r64(m,tx,n,sx,sw,sigma)
 # FORTRAN lp16_lap3dslpn_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[n] sw, double[n] sigma, output double[3,m] gs);
 end
 
+@function gs = lp16_helm3dslpn_direct_r64(m,tx,n,sx,sw,zk,sigma)
+# FORTRAN lp16_helm3dslpn_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[n] sw, dcomplex[1] zk, dcomplex[n] sigma, output dcomplex[3,m] gs);
+end
+
 @function gd = lp16_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma)
 # FORTRAN lp16_lap3ddlpn_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[3,n] snx, double[n] sw, double[n] sigma, output double[3,m] gd);
+end
+
+@function gd = lp16_helm3ddlpn_direct_r64(m,tx,n,sx,snx,sw,zk,sigma)
+# FORTRAN lp16_helm3ddlpn_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[3,n] snx, double[n] sw, dcomplex[1] zk, dcomplex[n] sigma, output dcomplex[3,m] gd);
 end
 
 @function hd = lp16_lap3ddlpnn_direct_r64(m,tx,n,sx,snx,sw,sigma)

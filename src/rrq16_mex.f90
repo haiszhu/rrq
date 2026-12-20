@@ -45,6 +45,46 @@ subroutine rrq16_matrix_r64(ikernel,nout,m,tx,self,sx,snx,sw,rts,rps,r_vert,sxbd
        A=A,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
 end subroutine
 
+subroutine rrq16_helm_apply_r64(ikernel,nout,m,zk,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv,pot,info)
+  use rrq16_mex_state
+  use rrq16_mod, only: apply => rrq16_apply_r64
+  implicit none
+  integer(int64), intent(in) :: m
+  integer, intent(in) :: ikernel,nout,self(m)
+  real(real64), intent(in) :: tx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136)
+  real(real64), intent(in) :: r_vert(3,3),sxbd(3,16,3),sxbd_deriv(3,16,3)
+  complex(real64), intent(in) :: zk,sigma(1,136)
+  complex(real64), intent(out) :: pot(nout,m)
+  integer, intent(out) :: info
+  real(real64) :: timeinfo(10)
+
+  info=-1
+  if (.not.ready) return
+  timeinfo=0
+  call apply(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,1,nout,ref,work_apply,timeinfo,info, &
+       zpars=[zk],zsigma=sigma,zpot=pot,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
+end subroutine
+
+subroutine rrq16_helm_matrix_r64(ikernel,nout,m,zk,tx,self,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,A,info)
+  use rrq16_mex_state
+  use rrq16_mod, only: matrix => rrq16_matrix_r64
+  implicit none
+  integer(int64), intent(in) :: m
+  integer, intent(in) :: ikernel,nout,self(m)
+  real(real64), intent(in) :: tx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136)
+  real(real64), intent(in) :: r_vert(3,3),sxbd(3,16,3),sxbd_deriv(3,16,3)
+  complex(real64), intent(in) :: zk
+  complex(real64), intent(out) :: A(nout*m,136)
+  integer, intent(out) :: info
+  real(real64) :: timeinfo(10)
+
+  info=-1
+  if (.not.ready) return
+  timeinfo=0
+  call matrix(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,1,nout,ref,work_matrix,timeinfo,info, &
+       zpars=[zk],zA=A,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
+end subroutine
+
 subroutine rrq16_reference_r64(uv,weight,tgl,info)
   use rrq16_mex_state
   use rrq16_mod, only: init => rrq16_reference_r64
@@ -63,7 +103,7 @@ end subroutine
 
 subroutine rrq16_candidate_r64(ikernel,sx,rts,rps,center,r2,info)
   use rrq16_mex_state
-  use rrq16_mod, only: RRQ16_LAP3DDLPN, RRQ16_LAP3DDLPNN
+  use rrq16_mod, only: RRQ16_LAP3DDLPN, RRQ16_LAP3DDLPNN, RRQ16_HELM3DDLPN
   use patchgeom16, only: pg16_bounds_r64, pg16_candidate_r64
   implicit none
   integer, intent(in) :: ikernel
@@ -93,7 +133,8 @@ subroutine rrq16_candidate_r64(ikernel,sx,rts,rps,center,r2,info)
   if (info/=0) return
   call pg16_candidate_r64(sx,w,center,r2,info,c(:,1),rad(1))
   if (info/=0) return
-  if (ikernel==RRQ16_LAP3DDLPN .or. ikernel==RRQ16_LAP3DDLPNN) r2=max(r2,2.00_real64**2*sum(w))
+  if (ikernel==RRQ16_LAP3DDLPN .or. ikernel==RRQ16_LAP3DDLPNN .or. ikernel==RRQ16_HELM3DDLPN) &
+      r2=max(r2,2.00_real64**2*sum(w))
 end subroutine
 
 subroutine lp16_lap3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
@@ -107,6 +148,18 @@ subroutine lp16_lap3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
   call f(m,tx,n,sx,snx,sw,sigma,ud)
 end subroutine
 
+subroutine lp16_helm3ddlp_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,ud)
+  use iso_fortran_env, only: real64, int64
+  use lp16_helm3d_mod, only: f => lp16_helm3ddlp_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
+  complex(real64), intent(in) :: zk,sigma(n)
+  complex(real64), intent(out) :: ud(m)
+
+  call f(m,tx,n,sx,snx,sw,zk,sigma,ud)
+end subroutine
+
 subroutine lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
   use iso_fortran_env, only: real64, int64
   use lp16_lap3d_mod, only: f => lp16_lap3dslp_direct_r64
@@ -116,6 +169,18 @@ subroutine lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
   real(real64), intent(out) :: us(m)
 
   call f(m,tx,n,sx,sw,sigma,us)
+end subroutine
+
+subroutine lp16_helm3dslp_direct_r64(m,tx,n,sx,sw,zk,sigma,us)
+  use iso_fortran_env, only: real64, int64
+  use lp16_helm3d_mod, only: f => lp16_helm3dslp_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n)
+  complex(real64), intent(in) :: zk,sigma(n)
+  complex(real64), intent(out) :: us(m)
+
+  call f(m,tx,n,sx,sw,zk,sigma,us)
 end subroutine
 
 subroutine lp16_lap3dslpn_direct_r64(m,tx,n,sx,sw,sigma,gs)
@@ -129,6 +194,18 @@ subroutine lp16_lap3dslpn_direct_r64(m,tx,n,sx,sw,sigma,gs)
   call f(m,tx,n,sx,sw,sigma,gs)
 end subroutine
 
+subroutine lp16_helm3dslpn_direct_r64(m,tx,n,sx,sw,zk,sigma,gs)
+  use iso_fortran_env, only: real64, int64
+  use lp16_helm3d_mod, only: f => lp16_helm3dslpn_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n)
+  complex(real64), intent(in) :: zk,sigma(n)
+  complex(real64), intent(out) :: gs(3,m)
+
+  call f(m,tx,n,sx,sw,zk,sigma,gs)
+end subroutine
+
 subroutine lp16_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma,gd)
   use iso_fortran_env, only: real64, int64
   use lp16_lap3d_mod, only: f => lp16_lap3ddlpn_direct_r64
@@ -138,6 +215,18 @@ subroutine lp16_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma,gd)
   real(real64), intent(out) :: gd(3,m)
 
   call f(m,tx,n,sx,snx,sw,sigma,gd)
+end subroutine
+
+subroutine lp16_helm3ddlpn_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,gd)
+  use iso_fortran_env, only: real64, int64
+  use lp16_helm3d_mod, only: f => lp16_helm3ddlpn_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
+  complex(real64), intent(in) :: zk,sigma(n)
+  complex(real64), intent(out) :: gd(3,m)
+
+  call f(m,tx,n,sx,snx,sw,zk,sigma,gd)
 end subroutine
 
 subroutine lp16_lap3ddlpnn_direct_r64(m,tx,n,sx,snx,sw,sigma,hd)

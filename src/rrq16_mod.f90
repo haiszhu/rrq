@@ -8,7 +8,8 @@ module rrq16_mod
   public :: rrq16_reference_r64, rrq16_apply_r64, rrq16_matrix_r64
 
   integer, parameter, public :: RRQ16_LAP3DDLP = 1, RRQ16_LAP3DSLPN = 2, RRQ16_LAP3DSLP = 3, RRQ16_LAP3DDLPN = 4
-  integer, parameter, public :: RRQ16_LAP3DDLPNN = 5
+  integer, parameter, public :: RRQ16_LAP3DDLPNN = 5, RRQ16_HELM3DDLP = 6, RRQ16_HELM3DSLP = 7
+  integer, parameter, public :: RRQ16_HELM3DSLPN = 8, RRQ16_HELM3DDLPN = 9
   integer, parameter :: hrow(6)=[1,1,1,2,2,3], hcol(6)=[1,2,3,2,3,3]
 
   integer(int64), parameter :: degree=15, nv=136, gl=16
@@ -63,10 +64,12 @@ module rrq16_mod
     integer(int64), allocatable :: ids(:)
     integer(int64) :: ptr(0:4)
     real(r64), allocatable :: rho(:)
+    complex(r64), allocatable :: zrho(:), zpotbuf(:)
     real(r64), allocatable :: txbuf(:,:), potbuf(:)
     real(r64), allocatable :: gradbuf(:,:)
     real(r64), allocatable :: hessbuf(:,:)
     real(r64), allocatable :: Kbuf(:), Abuf(:,:)
+    complex(r64), allocatable :: helm_rows(:)
     real(r64), allocatable :: edge(:,:,:), deriv(:,:,:)
     real(r64), allocatable :: md(:,:), lu(:,:,:), fm(:,:)
     real(r64), allocatable :: fit_rhs(:,:,:)
@@ -438,7 +441,15 @@ contains
     use lp16_lap3d_mod, only: lp16_lap3ddlp_direct_r64, lp16_lap3dslpn_direct_r64, lp16_lap3dslp_direct_r64, &
          lp16_lap3ddlpn_direct_r64, lp16_lap3ddlpnn_direct_r64
     use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64, lp16_lap3ddlp_closepanel_r64
+    use lp16_helm3d_mod, only: lp16_helm3ddlp_direct_r64, lp16_helm3dslp_direct_r64, &
+         lp16_helm3dslpn_direct_r64, lp16_helm3ddlpn_direct_r64
+    use lp16_helm3d_close_mod, only: lp16_helm3dsdlp_closepanel_r64, lp16_helm3ddlp_rmax_r64, &
+         lp16_helm3ddlp_split_apply_r64, lp16_helm3dslp_split_apply_r64, &
+         lp16_helm3dslpn_split_apply_r64, lp16_helm3dslpn_split_r64, &
+         lp16_helm3ddlpn_split_apply_r64, lp16_helm3ddlpn_split_r64
+    use qa16_arm_mod, only: qa16_arm_sme_available
     use qa16_lap3d_mod, only: qa16_lap3ddlp_build_matrix_r64, qa16_solid_harmonics_r64, &
+         qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, qa16_lap3ddlpn_edge_translate_r64, &
          qa16_lap3ddlp_build_edge_gradients_r64, qa16_lap3ddlp_pack_edge_basis_r64, qa16_lap3ddlp_fit_r64, &
          qa16_lap3ddlp_translate_edge_integrand_r64, qa16_lap3dslp_translate_edge_integrand_r64, &
          qa16_lap3dslpn_translate_edge_integrand_r64, qa16_lap3ddlpn_translate_edge_integrand_r64, &
@@ -475,11 +486,29 @@ contains
     real(r64), parameter :: offset_factor=1.25_r64, pi=acos(-1._r64)
     real(r64), parameter :: eps_max=0.15_r64, tail_max=0.010_r64, tol=1.e-14_r64
     integer, parameter :: cap=32
-    external :: dgemm, dgemv
+    integer(int64), parameter :: batch=256
+    integer, parameter :: qr_width=32, qr_modes=qr_width-1, dlpn_samples=256
+    real(r64), parameter :: qr_cutoff=1.25_r64
+    external :: dgemm, dgemv, zgemv, dgeqp3, dorgqr
 
     integer :: i, idx, k, l, p, e, b, h
-    integer(int64) :: j, id, capacity, nclose
-    logical :: slpn, slp, dlpn, dlpnn
+    integer(int64) :: j, id, capacity, nclose, close_batch
+    logical :: slpn, slp, dlpn, dlpnn, helm, helm_slp, helm_slpn, helm_dlpn
+    complex(r64) :: zk, zsigma_leaf(n)
+    complex(r64), pointer, contiguous :: zrows(:,:), zgrad(:,:)
+    real(r64), allocatable :: f0_weights(:,:,:), moments(:,:,:), chi(:,:,:), rows(:,:)
+    real(r64), pointer, contiguous :: packed(:,:), cm(:,:,:), wp(:,:,:), p7(:,:,:), modal(:,:,:)
+    real(r64) :: factor, normal(3,n), s45, s67, d45, d67
+    integer :: nrow, fit_cols, fit_start, nb
+
+    logical :: use_qr
+    integer :: nfit, npart, nphase, nc, phase_rows, qr_samples, qr_pivots(dlpn_samples)
+    real(r64) :: qr_tau(n), diameter
+    real(r64), pointer, contiguous :: fit(:,:,:)
+    real(r64), allocatable :: close_tx(:,:), phase(:,:), qr_basis(:,:), qr_left(:,:), qr_work(:)
+    complex(r64), allocatable :: smooth(:)
+    complex(r64) :: qr_weight(batch), qr_grad(batch,3)
+    complex(r64) :: dl_scalar(batch), dl_weight(batch), dl_grad(batch,3)
 
     integer :: npanel, ipanel, level, depth(maxpanel)
     integer :: cut_edge(maxpanel-1,maxpanel), branch(maxpanel-1,maxpanel)
@@ -488,7 +517,7 @@ contains
     real(r64) :: samples(n,9), child_jac(2,2), u(3), v(3), cross(3), area, orient
     real(r64), pointer, contiguous :: px(:,:), pnx(:,:), pw(:)
     real(r64), pointer, contiguous :: pts(:,:), pps(:,:), psigma(:,:)
-    real(r64), target :: sigma_leaf(1,nv)
+    real(r64), target :: sigma_leaf(nv,2)
     real(r64) :: sigma_tmp(nv)
 
     integer :: nmid, first_node, last_node
@@ -529,13 +558,24 @@ contains
 
     slpn=ikernel==RRQ16_LAP3DSLPN
     slp=ikernel==RRQ16_LAP3DSLP
-    dlpn=ikernel==RRQ16_LAP3DDLPN
+    helm_dlpn=ikernel==RRQ16_HELM3DDLPN
+    dlpn=ikernel==RRQ16_LAP3DDLPN.or.helm_dlpn
     dlpnn=ikernel==RRQ16_LAP3DDLPNN
-    if ((ikernel/=RRQ16_LAP3DDLP.and..not.slpn.and..not.slp.and..not.dlpn.and..not.dlpnn).or. &
-        nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn).or..not.present(sigma).or..not.present(pot)) then
-      info=-3
-      return
+    helm_slp=ikernel==RRQ16_HELM3DSLP
+    helm_slpn=ikernel==RRQ16_HELM3DSLPN
+    helm=ikernel==RRQ16_HELM3DDLP.or.helm_slp.or.helm_slpn.or.helm_dlpn
+    info=-3
+    if (helm) then
+      if (nin/=1.or.nout/=merge(3,1,helm_slpn.or.helm_dlpn).or.present(sigma).or.present(pot)) return
+      if (.not.present(zsigma).or..not.present(zpot).or..not.present(zpars)) return
+      if (size(zpars)==0) return
+      zk=zpars(1)
+      if (.not.ieee_is_finite(real(zk,r64)).or..not.ieee_is_finite(aimag(zk))) return
+    else
+      if (ikernel/=RRQ16_LAP3DDLP.and..not.slpn.and..not.slp.and..not.dlpn.and..not.dlpnn) return
+      if (nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn).or..not.present(sigma).or..not.present(pot)) return
     end if
+    info=0
 
     npanel=1
     depth(1)=0
@@ -635,7 +675,11 @@ contains
       info=0
     end if
 
-    pot=0
+    if (helm) then
+      zpot=0
+    else
+      pot=0
+    end if
     panels: do ipanel=1,npanel
 
     if (npanel==1) then
@@ -644,23 +688,33 @@ contains
       pw=>sw
       pts=>rts
       pps=>rps
-      psigma=>sigma
     else
       px=>work%har_sx(:,:,ipanel)
       pnx=>work%har_snx(:,:,ipanel)
       pw=>work%har_sw(:,ipanel)
       pts=>work%har_rts(:,:,ipanel)
       pps=>work%har_rps(:,:,ipanel)
+    end if
 
-      sigma_leaf=sigma
+    if (npanel==1.and..not.helm) then
+      psigma=>sigma
+    else
+      if (helm) then
+        sigma_leaf(:,1)=real(zsigma(1,:),r64)
+        sigma_leaf(:,2)=aimag(zsigma(1,:))
+      else
+        sigma_leaf(:,1)=sigma(1,:)
+      end if
       do level=1,depth(ipanel)
         e=cut_edge(level,ipanel)
         b=branch(level,ipanel)
-        sigma_tmp=sigma_leaf(1,ref%cycle_vr(:,e))
-        call dgemv('N',int(nv),int(nv),1._r64,ref%transfer(1,1,b),int(nv), &
-                   sigma_tmp,1,0._r64,sigma_leaf(1,:),1)
+        do component=1,merge(2,1,helm)
+          sigma_tmp=sigma_leaf(ref%cycle_vr(:,e),component)
+          call dgemv('N',n,n,1._r64,ref%transfer(1,1,b),n,sigma_tmp,1,0._r64,sigma_leaf(1,component),1)
+        end do
       end do
-      psigma=>sigma_leaf
+      psigma(1:1,1:n)=>sigma_leaf(:,1)
+      if (helm) zsigma_leaf=cmplx(sigma_leaf(:,1),sigma_leaf(:,2),r64)
     end if
 
     associate(sx=>px, snx=>pnx, sw=>pw, rts=>pts, rps=>pps, sigma=>psigma)
@@ -770,7 +824,9 @@ contains
       end do
 
       nclose=work%ptr(4)-work%ptr(2)
-      capacity=max(maxval(work%ptr(1:2)-work%ptr(0:1)),nclose)
+      close_batch=nclose
+      if (helm) close_batch=min(batch,nclose)
+      capacity=max(maxval(work%ptr(1:2)-work%ptr(0:1)),close_batch)
       if (capacity==0) cycle panels
       if (allocated(work%potbuf)) then
         if (size(work%potbuf,kind=int64)<capacity) deallocate(work%txbuf,work%potbuf)
@@ -784,7 +840,18 @@ contains
         end if
       end if
 
-      if (slpn.or.dlpn) then
+      if (helm) then
+        if (allocated(work%zpotbuf)) then
+          if (size(work%zpotbuf,kind=int64)<nout*capacity) deallocate(work%zpotbuf)
+        end if
+        if (.not.allocated(work%zpotbuf)) then
+          allocate(work%zpotbuf(nout*capacity),stat=info)
+          if (info/=0) return
+        end if
+        if (helm_slpn.or.helm_dlpn) zgrad(1:3,1:capacity)=>work%zpotbuf
+      end if
+
+      if ((slpn.or.dlpn).and..not.helm) then
         if (allocated(work%gradbuf)) then
           if (size(work%gradbuf,2,kind=int64)<capacity) deallocate(work%gradbuf)
         end if
@@ -805,8 +872,17 @@ contains
       end if
 
       if (work%ptr(2)/=0) then
+        ns=maxval(ref%mid(1:2)-ref%mid(0:1))
+        if (helm.and..not.allocated(work%zrho)) then
+          allocate(work%zrho(ns),stat=info)
+          if (info/=0) return
+        end if
+        if (helm) ns=2*ns
+        if (allocated(work%rho)) then
+          if (size(work%rho,kind=int64)<ns) deallocate(work%rho)
+        end if
         if (.not.allocated(work%rho)) then
-          allocate(work%rho(maxval(ref%mid(1:2)-ref%mid(0:1))),stat=info)
+          allocate(work%rho(ns),stat=info)
           if (info/=0) return
         end if
 
@@ -818,12 +894,42 @@ contains
           lo=ref%mid(l-1)+1
           hi=ref%mid(l)
           ns=hi-lo+1
-          call dgemv('N',int(ns),int(nv),1._r64,ref%mid_p(lo,1),size(ref%mid_p,1), &
-                     sigma(1,1),1,0._r64,work%rho,1)
-
           do j=1,nt
             work%txbuf(:,j)=tx(:,work%ids(first+j-1))
           end do
+          if (helm) then
+            call dgemm('N','N',int(ns),2,n,1._r64,ref%mid_p(lo,1),size(ref%mid_p,1), &
+                       sigma_leaf,n,0._r64,work%rho,int(ns))
+            work%zrho(:ns)=cmplx(work%rho(:ns),work%rho(ns+1:2*ns),r64)
+            if (helm_slpn.or.helm_dlpn) then
+              if (helm_dlpn) then
+                call lp16_helm3ddlpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                     work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,work%zrho(:ns),zgrad(:,:nt))
+              else
+                call lp16_helm3dslpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                     work%mid_sw(lo:hi),zk,work%zrho(:ns),zgrad(:,:nt))
+              end if
+              do j=1,nt
+                id=work%ids(first+j-1)
+                zpot(:,id)=zpot(:,id)+zgrad(:,j)
+              end do
+              cycle
+            end if
+            if (helm_slp) then
+              call lp16_helm3dslp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_sw(lo:hi),zk,work%zrho(:ns),work%zpotbuf(:nt))
+            else
+              call lp16_helm3ddlp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,work%zrho(:ns),work%zpotbuf(:nt))
+            end if
+            do j=1,nt
+              id=work%ids(first+j-1)
+              zpot(1,id)=zpot(1,id)+work%zpotbuf(j)
+            end do
+            cycle
+          end if
+          call dgemv('N',int(ns),int(nv),1._r64,ref%mid_p(lo,1),size(ref%mid_p,1), &
+                     sigma(1,1),1,0._r64,work%rho,1)
           if (dlpnn) then
             call lp16_lap3ddlpnn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
                  work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1:ns),work%hessbuf(:,:nt))
@@ -894,15 +1000,53 @@ contains
           return
         end if
       end if
-      if (allocated(work%at)) then
-        if (size(work%at,3,kind=int64)<nclose) deallocate(work%at,work%selfbuf)
+      if (allocated(work%selfbuf)) then
+        if (size(work%selfbuf,kind=int64)<close_batch) deallocate(work%selfbuf)
       end if
-      if (.not.allocated(work%at)) then
-        allocate(work%at(4,ncoeff,nclose),work%selfbuf(nclose),stat=info)
-        if (info/=0) then
-          if (allocated(work%at)) deallocate(work%at)
-          if (allocated(work%selfbuf)) deallocate(work%selfbuf)
-          return
+      if (.not.allocated(work%selfbuf)) then
+        allocate(work%selfbuf(close_batch),stat=info)
+        if (info/=0) return
+      end if
+      if (helm) then
+        if (.not.allocated(work%fit_rhs)) then
+          allocate(work%fit_rhs(n,n,4),stat=info)
+          if (info/=0) return
+        end if
+        fit_cols=merge(2*n,n,helm_slp)
+        if (helm_slpn) fit_cols=3*n
+        if (allocated(work%fit_map)) then
+          if (size(work%fit_map,2)<fit_cols) deallocate(work%fit_map)
+        end if
+        if (.not.allocated(work%fit_map)) then
+          allocate(work%fit_map(4*n,fit_cols),stat=info)
+          if (info/=0) return
+        end if
+        if (helm_slpn.and..not.allocated(work%slpn_work)) then
+          allocate(work%slpn_work(batch,n,9),stat=info)
+          if (info/=0) return
+        end if
+        nrow=merge(4,nout,helm_dlpn)*int(batch)
+        if (allocated(work%modal_rows)) then
+          if (size(work%modal_rows,1)<nrow) deallocate(work%modal_rows)
+        end if
+        if (.not.allocated(work%modal_rows)) then
+          allocate(work%modal_rows(nrow,n),stat=info)
+          if (info/=0) return
+        end if
+        if (allocated(work%helm_rows)) then
+          if (size(work%helm_rows,kind=int64)<nout*batch*nv) deallocate(work%helm_rows)
+        end if
+        if (.not.allocated(work%helm_rows)) then
+          allocate(work%helm_rows(nout*batch*nv),stat=info)
+          if (info/=0) return
+        end if
+      else
+        if (allocated(work%at)) then
+          if (size(work%at,3,kind=int64)<nclose) deallocate(work%at)
+        end if
+        if (.not.allocated(work%at)) then
+          allocate(work%at(4,ncoeff,nclose),stat=info)
+          if (info/=0) return
         end if
       end if
 
@@ -1011,11 +1155,6 @@ contains
 
       orientation=sign(1._r64,dot_product(frame(3:9:3),qhat))
       qhat=orientation*qhat
-      do j=1,nclose
-        id=work%ids(work%ptr(2)+j)
-        work%txbuf(:,j)=tx(:,id)
-        work%selfbuf(j)=self(id)
-      end do
 
       rot=reshape(frame(:9),[3,3])
       origin=frame(10:12)
@@ -1029,13 +1168,132 @@ contains
         end do
       end if
 
-      if (npanel>1) then
+      if (helm.or.npanel>1) then
         work%lu(:,:,1)=0
         do i=1,3
           work%lu(:,:,i+1)=work%md(i*n+1:(i+1)*n,:n)
         end do
         call quaternion_factor(n,work%lu,pivots,info)
         if (info/=0) return
+      end if
+      if (helm) then
+        use_qr=qa16_arm_sme_available()==0
+        if (use_qr) then
+          allocate(close_tx(3,nclose),stat=info)
+          if (info/=0) return
+          do j=1,nclose
+            close_tx(:,j)=tx(:,work%ids(work%ptr(2)+j))
+          end do
+          use_qr=abs(zk)*lp16_helm3ddlp_rmax_r64(nclose,close_tx,sx)<=qr_cutoff
+          if (.not.use_qr) deallocate(close_tx)
+        end if
+
+        if (use_qr) then
+          nc=int(nclose)
+          phase_rows=merge(4*nc,nc,helm_dlpn)
+          nphase=merge(phase_rows,2*phase_rows,aimag(zk)==0._r64)
+          qr_samples=merge(dlpn_samples,64,helm_dlpn)
+          allocate(phase(nphase,n),smooth(nout*nc),qr_basis(n,qr_samples),qr_left(nphase,qr_modes), &
+                   qr_work(n*qr_samples),stat=info)
+          if (info/=0) return
+          if (helm_dlpn) then
+            call lp16_helm3ddlpn_split_apply_r64(nclose,close_tx,sx,snx,sw,zk,zsigma_leaf,phase,smooth)
+          else if (helm_slpn) then
+            call lp16_helm3dslpn_split_apply_r64(nclose,close_tx,sx,sw,zk,zsigma_leaf,phase,smooth)
+          else if (helm_slp) then
+            call lp16_helm3dslp_split_apply_r64(nclose,close_tx,sx,sw,zk,zsigma_leaf,phase,smooth)
+          else
+            call lp16_helm3ddlp_split_apply_r64(nclose,close_tx,sx,snx,sw,zk,zsigma_leaf,phase,smooth)
+          end if
+          deallocate(close_tx)
+          if (helm_dlpn) then
+            diameter=maxval(norm2(vertex-cshift(vertex,1,dim=2),dim=1))
+            do i=1,qr_samples
+              idx=1+mod(i-1,nphase/nc)*nc+int((i-0.5_r64)*nc/qr_samples)
+              qr_basis(:,i)=phase(idx,:)
+              if (mod(i-1,4)/=0) qr_basis(:,i)=(diameter/256._r64)*qr_basis(:,i)
+            end do
+          else
+            do i=1,qr_samples
+              idx=1+int((i-0.5_r64)*nphase/qr_samples)
+              qr_basis(:,i)=phase(idx,:)
+            end do
+          end if
+          qr_pivots=0
+          call dgeqp3(n,qr_samples,qr_basis,n,qr_pivots,qr_tau,qr_work,size(qr_work),info)
+          if (info/=0) return
+          call dorgqr(n,qr_modes,qr_modes,qr_basis,n,qr_tau,qr_work,size(qr_work),info)
+          if (info/=0) return
+          call dgemm('N','N',nphase,qr_modes,n,1._r64,phase,nphase,qr_basis,n,0._r64,qr_left,nphase)
+          deallocate(phase,qr_work)
+
+          npart=merge(2,1,any(sigma_leaf(:,2)/=0._r64))
+          nfit=qr_width*npart
+          fit(1:nfit,1:n,1:4)=>work%fit_rhs
+          fit=0
+          do component=1,npart
+            idx=1+(component-1)*qr_width
+            fit(idx,:,1)=sigma_leaf(:,component)
+            do i=1,n
+              fit(idx+1:idx+qr_modes,i,1)=sigma_leaf(i,component)*qr_basis(i,:qr_modes)
+            end do
+          end do
+          deallocate(qr_basis)
+        else
+          nfit=n
+          fit=>work%fit_rhs
+          fit(:,:,1)=transpose(ref%koorn_v)
+          fit(:,:,2:4)=0
+        end if
+        if (helm_slp.or.helm_slpn) then
+          call dgemm('N','N',3,n,3,orientation,rot,3,snx,3,0._r64,normal,3)
+          do i=1,3
+            do k=1,n
+              fit(:,k,i+1)=normal(i,k)*fit(:,k,1)
+            end do
+          end do
+          fit(:,:,1)=0
+        end if
+        call quaternion_solve(n,nfit,work%lu,pivots,fit)
+        if (helm_slpn) then
+          cm(1:n,1:nfit,1:7)=>work%fit_map
+          do i=1,nfit
+            idx=i
+            if (.not.use_qr) idx=ref%koorn_order(i)
+            associate(coef=>fit(idx,:,:))
+              cm(:,i,1)=coef(:,1)+coef(:,2)
+              cm(:,i,2)=coef(:,3)+coef(:,4)
+              cm(:,i,3)=coef(:,2)-coef(:,1)
+              cm(:,i,4)=coef(:,2)+coef(:,3)
+              cm(:,i,5)=coef(:,2)-coef(:,3)
+              cm(:,i,6)=coef(:,1)-coef(:,4)
+              cm(:,i,7)=coef(:,1)+coef(:,4)
+            end associate
+          end do
+        else
+          do i=1,4
+            if ((helm_slp.or.helm_dlpn).and..not.use_qr) then
+              fit_start=(i-1)*n+1
+              do k=1,n
+                work%fit_map(fit_start:fit_start+n-1,k)=fit(ref%koorn_order(k),:,i)
+              end do
+            else
+              work%fit_map((i-1)*n+1:i*n,:nfit)=transpose(fit(:,:,i))
+            end if
+          end do
+        end if
+        if (helm_slp) then
+          do i=1,4
+            fit_start=(i-1)*n+1
+            call dgemm('T','T',nfit,n,n,-1._r64,work%fit_map(fit_start,1),4*n,work%fm,n, &
+                       0._r64,fit(:,:,i),nfit)
+          end do
+          call quaternion_solve(n,nfit,work%lu,pivots,fit)
+          do i=1,4
+            work%fit_map((i-1)*n+1:i*n,nfit+1:2*nfit)=transpose(fit(:,:,i))
+          end do
+        end if
+      else if (npanel>1) then
         if (slpn.or.slp) then
           single(1,:,:)=density
         else
@@ -1114,6 +1372,14 @@ contains
         end do
       end if
 
+    close_batches: do first=work%ptr(2)+1,work%ptr(4),close_batch
+      nclose=min(close_batch,work%ptr(4)-first+1)
+      do j=1,nclose
+        id=work%ids(first+j-1)
+        work%txbuf(:,j)=tx(:,id)
+        work%selfbuf(j)=self(id)
+      end do
+
       allocate(rfc(3,nclose),troot(3,nclose),swap(3,nclose), &
                w1(g,3,nclose),w3(g,3,nclose),w5(g,3,nclose),weff1(g,3,nclose), &
                weff3(g,3,nclose),weff5(g,3,nclose),omega(nclose),txt(3,nclose),stat=info)
@@ -1157,6 +1423,239 @@ contains
         if (info/=0) return
       end if
       txt=alpha*matmul(rot,work%txbuf(:,:nclose)-spread(origin,2,nclose))
+
+      if (helm) then
+        nt=nclose
+        nrow=merge(4,1,helm_dlpn)*int(nt)
+        allocate(moments(nrow,n,4),stat=info)
+        if (info/=0) return
+        if (need_f0.and..not.helm_dlpn) then
+          allocate(f0_weights(nbd,3,nt),stat=info)
+          if (info/=0) return
+          f0_weights=0
+          do j=1,nt
+            do e=1,3
+              if (.not.swap(e,j)) cycle
+              h=(e-1)*g
+              w3(:,e,j)=w1(:,e,j)
+              zroot=troot(e,j)
+              rz=0
+              tz=0
+              moment=0
+              do k=1,g
+                dr=work%local_edge(:,h+k)-txt(:,j)
+                r2=sum(dr*dr)
+                delta=zroot-ref%tgl(k)
+                q=real(delta,r64)**2+aimag(zroot)**2
+                ell(k)=lambda(k)*conjg(delta)/q
+                rz=rz+ell(k)*dr
+                tz=tz+ell(k)*work%local_deriv(:,h+k)
+                moment=moment+ell(k)*(r2/q)
+              end do
+              scale=1/sum(ell)
+              ell=ell*scale
+              rz=rz*scale
+              tz=tz*scale
+              hz=moment*scale
+              moment=correction(1,e,j)/(hz*sqrt(hz))
+              projection=rz*(sum(rz*tz)*moment/aimag(zroot))
+
+              do component=1,3
+                f0_weights(h+1:h+g,component,j)=aimag(ell*projection(component))
+              end do
+            end do
+          end do
+        end if
+        if (helm_dlpn) then
+          call qa16_lap3ddlpn_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+               work%edge_basis,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
+               reshape(w5,[nbd,int(nt)]),omega,matmul(rot,gradomega)/alpha,moments(:3*nt,:,:), &
+               ssq_id=ssq_id,ssq_weights=ssq_weights,ssq_linear=ssq_linear,scalar_moments=moments(3*nt+1:,:,:))
+          deallocate(gradomega,ssq_id,ssq_weights,ssq_linear)
+        else if (helm_slp) then
+          allocate(chi(nt,n,4),stat=info)
+          if (info/=0) return
+          call qa16_lap3dslp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+               work%edge_basis,work%edge_values,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
+               omega,moments,chi,f0_weights)
+        else
+          call qa16_lap3ddlp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv,work%edge_basis, &
+               reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]),omega,moments,f0_weights)
+        end if
+        if (allocated(f0_weights)) deallocate(f0_weights)
+
+        if (helm_dlpn) then
+          factor=-orientation*alpha/(4*pi)
+          call dgemm('N','N',nrow,nfit,4*n,factor,moments,nrow,work%fit_map,4*n,0._r64,work%modal_rows,nrow)
+          modal(1:nt,1:4,1:nfit)=>work%modal_rows
+          modal(:,4,:)=modal(:,4,:)/alpha
+        else if (helm_slpn) then
+          factor=1._r64/(4*pi)
+          nrow=3*int(nt)
+          nb=int(nt)
+          wp(1:nb,1:n,1:2)=>work%slpn_work(:,:,1:2)
+          p7(1:nb,1:nfit,1:7)=>work%slpn_work(:,:,3:9)
+          modal(1:nb,1:3,1:nfit)=>work%modal_rows
+
+          wp(:,:,1)=moments(:,:,1)-moments(:,:,2)
+          wp(:,:,2)=moments(:,:,1)+moments(:,:,2)
+          call dgemm('N','N',nb,nfit,n,factor,wp(:,:,1),nb,cm(:,:,1),n,0._r64,p7(:,:,1),nb)
+          call dgemm('N','N',nb,nfit,n,factor,wp(:,:,2),nb,cm(:,:,2),n,0._r64,p7(:,:,2),nb)
+          wp(:,:,1)=moments(:,:,3)+moments(:,:,4)
+          call dgemm('N','N',nb,nfit,n,factor,wp(:,:,1),nb,cm(:,:,3),n,0._r64,p7(:,:,3),nb)
+
+          wp(:,:,1)=moments(:,:,2)+moments(:,:,4)
+          wp(:,:,2)=moments(:,:,2)-moments(:,:,4)
+          call dgemm('N','N',nb,nfit,n,-0.5_r64*factor,wp(:,:,1),nb,cm(:,:,4),n,0._r64,p7(:,:,4),nb)
+          call dgemm('N','N',nb,nfit,n,-0.5_r64*factor,wp(:,:,2),nb,cm(:,:,5),n,0._r64,p7(:,:,5),nb)
+          wp(:,:,1)=moments(:,:,1)-moments(:,:,3)
+          wp(:,:,2)=moments(:,:,1)+moments(:,:,3)
+          call dgemm('N','N',nb,nfit,n,0.5_r64*factor,wp(:,:,1),nb,cm(:,:,6),n,0._r64,p7(:,:,6),nb)
+          call dgemm('N','N',nb,nfit,n,0.5_r64*factor,wp(:,:,2),nb,cm(:,:,7),n,0._r64,p7(:,:,7),nb)
+
+          do i=1,nfit
+            do j=1,nt
+              s45=p7(j,i,4)+p7(j,i,5)
+              s67=p7(j,i,6)+p7(j,i,7)
+              d45=p7(j,i,4)-p7(j,i,5)
+              d67=p7(j,i,6)-p7(j,i,7)
+              modal(j,1,i)=p7(j,i,1)-(s45+s67)
+              modal(j,2,i)=p7(j,i,2)+(d45+d67)
+              modal(j,3,i)=p7(j,i,3)+(d45-d67)
+            end do
+          end do
+        else if (helm_slp) then
+          factor=1._r64/(4*pi*alpha)
+          call dgemm('N','N',nrow,nfit,4*n,factor,chi,nrow,work%fit_map,4*n,0._r64, &
+                     work%modal_rows,size(work%modal_rows,1))
+          call dgemm('N','N',nrow,nfit,4*n,factor,moments,nrow,work%fit_map(1,nfit+1),4*n,1._r64, &
+                     work%modal_rows,size(work%modal_rows,1))
+          deallocate(chi)
+        else
+          factor=-1._r64/(4*pi)
+          if (use_qr) factor=factor*orientation
+          call dgemm('N','N',nrow,nfit,4*n,factor,moments,nrow,work%fit_map,4*n,0._r64, &
+                     work%modal_rows,size(work%modal_rows,1))
+        end if
+        deallocate(moments)
+
+        if (use_qr.and.(helm_slpn.or.helm_dlpn)) then
+          lo=first-work%ptr(2)
+          hi=lo+nt-1
+          if (npart==1) then
+            qr_grad(:nt,:)=modal(:,1:3,1)
+          else
+            qr_grad(:nt,:)=cmplx(modal(:,1:3,1),modal(:,1:3,qr_width+1),r64)
+          end if
+          if (helm_dlpn) dl_grad(:nt,:)=0
+          do i=1,qr_modes
+            if (nphase==phase_rows) then
+              qr_weight(:nt)=qr_left(lo:hi,i)
+            else
+              qr_weight(:nt)=cmplx(qr_left(lo:hi,i),qr_left(phase_rows+lo:phase_rows+hi,i),r64)
+            end if
+            if (helm_dlpn) then
+              if (npart==1) then
+                dl_scalar(:nt)=modal(:,4,i+1)
+              else
+                dl_scalar(:nt)=cmplx(modal(:,4,i+1),modal(:,4,qr_width+i+1),r64)
+              end if
+              do component=1,3
+                idx=component*nc
+                if (nphase==phase_rows) then
+                  dl_weight(:nt)=qr_left(idx+lo:idx+hi,i)
+                else
+                  dl_weight(:nt)=cmplx(qr_left(idx+lo:idx+hi,i), &
+                                      qr_left(phase_rows+idx+lo:phase_rows+idx+hi,i),r64)
+                end if
+                dl_grad(:nt,component)=dl_grad(:nt,component)+dl_weight(:nt)*dl_scalar(:nt)
+              end do
+            end if
+            do component=1,3
+              if (npart==1) then
+                qr_grad(:nt,component)=qr_grad(:nt,component)+qr_weight(:nt)*modal(:,component,i+1)
+              else
+                qr_grad(:nt,component)=qr_grad(:nt,component)+qr_weight(:nt)* &
+                     cmplx(modal(:,component,i+1),modal(:,component,qr_width+i+1),r64)
+              end if
+            end do
+          end do
+          do component=1,3
+            idx=(component-1)*nc
+            zgrad(component,:nt)=rot(1,component)*qr_grad(:nt,1)+rot(2,component)*qr_grad(:nt,2)+ &
+                                 rot(3,component)*qr_grad(:nt,3)
+            if (helm_dlpn) zgrad(component,:nt)=zgrad(component,:nt)+dl_grad(:nt,component)
+            zgrad(component,:nt)=zgrad(component,:nt)+smooth(idx+lo:idx+hi)
+          end do
+        else if (use_qr) then
+          lo=first-work%ptr(2)
+          hi=lo+nt-1
+          work%zpotbuf(:nt)=smooth(lo:hi)+work%modal_rows(:nt,1)
+          if (npart==2) work%zpotbuf(:nt)=work%zpotbuf(:nt)+cmplx(0._r64,work%modal_rows(:nt,qr_width+1),r64)
+          do i=1,qr_modes
+            if (nphase==nc) then
+              qr_weight(:nt)=qr_left(lo:hi,i)
+            else
+              qr_weight(:nt)=cmplx(qr_left(lo:hi,i),qr_left(nc+lo:nc+hi,i),r64)
+            end if
+            if (npart==1) then
+              work%zpotbuf(:nt)=work%zpotbuf(:nt)+qr_weight(:nt)*work%modal_rows(:nt,i+1)
+            else
+              work%zpotbuf(:nt)=work%zpotbuf(:nt)+qr_weight(:nt)* &
+                   cmplx(work%modal_rows(:nt,i+1),work%modal_rows(:nt,qr_width+i+1),r64)
+            end if
+          end do
+        else
+          allocate(rows(nrow,n),stat=info)
+          if (info/=0) return
+          zrows(1:nout*nt,1:n)=>work%helm_rows
+          if (helm_slp.or.helm_slpn.or.helm_dlpn) then
+            if (helm_slpn.or.helm_dlpn) then
+              packed(1:nrow,1:n)=>work%modal_rows
+              call dgemm('N','N',nrow,72,72,1._r64,packed,nrow,ref%koorn_u_even,72,0._r64,rows,nrow)
+              call dgemm('N','N',nrow,64,64,1._r64,packed(:,73:n),nrow,ref%koorn_u_odd,64,0._r64,rows(1,73),nrow)
+            else
+              call dgemm('N','N',nrow,72,72,1._r64,work%modal_rows,size(work%modal_rows,1), &
+                         ref%koorn_u_even,72,0._r64,rows,nrow)
+              call dgemm('N','N',nrow,64,64,1._r64,work%modal_rows(1,73),size(work%modal_rows,1), &
+                         ref%koorn_u_odd,64,0._r64,rows(1,73),nrow)
+              packed(1:nrow,1:n)=>work%modal_rows
+            end if
+            do col=1,64
+              packed(:,ref%koorn_pair_a(col))=rows(:,col)+rows(:,72+col)
+              packed(:,ref%koorn_pair_b(col))=rows(:,col)-rows(:,72+col)
+            end do
+            do col=65,72
+              packed(:,ref%koorn_pair_a(col))=rows(:,col)
+            end do
+            if (helm_dlpn) then
+              nrow=nout*int(nt)
+              call lp16_helm3ddlpn_split_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,rot,packed,zrows)
+            else if (helm_slpn) then
+              call lp16_helm3dslpn_split_r64(nt,work%txbuf(:,:nt),sx,sw,zk,rot,packed,zrows)
+            else
+              call lp16_helm3dsdlp_closepanel_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,alaps=packed,as=zrows)
+            end if
+          else
+            call dgemm('N','N',nrow,n,n,1._r64,work%modal_rows,size(work%modal_rows,1),ref%koorn_u,n,0._r64,rows,nrow)
+            if (orientation<0) rows=-rows
+            call lp16_helm3dsdlp_closepanel_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,alapd=rows,ad=zrows)
+          end if
+          call zgemv('N',nrow,n,(1._r64,0._r64),zrows,nrow,zsigma_leaf,1,(0._r64,0._r64),work%zpotbuf,1)
+          deallocate(rows)
+        end if
+
+        do j=1,nt
+          id=work%ids(first+j-1)
+          if (helm_slpn.or.helm_dlpn) then
+            zpot(:,id)=zpot(:,id)+zgrad(:,j)
+          else
+            zpot(1,id)=zpot(1,id)+work%zpotbuf(j)
+          end if
+        end do
+        deallocate(rfc,troot,swap,w1,w3,w5,weff1,weff3,weff5,omega,txt,correction)
+        cycle close_batches
+      end if
 
       if (need_f0.and..not.(dlpn.or.dlpnn)) then
         allocate(f0(nbd,merge(4,3,slpn),nclose),stat=info)
@@ -1301,7 +1800,7 @@ contains
       end if
 
       do j=1,nclose
-        id=work%ids(work%ptr(2)+j)
+        id=work%ids(first+j-1)
         if (dlpnn) then
           pot(:,id)=pot(:,id)+orientation*work%hessbuf(:,j)
         else if (dlpn) then
@@ -1314,6 +1813,8 @@ contains
           pot(1,id)=pot(1,id)+orientation*work%potbuf(j)
         end if
       end do
+    end do close_batches
+    if (allocated(qr_left)) deallocate(qr_left,smooth)
 
     end associate
     end do panels
@@ -1329,6 +1830,10 @@ contains
          lp16_lap3dslp_paired_matrix_r64, lp16_lap3ddlpn_paired_matrix_r64, &
          lp16_lap3ddlpnn_paired_matrix_r64
     use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64
+    use lp16_helm3d_mod, only: lp16_helm3ddlp_paired_matrix_r64, lp16_helm3dslp_paired_matrix_r64, &
+         lp16_helm3dslpn_paired_matrix_r64, lp16_helm3ddlpn_paired_matrix_r64
+    use lp16_helm3d_close_mod, only: lp16_helm3dsdlp_closepanel_r64, lp16_helm3dslpn_split_r64, &
+         lp16_helm3ddlpn_split_r64
     use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, &
          qa16_lap3ddlpn_edge_translate_r64, qa16_lap3ddlpnn_edge_translate_r64
     use quaternion_lu_mod, only: quaternion_factor, quaternion_solve
@@ -1362,7 +1867,9 @@ contains
 
     integer :: i, idx, k, l, p, e, b, h
     integer(int64) :: j, id, nclose
-    logical :: slpn, slp, dlpn, dlpnn
+    logical :: slpn, slp, dlpn, dlpnn, helm, helm_dlpn
+    complex(r64) :: zk
+    complex(r64), pointer, contiguous :: zrows(:,:)
 
     integer :: npanel, ipanel, level, depth(maxpanel)
     integer :: cut_edge(maxpanel-1,maxpanel), branch(maxpanel-1,maxpanel)
@@ -1376,7 +1883,7 @@ contains
     real(r64) :: rt(3), rp(3), jac, d(3)
     integer(int64) :: it, ib, counts(4), cursor(4)
     integer(int64) :: first, nt, lo, hi, ns, icol
-    integer :: odd_start, nrow, row
+    integer :: odd_start, nrow, row, mid_components
 
     logical :: have_edge, have_deriv
     integer :: nodes, add_from, pivots(n), fit_cols, fit_start
@@ -1405,16 +1912,24 @@ contains
     integer :: col, col_a, col_b
     real(r64) :: local(3,3), physical(3,3), values(6), vector(3), even(3), odd(3)
 
-    slpn=ikernel==RRQ16_LAP3DSLPN
-    slp=ikernel==RRQ16_LAP3DSLP
-    dlpn=ikernel==RRQ16_LAP3DDLPN
+    slpn=ikernel==RRQ16_LAP3DSLPN.or.ikernel==RRQ16_HELM3DSLPN
+    slp=ikernel==RRQ16_LAP3DSLP.or.ikernel==RRQ16_HELM3DSLP
+    helm_dlpn=ikernel==RRQ16_HELM3DDLPN
+    dlpn=ikernel==RRQ16_LAP3DDLPN.or.helm_dlpn
     dlpnn=ikernel==RRQ16_LAP3DDLPNN
-    if ((ikernel/=RRQ16_LAP3DDLP.and..not.slpn.and..not.slp.and..not.dlpn.and..not.dlpnn).or. &
-        nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn).or. &
-        .not.present(A).or.present(zA)) then
-      info=-3
-      return
+    helm=ikernel==RRQ16_HELM3DDLP.or.ikernel==RRQ16_HELM3DSLP.or.ikernel==RRQ16_HELM3DSLPN.or.helm_dlpn
+    info=-3
+    if (helm) then
+      if (nin/=1.or.nout/=merge(3,1,slpn.or.dlpn).or.present(A).or..not.present(zA).or..not.present(zpars)) return
+      if (size(zpars)==0) return
+      zk=zpars(1)
+      if (.not.ieee_is_finite(real(zk,r64)).or..not.ieee_is_finite(aimag(zk))) return
+    else
+      if (ikernel/=RRQ16_LAP3DDLP.and..not.slpn.and..not.slp.and..not.dlpn.and..not.dlpnn) return
+      if (nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn).or..not.present(A).or.present(zA)) return
     end if
+    info=0
+    mid_components=merge(2*nout,nout,helm)
 
     npanel=1
     depth(1)=0
@@ -1515,14 +2030,18 @@ contains
     end if
 
     if (allocated(work%modal_rows)) then
-      if (size(work%modal_rows,1)<nout*batch) deallocate(work%modal_rows)
+      if (size(work%modal_rows,1)<mid_components*batch) deallocate(work%modal_rows)
     end if
     if (.not.allocated(work%modal_rows)) then
-      allocate(work%modal_rows(nout*batch,nv),stat=info)
+      allocate(work%modal_rows(mid_components*batch,nv),stat=info)
       if (info/=0) return
     end if
     if (npanel>1) then
-      A=0
+      if (helm) then
+        zA=0
+      else
+        A=0
+      end if
       if (.not.allocated(work%har_P)) then
         allocate(work%har_P(nv,nv),stat=info)
         if (info/=0) return
@@ -1677,10 +2196,11 @@ contains
           end if
         end if
         if (allocated(work%Kbuf)) then
-          if (size(work%Abuf,1)<nout*batch) deallocate(work%Kbuf,work%Abuf)
+          if (size(work%Abuf,1)<mid_components*batch) deallocate(work%Kbuf,work%Abuf)
         end if
         if (.not.allocated(work%Kbuf)) then
-          allocate(work%Kbuf(nout*batch*maxval(ref%mid(1:2)-ref%mid(0:1))),work%Abuf(nout*batch,nv),stat=info)
+          allocate(work%Kbuf(mid_components*batch*maxval(ref%mid(1:2)-ref%mid(0:1))), &
+                   work%Abuf(mid_components*batch,nv),stat=info)
           if (info/=0) then
             if (allocated(work%Kbuf)) deallocate(work%Kbuf)
             if (allocated(work%Abuf)) deallocate(work%Abuf)
@@ -1698,8 +2218,22 @@ contains
               work%txbuf(:,j)=tx(:,work%ids(first+j-1))
             end do
 
-            nrow=nout*int(nt)
-            if (dlpnn) then
+            nrow=mid_components*int(nt)
+            if (helm_dlpn) then
+              call lp16_helm3ddlpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l), &
+                   ref%neven(l),ref%nodd(l),work%Kbuf)
+            else if (helm.and.slpn) then
+              call lp16_helm3dslpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+                   work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
+            else if (helm.and.slp) then
+              call lp16_helm3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+                   work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
+            else if (helm) then
+              call lp16_helm3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l), &
+                   ref%neven(l),ref%nodd(l),work%Kbuf)
+            else if (dlpnn) then
               call lp16_lap3ddlpnn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
@@ -1723,7 +2257,7 @@ contains
             call dgemm('N','N',nrow,ref%nodd(0),ref%nodd(l),1._r64,work%Kbuf(1+nrow*ref%neven(l)),nrow, &
                        ref%mid_p_odd(1,1,l),size(ref%mid_p_odd,1),0._r64,work%Abuf(1,odd_start),size(work%Abuf,1))
 
-            if (npanel>1) then
+            if (npanel>1.or.helm) then
               do icol=1,ref%nodd(0)
                 work%modal_rows(:nrow,ref%pair_a(icol,0))=work%Abuf(:nrow,icol)+work%Abuf(:nrow,odd_start+icol-1)
                 work%modal_rows(:nrow,ref%pair_b(icol,0))=work%Abuf(:nrow,icol)-work%Abuf(:nrow,odd_start+icol-1)
@@ -1731,8 +2265,38 @@ contains
               do icol=ref%nodd(0)+1,ref%neven(0)
                 work%modal_rows(:nrow,ref%pair_a(icol,0))=work%Abuf(:nrow,icol)
               end do
-              call dgemm('N','N',nrow,int(nv),int(nv),1._r64,work%modal_rows,size(work%modal_rows,1), &
-                         work%har_P,int(nv),0._r64,work%Abuf,size(work%Abuf,1))
+              if (npanel>1) then
+                call dgemm('N','N',nrow,int(nv),int(nv),1._r64,work%modal_rows,size(work%modal_rows,1), &
+                           work%har_P,int(nv),0._r64,work%Abuf,size(work%Abuf,1))
+              end if
+              if (helm.and.(slpn.or.dlpn)) then
+                do icol=1,nv
+                  do j=1,nt
+                    id=3*(work%ids(first+j-1)-1)
+                    row=6*(int(j)-1)
+                    if (npanel>1) then
+                      zA(id+1:id+3,icol)=zA(id+1:id+3,icol)+cmplx(work%Abuf(row+1:row+5:2,icol), &
+                           work%Abuf(row+2:row+6:2,icol),r64)
+                    else
+                      zA(id+1:id+3,icol)=cmplx(work%modal_rows(row+1:row+5:2,icol), &
+                           work%modal_rows(row+2:row+6:2,icol),r64)
+                    end if
+                  end do
+                end do
+                cycle
+              else if (helm) then
+                do icol=1,nv
+                  do j=1,nt
+                    id=work%ids(first+j-1)
+                    if (npanel>1) then
+                      zA(id,icol)=zA(id,icol)+cmplx(work%Abuf(2*j-1,icol),work%Abuf(2*j,icol),r64)
+                    else
+                      zA(id,icol)=cmplx(work%modal_rows(2*j-1,icol),work%modal_rows(2*j,icol),r64)
+                    end if
+                  end do
+                end do
+                cycle
+              end if
               do icol=1,nv
                 do j=1,nt
                   id=nout*(work%ids(first+j-1)-1)
@@ -1929,6 +2493,13 @@ contains
         end do
       end if
 
+      if (helm.and.allocated(work%helm_rows)) then
+        if (size(work%helm_rows,kind=int64)<nout*batch*nv) deallocate(work%helm_rows)
+      end if
+      if (helm.and..not.allocated(work%helm_rows)) then
+        allocate(work%helm_rows(nout*batch*nv),stat=info)
+        if (info/=0) return
+      end if
       rot=reshape(frame(:9),[3,3])
       origin=frame(10:12)
       alpha=frame(13)
@@ -1987,6 +2558,7 @@ contains
         txt=alpha*matmul(rot,txc(:,:nt)-spread(origin,2,nt))
 
         nrow=nout*int(nt)
+        if (helm_dlpn) nrow=4*int(nt)
         allocate(moments(merge(nrow,int(nt),dlpn.or.dlpnn),n,4),rows(nrow,n),stat=info)
         if (info/=0) return
 
@@ -2030,6 +2602,11 @@ contains
         if (dlpnn) then
           call qa16_lap3ddlpnn_edge_translate_r64(nt,txt,3*gl,work%edge_basis,la,mu, &
                omega,gradomega,hessomega,moments)
+        else if (helm_dlpn) then
+          call qa16_lap3ddlpn_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+               work%edge_basis,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
+               reshape(w5,[nbd,int(nt)]),omega,matmul(rot,gradomega)/alpha,moments(:3*nt,:,:), &
+               ssq_id=ssq_id,ssq_weights=ssq_weights,ssq_linear=ssq_linear,scalar_moments=moments(3*nt+1:,:,:))
         else if (dlpn) then
           call qa16_lap3ddlpn_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                work%edge_basis,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
@@ -2095,8 +2672,18 @@ contains
 
         if (slp.or.slpn.or.dlpn.or.dlpnn) then
           packed(1:nrow,1:n)=>work%modal_rows
+          if (helm_dlpn) packed(3*nt+1:,:)=packed(3*nt+1:,:)/alpha
           call dgemm('N','N',nrow,72,72,1._r64,packed,nrow,ref%koorn_u_even,72,0._r64,rows,nrow)
           call dgemm('N','N',nrow,64,64,1._r64,packed(:,73:n),nrow,ref%koorn_u_odd,64,0._r64,rows(1,73),nrow)
+          if (helm.or.npanel>1.or.dlpnn) then
+            do col=1,64
+              packed(:,ref%koorn_pair_a(col))=rows(:,col)+rows(:,72+col)
+              packed(:,ref%koorn_pair_b(col))=rows(:,col)-rows(:,72+col)
+            end do
+            do col=65,72
+              packed(:,ref%koorn_pair_a(col))=rows(:,col)
+            end do
+          end if
         else
           call dgemm('N','N',int(nt),nout*n,4*n,factor,moments,int(nt), &
                      work%fit_map,4*n,0._r64,work%modal_rows,int(nt))
@@ -2107,26 +2694,67 @@ contains
         if (allocated(chi)) deallocate(chi)
         if (allocated(f0_weights)) deallocate(f0_weights)
 
-        if (dlpnn.or.((slp.or.slpn.or.dlpn).and.npanel>1)) then
-          do col=1,64
-            work%modal_rows(:nrow,ref%koorn_pair_a(col))=rows(:,col)+rows(:,72+col)
-            work%modal_rows(:nrow,ref%koorn_pair_b(col))=rows(:,col)-rows(:,72+col)
-          end do
-          do col=65,72
-            work%modal_rows(:nrow,ref%koorn_pair_a(col))=rows(:,col)
-          end do
+        if (helm_dlpn) then
+          nrow=nout*int(nt)
+          zrows(1:nrow,1:n)=>work%helm_rows
+          call lp16_helm3ddlpn_split_r64(nt,txc(:,:nt),sx,snx,sw,zk,rot,packed,zrows)
+        else if (helm.and.slpn) then
+          zrows(1:nrow,1:n)=>work%helm_rows
+          call lp16_helm3dslpn_split_r64(nt,txc(:,:nt),sx,sw,zk,rot,packed,zrows)
+        else if (helm.and.slp) then
+          zrows(1:nrow,1:n)=>work%helm_rows
+          call lp16_helm3dsdlp_closepanel_r64(nt,txc(:,:nt),sx,snx,sw,zk,alaps=packed,as=zrows)
+        else if (helm) then
+          if (orientation<0) rows=-rows
+          zrows(1:nrow,1:n)=>work%helm_rows
+          call lp16_helm3dsdlp_closepanel_r64(nt,txc(:,:nt),sx,snx,sw,zk,alapd=rows,ad=zrows)
+        end if
+
+        if (helm) then
           if (npanel>1) then
-            call dgemm('N','N',nrow,n,n,1._r64,work%modal_rows,size(work%modal_rows,1), &
-                       work%har_P,n,0._r64,rows,nrow)
+            rows(:nrow,:)=real(zrows,r64)
+            call dgemm('N','N',nrow,n,n,1._r64,rows,size(rows,1),work%har_P,n, &
+                       0._r64,work%modal_rows,size(work%modal_rows,1))
+            rows(:nrow,:)=aimag(zrows)
+            call dgemm('N','N',nrow,n,n,1._r64,rows,size(rows,1),work%har_P,n, &
+                       0._r64,work%modal_rows(nrow+1,1),size(work%modal_rows,1))
+          end if
+        else if (dlpnn.or.((slp.or.slpn.or.dlpn).and.npanel>1)) then
+          if (npanel>1) then
+            call dgemm('N','N',nrow,n,n,1._r64,packed,nrow,work%har_P,n,0._r64,rows,nrow)
           else
-            rows=work%modal_rows(:nrow,:)
+            rows=packed
           end if
         else if (npanel>1) then
           call dgemm('N','N',nrow,n,n,1._r64,rows,nrow,work%har_P,n, &
                      0._r64,work%modal_rows,size(work%modal_rows,1))
           rows=work%modal_rows(:nrow,:)
         end if
-        if (dlpnn) then
+        if (helm.and.(slpn.or.dlpn)) then
+          do col=1,n
+            do j=1,nt
+              id=3*(work%ids(first+j-1)-1)
+              row=3*(int(j)-1)
+              if (npanel>1) then
+                zA(id+1:id+3,col)=zA(id+1:id+3,col)+cmplx(work%modal_rows(row+1:row+3,col), &
+                     work%modal_rows(nrow+row+1:nrow+row+3,col),r64)
+              else
+                zA(id+1:id+3,col)=zrows(row+1:row+3,col)
+              end if
+            end do
+          end do
+        else if (helm) then
+          do col=1,n
+            do j=1,nt
+              id=work%ids(first+j-1)
+              if (npanel>1) then
+                zA(id,col)=zA(id,col)+cmplx(work%modal_rows(j,col),work%modal_rows(nrow+j,col),r64)
+              else
+                zA(id,col)=zrows(j,col)
+              end if
+            end do
+          end do
+        else if (dlpnn) then
           do col=1,n
             do j=1,nt
               id=6*(work%ids(first+j-1)-1)

@@ -288,3 +288,919 @@ int lp16_helm3dn_backend_r64(int64_t im,const double *tx,int64_t in,const double
     }
     free(g);return 0;
 }
+
+// Near/self DLP split. Evaluate the two series in |k|^2 r^2 for |kr| <= 1.
+typedef struct { double fr[10],fi[10],gr[9],gi[9]; } dlp_split_coeffs;
+
+// Outside the small-phase region, retain the original complex trigonometric split.
+static inline double complex dlp_split_trig(double complex k,double rr,double a,double dotw) {
+    double r=sqrt(rr);
+    double complex z=k*r, c=ccos(z),s=csin(z);
+    return a*(c+z*s)+(I*dotw)*((s-z*c)/(r*r*r));
+}
+
+static inline __attribute__((always_inline))
+void dlp_split_batch(int64_t m,const double *tx,const double *sx,const double *sn,const double *sw,
+        double complex k,const double *restrict lap,double *restrict out,
+        const dlp_split_coeffs *c,double ksq,int real_k) {
+    const double kr=creal(k), k3=kr*kr*kr;
+    for(int j=0;j<136;j++){
+        const double w=sw[j]*pi4;
+        for(int64_t t=0;t<m;t+=2) {
+            const int tail=t+1==m;
+            const int64_t p=t+m*j;
+            const float64x2x3_t xyz=tail?vld3q_dup_f64(tx+3*t):vld3q_f64(tx+3*t);
+            const v2 dx=xyz.val[0]-sx[3*j],dy=xyz.val[1]-sx[3*j+1],dz=xyz.val[2]-sx[3*j+2];
+            const v2 rr=vfmaq_f64(vfmaq_f64(dx*dx,dy,dy),dz,dz);
+            const v2 dotw=w*vfmaq_n_f64(vfmaq_n_f64(dx*sn[3*j],dy,sn[3*j+1]),dz,sn[3*j+2]);
+            const v2 a=tail?vld1q_dup_f64(lap+p):vld1q_f64(lap+p);
+            const v2 phase2=rr*ksq;
+            const v2 u=vminq_f64(phase2,vdupq_n_f64(1.0));
+            float64x2x2_t ans;
+            if(real_k){
+                const v2 f=SERIES_HORNER(series_fr,10,u);
+                const v2 g=SERIES_HORNER(series_fi,9,u);
+                ans.val[0]=a*f;
+                ans.val[1]=(dotw*k3)*g;
+            }else{
+                const v2 fr=SERIES_HORNER(c->fr,10,u);
+                const v2 fi=SERIES_HORNER(c->fi,10,u);
+                const v2 gr=SERIES_HORNER(c->gr,9,u);
+                const v2 gi=SERIES_HORNER(c->gi,9,u);
+                ans.val[0]=vfmaq_f64(a*fr,dotw,gr);
+                ans.val[1]=vfmaq_f64(a*fi,dotw,gi);
+            }
+            if(__builtin_expect(vmaxvq_f64(phase2)>1.,0)){
+                if(phase2[0]>1.){
+                    double complex y=dlp_split_trig(k,rr[0],a[0],dotw[0]);
+                    ans.val[0][0]=creal(y);ans.val[1][0]=cimag(y);
+                }
+                if(phase2[1]>1. && !tail){
+                    double complex y=dlp_split_trig(k,rr[1],a[1],dotw[1]);
+                    ans.val[0][1]=creal(y);ans.val[1][1]=cimag(y);
+                }
+            }
+            if(tail)vst2q_lane_f64(out+2*p,ans,0);else vst2q_f64(out+2*p,ans);
+        }
+    }
+}
+
+void lp16_helm3ddlp_split_r64(int64_t m,const double *tx,const double *sx,const double *sn,const double *sw,
+        const double complex *zk,const double *lap,double complex *rows) {
+    if(m<=0)return;
+    double *out=(double*)rows;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    if(ksq==0){
+        const int64_t count=136*m;
+        for(int64_t p=0;p<count;p+=2){
+            float64x2x2_t z={{vld1q_f64(lap+p),vdupq_n_f64(0)}};
+            vst2q_f64(out+2*p,z);
+        }
+    }else if(ki==0){
+        dlp_split_batch(m,tx,sx,sn,sw,k,lap,out,NULL,ksq,1);
+    }else{
+        // Fold the complex phase of k^2 and the i*k^3 multiplier into coefficients once per batch.
+        dlp_split_coeffs c;
+        double complex power=1., step=k*k/ksq, ik3=I*k*k*k;
+        for(int j=0;j<10;j++,power*=step){
+            double complex f=series_fr[j]*power;
+            c.fr[j]=creal(f);c.fi[j]=cimag(f);
+            if(j<9){
+                double complex g=series_fi[j]*power*ik3;
+                c.gr[j]=creal(g);c.gi[j]=cimag(g);
+            }
+        }
+        dlp_split_batch(m,tx,sx,sn,sw,k,lap,out,&c,ksq,0);
+    }
+}
+
+// The apply path picks one basis for all near/self targets of a leaf.
+double lp16_helm3ddlp_rmax_r64(int64_t m,const double *tx,const double *sx) {
+    v2 maxrr=vdupq_n_f64(0.);
+    for(int j=0;j<136;j++){
+        for(int64_t t=0;t<m;t+=2){
+            const float64x2x3_t xyz=t+1==m?vld3q_dup_f64(tx+3*t):vld3q_f64(tx+3*t);
+            const v2 dx=xyz.val[0]-sx[3*j],dy=xyz.val[1]-sx[3*j+1],dz=xyz.val[2]-sx[3*j+2];
+            maxrr=vmaxq_f64(maxrr,vfmaq_f64(vfmaq_f64(dx*dx,dy,dy),dz,dz));
+        }
+    }
+    return sqrt(vmaxvq_f64(maxrr));
+}
+
+// Separate the constant density mode. Form H = cos(z) + z*sin(z) - 1
+// without subtracting nearly equal numbers, and sum the smooth term once.
+void lp16_helm3ddlp_split_apply_r64(int64_t m,const double *tx,const double *sx,
+        const double *sn,const double *sw,const double complex *zk,const double complex *sigma,
+        double *restrict h,double complex *restrict smooth) {
+    if(m<=0)return;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    const int64_t ld=ki==0?m:2*m;
+    memset(smooth,0,m*sizeof(*smooth));
+    if(ksq==0){
+        memset(h,0,136*ld*sizeof(*h));
+        return;
+    }
+    const double complex step=k*k/ksq,ik3=I*k*k*k;
+    double complex power=1.;
+    double fr[9],fi[9],gr[9],gi[9];
+    for(int q=0;q<9;q++){
+        const double complex g=series_fi[q]*power*ik3;
+        gr[q]=creal(g);gi[q]=cimag(g);
+        power*=step;
+        const double complex f=series_fr[q+1]*power;
+        fr[q]=creal(f);fi[q]=cimag(f);
+    }
+    for(int j=0;j<136;j++){
+        const double complex w=sw[j]*sigma[j]*pi4;
+        for(int64_t t=0;t<m;t+=2){
+            const int tail=t+1==m;
+            const float64x2x3_t xyz=tail?vld3q_dup_f64(tx+3*t):vld3q_f64(tx+3*t);
+            const v2 dx=xyz.val[0]-sx[3*j],dy=xyz.val[1]-sx[3*j+1],dz=xyz.val[2]-sx[3*j+2];
+            const v2 rr=vfmaq_f64(vfmaq_f64(dx*dx,dy,dy),dz,dz);
+            const v2 dn=vfmaq_n_f64(vfmaq_n_f64(dx*sn[3*j],dy,sn[3*j+1]),dz,sn[3*j+2]);
+            const v2 phase2=rr*ksq,u=vminq_f64(phase2,vdupq_n_f64(1.));
+            v2 ar=u*SERIES_HORNER(fr,9,u),ai=vdupq_n_f64(0.);
+            v2 br=vdupq_n_f64(0.),bi=SERIES_HORNER(gi,9,u);
+            if(ki!=0.){
+                ai=u*SERIES_HORNER(fi,9,u);
+                br=SERIES_HORNER(gr,9,u);
+            }
+            // The QR cutoff is independent of the series cutoff.
+            if(__builtin_expect(vmaxvq_f64(phase2)>1.,0)){
+                for(int l=0;l<2-tail;l++)if(phase2[l]>1.){
+                    const double r=sqrt(rr[l]);
+                    const double complex z=k*r,s=csin(z),c=ccos(z);
+                    const double complex a=c+z*s-1.,b=I*((s-z*c)/(r*r*r));
+                    ar[l]=creal(a);ai[l]=cimag(a);
+                    br[l]=creal(b);bi[l]=cimag(b);
+                }
+            }
+            double *col=h+j*ld+t;
+            const v2 wr=dn*creal(w),wi=dn*cimag(w);
+            const v2 re=wr*br-wi*bi,im=wr*bi+wi*br;
+            if(tail){
+                col[0]=ar[0];
+                if(ki!=0.)col[m]=ai[0];
+                smooth[t]+=CMPLX(re[0],im[0]);
+            }else{
+                vst1q_f64(col,ar);
+                if(ki!=0.)vst1q_f64(col+m,ai);
+                float64x2x2_t y=vld2q_f64((double*)(smooth+t));
+                y.val[0]+=re;y.val[1]+=im;
+                vst2q_f64((double*)(smooth+t),y);
+            }
+        }
+    }
+}
+
+// L1/L2 DLP uses the same series as the close split, with direct Laplace weights.
+enum dlp_mode { DLP_ZERO, DLP_REAL, DLP_COMPLEX };
+
+static inline __attribute__((always_inline))
+float64x2x2_t dlp_weight(float64x2x3_t t,int j,const double *sx,const double *sn,const double *sw,
+        double kr,double ki,double ksq,const dlp_split_coeffs *coeff,enum dlp_mode mode) {
+    const v2 dx=t.val[0]-sx[3*j],dy=t.val[1]-sx[3*j+1],dz=t.val[2]-sx[3*j+2];
+    const v2 rr=dx*dx+dy*dy+dz*dz;
+    const v2 dn=dx*sn[3*j]+dy*sn[3*j+1]+dz*sn[3*j+2];
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.0e-300));
+    const v2 one=vdupq_n_f64(1),safe=vbslq_f64(keep,rr,one),r=vsqrtq_f64(safe);
+    const v2 zero=vdupq_n_f64(0);
+    const v2 lap=pi4*dn*vdivq_f64(one,r*safe)*sw[j];
+    if(mode==DLP_ZERO)return (float64x2x2_t){{vbslq_f64(keep,lap,zero),zero}};
+
+    // Keep both lanes on the trigonometric path if either |k*r| exceeds one.
+    const v2 u=rr*ksq;
+    if(__builtin_expect(vmaxvq_f64(u)<=1.0,1)) {
+        const v2 dnwt=pi4*dn*sw[j];
+        v2 re,im;
+        if(mode==DLP_REAL) {
+            const v2 f=SERIES_HORNER(series_fr,10,u);
+            const v2 g=SERIES_HORNER(series_fi,9,u);
+            re=lap*f;
+            im=(dnwt*(kr*kr*kr))*g;
+        }else{
+            const v2 fr=SERIES_HORNER(coeff->fr,10,u);
+            const v2 fi=SERIES_HORNER(coeff->fi,10,u);
+            const v2 gr=SERIES_HORNER(coeff->gr,9,u);
+            const v2 gi=SERIES_HORNER(coeff->gi,9,u);
+            re=vfmaq_f64(lap*fr,dnwt,gr);
+            im=vfmaq_f64(lap*fi,dnwt,gi);
+        }
+        return (float64x2x2_t){{vbslq_f64(keep,re,zero),vbslq_f64(keep,im,zero)}};
+    }
+
+    const v2 theta=r*kr,beta=r*ki;
+    const float64x2x2_t sc=lp16_arm_sincos(theta);
+    const v2 s=sc.val[0],c=sc.val[1];
+    const v2 fr=vfmaq_f64(vfmaq_f64(c,beta,c),theta,s);
+    const v2 fi=vfmaq_f64(lp16_helm_sinmtcos(theta,s,c),beta,s);
+    v2 w=lap;
+    if(ki!=0)w*=lp16_arm_exp(-beta);
+    return (float64x2x2_t){{vbslq_f64(keep,w*fr,zero),vbslq_f64(keep,w*fi,zero)}};
+}
+
+// K(2*m,n) contains sums, unpaired columns, then differences. Only the
+// reference interpolation is symmetric, so weight both physical sources first.
+static inline __attribute__((always_inline))
+void dlp_paired_batch(int64_t m,const double *tx,const double *sx,const double *sn,const double *sw,
+        const int *pair_a,const int *pair_b,int neven,int nodd,double *k,
+        double kr,double ki,double ksq,const dlp_split_coeffs *coeff,enum dlp_mode mode) {
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1;
+        double *even=k+2*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            float64x2x2_t f=dlp_weight(t,a,sx,sn,sw,kr,ki,ksq,coeff,mode);
+            if(j<nodd) {
+                const float64x2x2_t g=dlp_weight(t,pair_b[j]-1,sx,sn,sw,kr,ki,ksq,coeff,mode);
+                const float64x2x2_t diff={{f.val[0]-g.val[0],f.val[1]-g.val[1]}};
+                double *odd=even+2*m*neven;
+                if(tail)vst2q_lane_f64(odd+2*i,diff,0);
+                else vst2q_f64(odd+2*i,diff);
+                f.val[0]+=g.val[0];
+                f.val[1]+=g.val[1];
+            }
+            if(tail)vst2q_lane_f64(even+2*i,f,0);
+            else vst2q_f64(even+2*i,f);
+        }
+    }
+}
+
+void lp16_helm3ddlp_paired_matrix_r64(int64_t m,const double *tx,int64_t n,
+        const double *sx,const double *sn,const double *sw,const double complex *zk,
+        const int *pair_a,const int *pair_b,int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    const double kr=creal(*zk),ki=cimag(*zk);
+    const double ksq=kr*kr+ki*ki;
+    if(ksq==0) {
+        dlp_paired_batch(m,tx,sx,sn,sw,pair_a,pair_b,neven,nodd,k,0,0,0,NULL,DLP_ZERO);
+    }else if(ki==0) {
+        dlp_paired_batch(m,tx,sx,sn,sw,pair_a,pair_b,neven,nodd,k,kr,0,ksq,NULL,DLP_REAL);
+    }else{
+        // Fold the phase of k^2 and the i*k^3 multiplier into the coefficients once per batch.
+        dlp_split_coeffs c;
+        const double complex z=*zk,step=z*z/ksq,ik3=I*z*z*z;
+        double complex power=1.;
+        for(int j=0;j<10;j++,power*=step) {
+            const double complex f=series_fr[j]*power;
+            c.fr[j]=creal(f);c.fi[j]=cimag(f);
+            if(j<9) {
+                const double complex g=series_fi[j]*power*ik3;
+                c.gr[j]=creal(g);c.gi[j]=cimag(g);
+            }
+        }
+        dlp_paired_batch(m,tx,sx,sn,sw,pair_a,pair_b,neven,nodd,k,kr,ki,ksq,&c,DLP_COMPLEX);
+    }
+}
+
+// Both SLP paths evaluate A*cos(kr) + w*i*k*sinc(kr) for |kr| <= 1.
+// A is w/r at resolved sources and the corrected Laplace row on close panels.
+typedef struct { double cr[10],ci[10],gr[9],gi[9]; } slp_split_coeffs;
+
+static inline void slp_coefficients(slp_split_coeffs *c,double complex k,double ksq) {
+    // Fold the phase of k^2 into the coefficients so the polynomial argument is real.
+    const double complex step=k*k/ksq,ik=I*k;
+    double complex power=1.;
+    for(int q=0;q<10;q++,power*=step) {
+        const double complex f=series_cos[q]*power;
+        c->cr[q]=creal(f);c->ci[q]=cimag(f);
+        if(q<9) {
+            const double complex g=series_sinc[q]*power*ik;
+            c->gr[q]=creal(g);c->gi[q]=cimag(g);
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+float64x2x2_t slp_polynomial(v2 a,double w,v2 u,double kr,const slp_split_coeffs *c) {
+    if(!c) {
+        const v2 re=a*SERIES_HORNER(series_cos,10,u);
+        const v2 im=(w*kr)*SERIES_HORNER(series_sinc,9,u);
+        return (float64x2x2_t){{re,im}};
+    }
+    const v2 re=vfmaq_n_f64(a*SERIES_HORNER(c->cr,10,u),SERIES_HORNER(c->gr,9,u),w);
+    const v2 im=vfmaq_n_f64(a*SERIES_HORNER(c->ci,10,u),SERIES_HORNER(c->gi,9,u),w);
+    return (float64x2x2_t){{re,im}};
+}
+
+static inline __attribute__((always_inline))
+float64x2x2_t slp_weight(float64x2x3_t t,const double *s,double w,double kr,double ki,
+                        double ksq,const slp_split_coeffs *c) {
+    const v2 dx=s[0]-t.val[0],dy=s[1]-t.val[1],dz=s[2]-t.val[2];
+    const v2 rr=dx*dx+dy*dy+dz*dz,zero=vdupq_n_f64(0.);
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.0e-300));
+    const v2 r=vsqrtq_f64(vbslq_f64(keep,rr,vdupq_n_f64(1.)));
+    const v2 lap=vdivq_f64(vdupq_n_f64(w),r);
+    const v2 u=rr*ksq;
+    float64x2x2_t y;
+    if(ksq==0.) {
+        y.val[0]=lap;
+        y.val[1]=zero;
+    }else if(__builtin_expect(vmaxvq_f64(u)<=1.,1)) {
+        y=slp_polynomial(lap,w,u,kr,c);
+    }else{
+        const float64x2x2_t sc=lp16_arm_sincos(r*kr);
+        const v2 scale=ki==0.?lap:lap*lp16_arm_exp(r*(-ki));
+        y.val[0]=scale*sc.val[1];
+        y.val[1]=scale*sc.val[0];
+    }
+    y.val[0]=vbslq_f64(keep,y.val[0],zero);
+    y.val[1]=vbslq_f64(keep,y.val[1],zero);
+    return y;
+}
+
+void lp16_helm3dslp_paired_matrix_r64(int64_t m,const double *tx,int64_t n,
+        const double *sx,const double *sw,const double complex *zk,
+        const int *pair_a,const int *pair_b,int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    const double kr=creal(*zk),ki=cimag(*zk),ksq=kr*kr+ki*ki;
+    slp_split_coeffs coeff;
+    const slp_split_coeffs *c=ki!=0. && ksq!=0.?&coeff:NULL;
+    if(c)slp_coefficients(&coeff,*zk,ksq);
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1;
+        double *even=k+2*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            float64x2x2_t f=slp_weight(t,sx+3*a,pi4*sw[a],kr,ki,ksq,c);
+            if(j<nodd) {
+                const int b=pair_b[j]-1;
+                const float64x2x2_t g=slp_weight(t,sx+3*b,pi4*sw[b],kr,ki,ksq,c);
+                const float64x2x2_t diff={{f.val[0]-g.val[0],f.val[1]-g.val[1]}};
+                double *odd=even+2*m*neven;
+                if(tail)vst2q_lane_f64(odd+2*i,diff,0);
+                else vst2q_f64(odd+2*i,diff);
+                f.val[0]+=g.val[0];
+                f.val[1]+=g.val[1];
+            }
+            if(tail)vst2q_lane_f64(even+2*i,f,0);
+            else vst2q_f64(even+2*i,f);
+        }
+    }
+}
+
+void lp16_helm3dslp_split_r64(int64_t m,const double *tx,const double *sx,const double *sw,
+        const double complex *zk,const double *restrict lap,double complex *restrict rows) {
+    if(m<=0)return;
+    double *out=(double*)rows;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    if(ksq==0.) {
+        for(int64_t p=0;p<136*m;p+=2) {
+            const float64x2x2_t y={{vld1q_f64(lap+p),vdupq_n_f64(0.)}};
+            vst2q_f64(out+2*p,y);
+        }
+        return;
+    }
+    slp_split_coeffs coeff;
+    if(ki!=0.)slp_coefficients(&coeff,k,ksq);
+    for(int j=0;j<136;j++) {
+        const double w=sw[j]*pi4;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const int64_t p=i+m*j;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            const v2 dx=t.val[0]-sx[3*j],dy=t.val[1]-sx[3*j+1],dz=t.val[2]-sx[3*j+2];
+            const v2 rr=vfmaq_f64(vfmaq_f64(dx*dx,dy,dy),dz,dz);
+            const v2 a=tail?vld1q_dup_f64(lap+p):vld1q_f64(lap+p);
+            const v2 u=rr*ksq;
+            float64x2x2_t y=slp_polynomial(a,w,vminq_f64(u,vdupq_n_f64(1.)),kr,ki==0.?NULL:&coeff);
+            // Keep the finite i*k limit for a self node even when the other lane is large.
+            if(__builtin_expect(vmaxvq_f64(u)>1.,0)) {
+                for(int l=0;l<2-tail;l++)if(u[l]>1.) {
+                    const double r=sqrt(rr[l]);
+                    const double complex z=k*r,v=a[l]*ccos(z)+(I*w)*(csin(z)/r);
+                    y.val[0][l]=creal(v);
+                    y.val[1][l]=cimag(v);
+                }
+            }
+            if(tail)vst2q_lane_f64(out+2*p,y,0);
+            else vst2q_f64(out+2*p,y);
+        }
+    }
+}
+
+// QR32 keeps the constant mode separately. Form cos(kr)-1 from the
+// nonconstant coefficients and contract i*k*sinc(kr) with the density once.
+void lp16_helm3dslp_split_apply_r64(int64_t m,const double *tx,const double *sx,
+        const double *sw,const double complex *zk,const double complex *sigma,
+        double *restrict h,double complex *restrict smooth) {
+    if(m<=0)return;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    const int64_t ld=ki==0.?m:2*m;
+    memset(smooth,0,m*sizeof(*smooth));
+    if(ksq==0.) {
+        memset(h,0,136*ld*sizeof(*h));
+        return;
+    }
+    slp_split_coeffs c;
+    slp_coefficients(&c,k,ksq);
+    for(int j=0;j<136;j++) {
+        const double complex w=(sw[j]*pi4)*sigma[j];
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            const v2 dx=t.val[0]-sx[3*j],dy=t.val[1]-sx[3*j+1],dz=t.val[2]-sx[3*j+2];
+            const v2 rr=vfmaq_f64(vfmaq_f64(dx*dx,dy,dy),dz,dz);
+            const v2 phase2=rr*ksq,u=vminq_f64(phase2,vdupq_n_f64(1.));
+            v2 ar=u*SERIES_HORNER(c.cr+1,9,u),ai=vdupq_n_f64(0.);
+            v2 br=vdupq_n_f64(0.),bi=SERIES_HORNER(c.gi,9,u);
+            if(ki!=0.) {
+                ai=u*SERIES_HORNER(c.ci+1,9,u);
+                br=SERIES_HORNER(c.gr,9,u);
+            }
+            // Only lanes above the series cutoff need a division by r.
+            if(__builtin_expect(vmaxvq_f64(phase2)>1.,0)) {
+                for(int l=0;l<2-tail;l++)if(phase2[l]>1.) {
+                    const double r=sqrt(rr[l]);
+                    const double complex z=k*r,a=ccos(z)-1.,b=I*(csin(z)/r);
+                    ar[l]=creal(a);ai[l]=cimag(a);
+                    br[l]=creal(b);bi[l]=cimag(b);
+                }
+            }
+            double *col=h+j*ld+i;
+            const v2 re=creal(w)*br-cimag(w)*bi,im=creal(w)*bi+cimag(w)*br;
+            if(tail) {
+                col[0]=ar[0];
+                if(ki!=0.)col[m]=ai[0];
+                smooth[i]+=CMPLX(re[0],im[0]);
+            }else{
+                vst1q_f64(col,ar);
+                if(ki!=0.)vst1q_f64(col+m,ai);
+                float64x2x2_t y=vld2q_f64((double*)(smooth+i));
+                y.val[0]+=re;y.val[1]+=im;
+                vst2q_f64((double*)(smooth+i),y);
+            }
+        }
+    }
+}
+
+// SLPn uses the DLP radial factors F=cos(z)+z*sin(z) and G=i*(sin(z)-z*cos(z))/r^3.
+// The target gradient multiplies G by (source-target)*w/(4*pi).
+static inline void slpn_coefficients(dlp_split_coeffs *c,double complex k,double ksq) {
+    const double complex step=k*k/ksq,ik3=I*k*k*k;
+    double complex power=1.;
+    for(int j=0;j<10;j++,power*=step) {
+        const double complex f=series_fr[j]*power;
+        c->fr[j]=creal(f);c->fi[j]=cimag(f);
+        if(j<9) {
+            const double complex g=series_fi[j]*power*ik3;
+            c->gr[j]=creal(g);c->gi[j]=cimag(g);
+        }
+    }
+}
+
+static inline void slpn_polynomial(v2 u,double kr,const dlp_split_coeffs *c,
+        float64x2x2_t *f,float64x2x2_t *g) {
+    if(c) {
+        f->val[0]=SERIES_HORNER(c->fr,10,u);
+        f->val[1]=SERIES_HORNER(c->fi,10,u);
+        g->val[0]=SERIES_HORNER(c->gr,9,u);
+        g->val[1]=SERIES_HORNER(c->gi,9,u);
+    }else{
+        f->val[0]=SERIES_HORNER(series_fr,10,u);
+        f->val[1]=vdupq_n_f64(0.);
+        g->val[0]=vdupq_n_f64(0.);
+        g->val[1]=(kr*kr*kr)*SERIES_HORNER(series_fi,9,u);
+    }
+}
+
+typedef struct { v2 re[3],im[3]; } slpn_pair;
+
+// Two targets per register, with adjacent real and imaginary parts for each axis.
+static inline void slpn_store(double *out,slpn_pair a,int tail) {
+    for(int c=0;c<3;c++) {
+        vst1q_f64(out+2*c,vzip1q_f64(a.re[c],a.im[c]));
+        if(!tail)vst1q_f64(out+6+2*c,vzip2q_f64(a.re[c],a.im[c]));
+    }
+}
+
+static inline slpn_pair slpn_weight(float64x2x3_t t,const double *s,double w,
+        double kr,double ki,double ksq,const dlp_split_coeffs *coeff) {
+    const v2 d[3]={s[0]-t.val[0],s[1]-t.val[1],s[2]-t.val[2]};
+    const v2 rr=d[0]*d[0]+d[1]*d[1]+d[2]*d[2];
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.0e-300));
+    const v2 safe=vbslq_f64(keep,rr,vdupq_n_f64(1.)),r=vsqrtq_f64(safe);
+    const v2 lap=vdivq_f64(vdupq_n_f64(w),r*safe),u=rr*ksq;
+    v2 re=lap,im=vdupq_n_f64(0.);
+    if(ksq!=0.) {
+        if(__builtin_expect(vmaxvq_f64(u)<=1.,1)) {
+            float64x2x2_t f,g;
+            slpn_polynomial(u,kr,coeff,&f,&g);
+            re=vfmaq_n_f64(lap*f.val[0],g.val[0],w);
+            im=vfmaq_n_f64(lap*f.val[1],g.val[1],w);
+        }else{
+            const v2 theta=r*kr,beta=r*ki;
+            const float64x2x2_t sc=lp16_arm_sincos(theta);
+            const v2 sn=sc.val[0],cs=sc.val[1];
+            const v2 scale=ki==0.?lap:lap*lp16_arm_exp(-beta);
+            re=scale*vfmaq_f64(vfmaq_f64(cs,beta,cs),theta,sn);
+            im=scale*vfmaq_f64(lp16_helm_sinmtcos(theta,sn,cs),beta,sn);
+        }
+    }
+    re=vbslq_f64(keep,re,vdupq_n_f64(0.));
+    im=vbslq_f64(keep,im,vdupq_n_f64(0.));
+    slpn_pair a;
+    for(int c=0;c<3;c++) {
+        a.re[c]=d[c]*re;
+        a.im[c]=d[c]*im;
+    }
+    return a;
+}
+
+void lp16_helm3dslpn_paired_matrix_r64(int64_t m,const double *tx,int64_t n,
+        const double *sx,const double *sw,const double complex *zk,
+        const int *pair_a,const int *pair_b,int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    const double kr=creal(*zk),ki=cimag(*zk),ksq=kr*kr+ki*ki;
+    dlp_split_coeffs coeff;
+    const dlp_split_coeffs *c=ki!=0. && ksq!=0.?&coeff:NULL;
+    if(c)slpn_coefficients(&coeff,*zk,ksq);
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1;
+        double *even=k+6*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            slpn_pair f=slpn_weight(t,sx+3*a,pi4*sw[a],kr,ki,ksq,c);
+            if(j<nodd) {
+                const int b=pair_b[j]-1;
+                const slpn_pair g=slpn_weight(t,sx+3*b,pi4*sw[b],kr,ki,ksq,c);
+                slpn_pair diff;
+                for(int p=0;p<3;p++) {
+                    diff.re[p]=f.re[p]-g.re[p];
+                    diff.im[p]=f.im[p]-g.im[p];
+                    f.re[p]+=g.re[p];
+                    f.im[p]+=g.im[p];
+                }
+                slpn_store(even+6*(m*neven+i),diff,tail);
+            }
+            slpn_store(even+6*i,f,tail);
+        }
+    }
+}
+
+// Laplace columns contain three local blocks of m targets. Rotate each gradient
+// into physical coordinates before adding the smooth term and storing xyz.
+void lp16_helm3dslpn_split_r64(int64_t m,const double *tx,const double *sx,const double *sw,
+        const double complex *zk,const double *rot,const double *restrict lap,double complex *restrict rows) {
+    if(m<=0)return;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    dlp_split_coeffs coeff;
+    const dlp_split_coeffs *c=ki!=0. && ksq!=0.?&coeff:NULL;
+    if(c)slpn_coefficients(&coeff,k,ksq);
+    for(int j=0;j<136;j++) {
+        const double w=pi4*sw[j];
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            const v2 d[3]={sx[3*j]-t.val[0],sx[3*j+1]-t.val[1],sx[3*j+2]-t.val[2]};
+            const v2 rr=vfmaq_f64(vfmaq_f64(d[0]*d[0],d[1],d[1]),d[2],d[2]);
+            const v2 u=rr*ksq;
+            float64x2x2_t f,g;
+            slpn_polynomial(vminq_f64(u,vdupq_n_f64(1.)),kr,c,&f,&g);
+            // Keep the finite series limit on a self lane even if its neighbor is outside.
+            if(__builtin_expect(vmaxvq_f64(u)>1.,0)) {
+                for(int l=0;l<2-tail;l++)if(u[l]>1.) {
+                    const double r=sqrt(rr[l]);
+                    const double complex z=k*r,sn=csin(z),cs=ccos(z);
+                    const double complex a=cs+z*sn,b=I*((sn-z*cs)/(r*r*r));
+                    f.val[0][l]=creal(a);f.val[1][l]=cimag(a);
+                    g.val[0][l]=creal(b);g.val[1][l]=cimag(b);
+                }
+            }
+            v2 local[3];
+            for(int p=0;p<3;p++) {
+                const double *src=lap+(3*j+p)*m+i;
+                local[p]=tail?vld1q_dup_f64(src):vld1q_f64(src);
+            }
+            slpn_pair out;
+            for(int p=0;p<3;p++) {
+                const double *col=rot+3*p;
+                const v2 a=local[0]*col[0]+local[1]*col[1]+local[2]*col[2];
+                const v2 wd=w*d[p];
+                out.re[p]=vfmaq_f64(a*f.val[0],wd,g.val[0]);
+                out.im[p]=vfmaq_f64(a*f.val[1],wd,g.val[1]);
+            }
+            slpn_store((double*)rows+6*(m*j+i),out,tail);
+        }
+    }
+}
+
+// QR32 projects F-1 once for all three axes. Accumulate G directly in physical coordinates.
+void lp16_helm3dslpn_split_apply_r64(int64_t m,const double *tx,const double *sx,
+        const double *sw,const double complex *zk,const double complex *sigma,
+        double *restrict h,double complex *restrict smooth) {
+    if(m<=0)return;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    const int64_t ld=ki==0.?m:2*m;
+    memset(smooth,0,3*m*sizeof(*smooth));
+    if(ksq==0.) {
+        memset(h,0,136*ld*sizeof(*h));
+        return;
+    }
+    dlp_split_coeffs c;
+    slpn_coefficients(&c,k,ksq);
+    for(int j=0;j<136;j++) {
+        const double complex w=(pi4*sw[j])*sigma[j];
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            const v2 d[3]={sx[3*j]-t.val[0],sx[3*j+1]-t.val[1],sx[3*j+2]-t.val[2]};
+            const v2 rr=vfmaq_f64(vfmaq_f64(d[0]*d[0],d[1],d[1]),d[2],d[2]);
+            const v2 phase2=rr*ksq,u=vminq_f64(phase2,vdupq_n_f64(1.));
+            v2 ar=u*SERIES_HORNER(c.fr+1,9,u),ai=vdupq_n_f64(0.);
+            v2 br=vdupq_n_f64(0.),bi=SERIES_HORNER(c.gi,9,u);
+            if(ki!=0.) {
+                ai=u*SERIES_HORNER(c.fi+1,9,u);
+                br=SERIES_HORNER(c.gr,9,u);
+            }
+            // The QR range extends beyond the polynomial range. Keep the self limit on each lane.
+            if(__builtin_expect(vmaxvq_f64(phase2)>1.,0)) {
+                for(int l=0;l<2-tail;l++)if(phase2[l]>1.) {
+                    const double r=sqrt(rr[l]);
+                    const double complex z=k*r,sn=csin(z),cs=ccos(z);
+                    const double complex a=cs+z*sn-1.,b=I*((sn-z*cs)/(r*r*r));
+                    ar[l]=creal(a);ai[l]=cimag(a);
+                    br[l]=creal(b);bi[l]=cimag(b);
+                }
+            }
+            double *col=h+j*ld+i;
+            if(tail) {
+                col[0]=ar[0];
+                if(ki!=0.)col[m]=ai[0];
+            }else{
+                vst1q_f64(col,ar);
+                if(ki!=0.)vst1q_f64(col+m,ai);
+            }
+            const v2 re=creal(w)*br-cimag(w)*bi,im=creal(w)*bi+cimag(w)*br;
+            for(int p=0;p<3;p++) {
+                double complex *dst=smooth+p*m+i;
+                if(tail) {
+                    dst[0]+=CMPLX(d[p][0]*re[0],d[p][0]*im[0]);
+                }else{
+                    float64x2x2_t y=vld2q_f64((double*)dst);
+                    y.val[0]=vfmaq_f64(y.val[0],d[p],re);
+                    y.val[1]=vfmaq_f64(y.val[1],d[p],im);
+                    vst2q_f64((double*)dst,y);
+                }
+            }
+        }
+    }
+}
+
+// With z=k*r, use F=cos(z)+z*sin(z), B=k^2*cos(z), G=i*(sin(z)-z*cos(z))/r^3
+// and H=(i*k^2*sin(z)/r-3*G)/r^2. The same four factors serve both regions.
+typedef struct {
+    dlp_split_coeffs phase;
+    double br[10],bi[10],hr[9],hi[9];
+} dlpn_coeffs;
+
+typedef struct { float64x2x2_t f,b,g,h; } dlpn_factors;
+
+static inline void dlpn_coefficients(dlpn_coeffs *c,double complex k,double ksq) {
+    slpn_coefficients(&c->phase,k,ksq);
+    const double complex k2=k*k,step=k2/ksq,minus_ik5=-I*k2*k2*k;
+    double complex power=1.;
+    for(int j=0;j<10;j++,power*=step) {
+        const double complex b=series_cos[j]*power*k2;
+        c->br[j]=creal(b);c->bi[j]=cimag(b);
+        if(j<9) {
+            const double complex h=series_bi[j]*power*minus_ik5;
+            c->hr[j]=creal(h);c->hi[j]=cimag(h);
+        }
+    }
+}
+
+static inline dlpn_factors dlpn_polynomial(v2 u,double kr,const dlpn_coeffs *c) {
+    dlpn_factors a;
+    slpn_polynomial(u,kr,c?&c->phase:NULL,&a.f,&a.g);
+    if(c) {
+        a.b.val[0]=SERIES_HORNER(c->br,10,u);
+        a.b.val[1]=SERIES_HORNER(c->bi,10,u);
+        a.h.val[0]=SERIES_HORNER(c->hr,9,u);
+        a.h.val[1]=SERIES_HORNER(c->hi,9,u);
+    }else{
+        const double k2=kr*kr;
+        a.b.val[0]=k2*SERIES_HORNER(series_cos,10,u);
+        a.b.val[1]=vdupq_n_f64(0.);
+        a.h.val[0]=vdupq_n_f64(0.);
+        a.h.val[1]=(-k2*k2*kr)*SERIES_HORNER(series_bi,9,u);
+    }
+    return a;
+}
+
+// Resolved gradient: w/r^3 times (A*n - B*(u.n)*u), u=(target-source)/r.
+// A=exp(i*z)*(1-i*z), B=exp(i*z)*(3-3*i*z-z^2).
+static inline slpn_pair dlpn_weight(float64x2x3_t t,const double *s,const double *normal,double w,
+        double kr,double ki,double ksq,const dlpn_coeffs *coeff) {
+    const v2 dx=t.val[0]-s[0],dy=t.val[1]-s[1],dz=t.val[2]-s[2];
+    const v2 rr=dx*dx+dy*dy+dz*dz;
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.0e-300));
+    const v2 one=vdupq_n_f64(1.),zero=vdupq_n_f64(0.);
+    const v2 r=vsqrtq_f64(vbslq_f64(keep,rr,one)),inv=vdivq_f64(one,r);
+    const v2 u[3]={dx*inv,dy*inv,dz*inv};
+    const v2 dot=u[0]*normal[0]+u[1]*normal[1]+u[2]*normal[2];
+    v2 scale=vbslq_f64(keep,w*inv*inv*inv,zero);
+    v2 ar=one,ai=zero,br=vdupq_n_f64(3.),bi=zero;
+    if(ksq!=0.) {
+        const v2 phase2=rr*ksq;
+        if(__builtin_expect(vmaxvq_f64(phase2)<=1.,1)) {
+            const dlpn_factors a=dlpn_polynomial(phase2,kr,coeff);
+            const v2 r3=rr*r;
+            ar=vfmaq_f64(a.f.val[0],r3,a.g.val[0]);
+            ai=vfmaq_f64(a.f.val[1],r3,a.g.val[1]);
+            br=vfmsq_f64(3.*a.f.val[0],rr,vfmaq_f64(a.b.val[0],r3,a.h.val[0]));
+            bi=vfmsq_f64(3.*a.f.val[1],rr,vfmaq_f64(a.b.val[1],r3,a.h.val[1]));
+        }else{
+            const v2 theta=r*kr,beta=r*ki;
+            const float64x2x2_t sc=lp16_arm_sincos(theta);
+            const v2 sn=sc.val[0],cs=sc.val[1],f=lp16_helm_sinmtcos(theta,sn,cs);
+            ar=vfmaq_f64(vfmaq_f64(cs,beta,cs),theta,sn);
+            ai=vfmaq_f64(f,beta,sn);
+            br=vfmsq_f64(3.*ar,theta*theta,cs);
+            br=vfmaq_f64(vfmaq_f64(br,beta*beta,cs),2.*beta*theta,sn);
+            bi=vfmaq_f64(lp16_helm_bimag(theta,sn,cs),beta,vfmaq_f64(sn,beta,sn));
+            bi=vfmaq_f64(bi,2.*beta,f);
+            if(ki!=0.)scale*=lp16_arm_exp(-beta);
+        }
+    }
+    slpn_pair out;
+    for(int p=0;p<3;p++) {
+        out.re[p]=scale*vfmsq_f64(ar*normal[p],dot*br,u[p]);
+        out.im[p]=scale*vfmsq_f64(ai*normal[p],dot*bi,u[p]);
+    }
+    return out;
+}
+
+void lp16_helm3ddlpn_paired_matrix_r64(int64_t m,const double *tx,int64_t n,
+        const double *sx,const double *sn,const double *sw,const double complex *zk,
+        const int *pair_a,const int *pair_b,int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    const double kr=creal(*zk),ki=cimag(*zk),ksq=kr*kr+ki*ki;
+    dlpn_coeffs coeff;
+    const dlpn_coeffs *c=ki!=0. && ksq!=0.?&coeff:NULL;
+    if(c)dlpn_coefficients(&coeff,*zk,ksq);
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1;
+        double *even=k+6*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            slpn_pair f=dlpn_weight(t,sx+3*a,sn+3*a,pi4*sw[a],kr,ki,ksq,c);
+            if(j<nodd) {
+                const int b=pair_b[j]-1;
+                const slpn_pair g=dlpn_weight(t,sx+3*b,sn+3*b,pi4*sw[b],kr,ki,ksq,c);
+                slpn_pair diff;
+                for(int p=0;p<3;p++) {
+                    diff.re[p]=f.re[p]-g.re[p];
+                    diff.im[p]=f.im[p]-g.im[p];
+                    f.re[p]+=g.re[p];
+                    f.im[p]+=g.im[p];
+                }
+                slpn_store(even+6*(m*neven+i),diff,tail);
+            }
+            slpn_store(even+6*i,f,tail);
+        }
+    }
+}
+
+// Apply the product rule to oriented Laplace rows before the HAR transfer.
+// The last m entries of each column hold D, following its three local derivatives.
+void lp16_helm3ddlpn_split_r64(int64_t m,const double *tx,const double *sx,const double *sn,
+        const double *sw,const double complex *zk,const double *rot,const double *restrict lap,
+        double complex *restrict rows) {
+    if(m<=0)return;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    dlpn_coeffs coeff;
+    const dlpn_coeffs *c=ki!=0. && ksq!=0.?&coeff:NULL;
+    if(c)dlpn_coefficients(&coeff,k,ksq);
+    for(int j=0;j<136;j++) {
+        const double w=pi4*sw[j];
+        const double *normal=sn+3*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const double *src=lap+4*m*j+i;
+            v2 local[3];
+            for(int p=0;p<3;p++)
+                local[p]=tail?vld1q_dup_f64(src+p*m):vld1q_f64(src+p*m);
+            slpn_pair out;
+            for(int p=0;p<3;p++) {
+                const double *col=rot+3*p;
+                out.re[p]=local[0]*col[0]+local[1]*col[1]+local[2]*col[2];
+                out.im[p]=vdupq_n_f64(0.);
+            }
+            if(ksq!=0.) {
+                const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+                const v2 d[3]={t.val[0]-sx[3*j],t.val[1]-sx[3*j+1],t.val[2]-sx[3*j+2]};
+                const v2 rr=vfmaq_f64(vfmaq_f64(d[0]*d[0],d[1],d[1]),d[2],d[2]);
+                const v2 u=rr*ksq;
+                dlpn_factors a=dlpn_polynomial(vminq_f64(u,vdupq_n_f64(1.)),kr,c);
+                // At r=0 the normal term is i*k^3/3, even in a mixed pair.
+                if(__builtin_expect(vmaxvq_f64(u)>1.,0)) {
+                    for(int l=0;l<2-tail;l++)if(u[l]>1.) {
+                        const double r=sqrt(rr[l]);
+                        const double complex z=k*r,s=csin(z),cs=ccos(z);
+                        const double complex f=cs+z*s,b=k*k*cs;
+                        const double complex g=I*((s-z*cs)/(r*r*r)),h=(I*k*k*s/r-3.*g)/rr[l];
+                        a.f.val[0][l]=creal(f);a.f.val[1][l]=cimag(f);
+                        a.b.val[0][l]=creal(b);a.b.val[1][l]=cimag(b);
+                        a.g.val[0][l]=creal(g);a.g.val[1][l]=cimag(g);
+                        a.h.val[0][l]=creal(h);a.h.val[1][l]=cimag(h);
+                    }
+                }
+                const v2 value=tail?vld1q_dup_f64(src+3*m):vld1q_f64(src+3*m);
+                const v2 dotw=w*(d[0]*normal[0]+d[1]*normal[1]+d[2]*normal[2]);
+                const v2 dr=vfmaq_f64(value*a.b.val[0],dotw,a.h.val[0]);
+                const v2 di=vfmaq_f64(value*a.b.val[1],dotw,a.h.val[1]);
+                for(int p=0;p<3;p++) {
+                    const v2 grad=out.re[p];
+                    const double wn=w*normal[p];
+                    out.re[p]=vfmaq_f64(vfmaq_n_f64(grad*a.f.val[0],a.g.val[0],wn),d[p],dr);
+                    out.im[p]=vfmaq_f64(vfmaq_n_f64(grad*a.f.val[1],a.g.val[1],wn),d[p],di);
+                }
+            }
+            slpn_store((double*)rows+6*(m*j+i),out,tail);
+        }
+    }
+}
+
+// Project F-1 and grad F on one source basis. Sum the smooth gradient in physical axes.
+void lp16_helm3ddlpn_split_apply_r64(int64_t m,const double *tx,const double *sx,const double *sn,
+        const double *sw,const double complex *zk,const double complex *sigma,
+        double *restrict phase,double complex *restrict smooth) {
+    if(m<=0)return;
+    const double complex k=*zk;
+    const double kr=creal(k),ki=cimag(k),ksq=kr*kr+ki*ki;
+    const int64_t ld=ki==0.?4*m:8*m;
+    memset(smooth,0,3*m*sizeof(*smooth));
+    if(ksq==0.) {
+        memset(phase,0,136*ld*sizeof(*phase));
+        return;
+    }
+    dlpn_coeffs coeff;
+    const dlpn_coeffs *c=ki!=0.?&coeff:NULL;
+    if(c)dlpn_coefficients(&coeff,k,ksq);
+    const double *fr=c?c->phase.fr+1:series_fr+1;
+    for(int j=0;j<136;j++) {
+        const double complex weight=(pi4*sw[j])*sigma[j];
+        const double *normal=sn+3*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int tail=i+1==m;
+            const float64x2x3_t t=tail?vld3q_dup_f64(tx+3*i):vld3q_f64(tx+3*i);
+            const v2 d[3]={t.val[0]-sx[3*j],t.val[1]-sx[3*j+1],t.val[2]-sx[3*j+2]};
+            const v2 rr=vfmaq_f64(vfmaq_f64(d[0]*d[0],d[1],d[1]),d[2],d[2]);
+            const v2 phase2=rr*ksq,u=vminq_f64(phase2,vdupq_n_f64(1.));
+            dlpn_factors a=dlpn_polynomial(u,kr,c);
+            // Omit the real constant directly to preserve F-1 near coincidence.
+            a.f.val[0]=u*SERIES_HORNER(fr,9,u);
+            if(__builtin_expect(vmaxvq_f64(phase2)>1.,0)) {
+                for(int l=0;l<2-tail;l++)if(phase2[l]>1.) {
+                    const double r=sqrt(rr[l]);
+                    const double complex z=k*r,s=csin(z),cs=ccos(z);
+                    const double complex f=cs+z*s-1.,b=k*k*cs;
+                    const double complex g=I*((s-z*cs)/(r*r*r)),h=(I*k*k*s/r-3.*g)/rr[l];
+                    a.f.val[0][l]=creal(f);a.f.val[1][l]=cimag(f);
+                    a.b.val[0][l]=creal(b);a.b.val[1][l]=cimag(b);
+                    a.g.val[0][l]=creal(g);a.g.val[1][l]=cimag(g);
+                    a.h.val[0][l]=creal(h);a.h.val[1][l]=cimag(h);
+                }
+            }
+            double *col=phase+j*ld+i;
+            if(tail) {
+                col[0]=a.f.val[0][0];
+                if(ki!=0.)col[4*m]=a.f.val[1][0];
+            }else{
+                vst1q_f64(col,a.f.val[0]);
+                if(ki!=0.)vst1q_f64(col+4*m,a.f.val[1]);
+            }
+            const v2 dot=d[0]*normal[0]+d[1]*normal[1]+d[2]*normal[2];
+            for(int p=0;p<3;p++) {
+                const v2 sr=normal[p]*a.g.val[0]+(d[p]*dot)*a.h.val[0];
+                const v2 si=normal[p]*a.g.val[1]+(d[p]*dot)*a.h.val[1];
+                const v2 re=creal(weight)*sr-cimag(weight)*si;
+                const v2 im=creal(weight)*si+cimag(weight)*sr;
+                double complex *out=smooth+p*m+i;
+                if(tail) {
+                    col[(p+1)*m]=d[p][0]*a.b.val[0][0];
+                    if(ki!=0.)col[(p+5)*m]=d[p][0]*a.b.val[1][0];
+                    out[0]+=CMPLX(re[0],im[0]);
+                }else{
+                    vst1q_f64(col+(p+1)*m,d[p]*a.b.val[0]);
+                    if(ki!=0.)vst1q_f64(col+(p+5)*m,d[p]*a.b.val[1]);
+                    float64x2x2_t y=vld2q_f64((double*)out);
+                    y.val[0]+=re;y.val[1]+=im;
+                    vst2q_f64((double*)out,y);
+                }
+            }
+        }
+    }
+}

@@ -25,6 +25,107 @@ module lp16_helm3d_close_mod
   integer, parameter :: nseries=10
   real(real64), parameter :: pi=acos(-1.0_real64)
 
+#ifdef LP16_APPLE_ARM64
+  public :: lp16_helm3dslpn_split_r64, lp16_helm3dslpn_split_apply_r64, lp16_helm3ddlpn_split_r64
+  public :: lp16_helm3ddlpn_split_apply_r64
+  public :: lp16_helm3ddlp_rmax_r64, lp16_helm3ddlp_split_apply_r64, lp16_helm3dslp_split_apply_r64
+
+  interface
+    function lp16_helm3ddlp_rmax_r64(m,tx,sx) bind(C,name='lp16_helm3ddlp_rmax_r64') result(rmax)
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource)
+      real(c_double) :: rmax
+    end function
+
+    ! H has m rows for real k and 2*m rows (real above imaginary) for complex k.
+    subroutine lp16_helm3ddlp_split_apply_r64(m,tx,sx,snx,sw,zk,sigma,h,smooth) &
+        bind(C,name='lp16_helm3ddlp_split_apply_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), snx(3,nsource), sw(nsource)
+      complex(c_double_complex), intent(in) :: zk, sigma(nsource)
+      real(c_double), intent(out) :: h(*)
+      complex(c_double_complex), intent(out) :: smooth(m)
+    end subroutine
+
+    subroutine lp16_helm3dslp_split_apply_r64(m,tx,sx,sw,zk,sigma,h,smooth) &
+        bind(C,name='lp16_helm3dslp_split_apply_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), sw(nsource)
+      complex(c_double_complex), intent(in) :: zk, sigma(nsource)
+      real(c_double), intent(out) :: h(*)
+      complex(c_double_complex), intent(out) :: smooth(m)
+    end subroutine
+
+    ! One phase matrix for all axes and three blocks of physical gradient values.
+    subroutine lp16_helm3dslpn_split_apply_r64(m,tx,sx,sw,zk,sigma,h,smooth) &
+        bind(C,name='lp16_helm3dslpn_split_apply_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), sw(nsource)
+      complex(c_double_complex), intent(in) :: zk, sigma(nsource)
+      real(c_double), intent(out) :: h(*)
+      complex(c_double_complex), intent(out) :: smooth(m,3)
+    end subroutine
+
+    ! Stack F-1 and its xyz derivatives in four m-row blocks per real or imaginary part.
+    subroutine lp16_helm3ddlpn_split_apply_r64(m,tx,sx,snx,sw,zk,sigma,h,smooth) &
+        bind(C,name='lp16_helm3ddlpn_split_apply_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), snx(3,nsource), sw(nsource)
+      complex(c_double_complex), intent(in) :: zk, sigma(nsource)
+      real(c_double), intent(out) :: h(*)
+      complex(c_double_complex), intent(out) :: smooth(m,3)
+    end subroutine
+
+    subroutine lp16_helm3dslp_split_r64(m,tx,sx,sw,zk,alaps,as) bind(C,name='lp16_helm3dslp_split_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), sw(nsource), alaps(m,nsource)
+      complex(c_double_complex), intent(in) :: zk
+      complex(c_double_complex), intent(out) :: as(m,nsource)
+    end subroutine
+
+    ! Each source has three blocks of m local rows on input and xyz per target on output.
+    subroutine lp16_helm3dslpn_split_r64(m,tx,sx,sw,zk,rot,alapsn,asn) bind(C,name='lp16_helm3dslpn_split_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), sw(nsource), rot(3,3), alapsn(3*m,nsource)
+      complex(c_double_complex), intent(in) :: zk
+      complex(c_double_complex), intent(out) :: asn(3*m,nsource)
+    end subroutine
+
+    ! Each source has three local gradient blocks followed by the scalar DLP block.
+    subroutine lp16_helm3ddlpn_split_r64(m,tx,sx,snx,sw,zk,rot,lap,adn) bind(C,name='lp16_helm3ddlpn_split_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), snx(3,nsource), sw(nsource), rot(3,3), lap(4*m,nsource)
+      complex(c_double_complex), intent(in) :: zk
+      complex(c_double_complex), intent(out) :: adn(3*m,nsource)
+    end subroutine
+
+    subroutine lp16_helm3ddlp_split_r64(m,tx,sx,snx,sw,zk,alapd,ad) bind(C,name='lp16_helm3ddlp_split_r64')
+      use, intrinsic :: iso_c_binding, only: c_int64_t, c_double, c_double_complex
+      import :: nsource
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(3,m), sx(3,nsource), snx(3,nsource), sw(nsource), alapd(m,nsource)
+      complex(c_double_complex), intent(in) :: zk
+      complex(c_double_complex), intent(out) :: ad(m,nsource)
+    end subroutine
+  end interface
+#endif
+
 contains
 
   ! The SLP and DLP rows as and ad at m targets tx, from the Laplace rows alaps
@@ -44,6 +145,17 @@ contains
     if (present(as) .neqv. present(alaps)) error stop 'layerpot16: as takes alaps'
     if (present(ad) .neqv. present(alapd)) error stop 'layerpot16: ad takes alapd'
     if (.not.present(as) .and. .not.present(ad)) error stop 'layerpot16: give as or ad'
+
+#ifdef LP16_APPLE_ARM64
+    if (present(as) .and. .not.present(ad)) then
+      call lp16_helm3dslp_split_r64(m,tx,sx,sw,zk,alaps,as)
+      return
+    end if
+    if (present(ad) .and. .not.present(as)) then
+      call lp16_helm3ddlp_split_r64(m,tx,sx,snx,sw,zk,alapd,ad)
+      return
+    end if
+#endif
 
     ! sin(x)/x and (sin x - x cos x)/x^3 in powers of x^2.
     factorial=1

@@ -1,4 +1,5 @@
 # In test/rrq16, run make -f Makefile.rrq16 for one FP64 sphere on Apple Silicon.
+# Add helm3ddlp, helm3dslp, helm3dslpn or helm3ddlpn to test one Helmholtz operator, or helmholtz for all four.
 # Use make -f Makefile.rrq16 mex to build the MATLAB gateway and wrappers.
 THIS_MK := $(abspath $(firstword $(MAKEFILE_LIST)))
 ROOT := $(abspath $(dir $(THIS_MK))/../..)
@@ -49,7 +50,7 @@ FORTRAN := src/patchgeom16/patchgeom16.f90 \
     $(QA)/apple_arm64/qa16_arm.f90 $(QA)/quaternion_lu.f90 $(QA)/quaternion_gmres.f90 \
     $(QA)/local_expansion_translation.f90 $(QA)/quaternion_density_fit.f90 $(QA)/quaternion_edge_integrands.f90 \
     $(LP)/lp16_regions.f90 $(LP)/lap3d_layerpot.f90 $(LP)/vr16_reference.f90 $(LP)/lap3d_close.f90 \
-    src/rrq16_mod.f90
+    $(LP)/helm3d_layerpot.f90 $(LP)/helm3d_close.f90 src/rrq16_mod.f90
 CORE_LIB := $(OUT)/librrq16.a
 
 C_SRC := $(LQ)/lap3d_simd.c $(QA)/quaternion_gmres.c \
@@ -57,16 +58,23 @@ C_SRC := $(LQ)/lap3d_simd.c $(QA)/quaternion_gmres.c \
     $(addprefix $(LQ)/rootfinder16/apple_arm64/,initial_guesses.c refine_newton.c refine_batch.c) \
     $(addprefix $(LQ)/ssqmoments16/apple_arm64/,moment_recurrence.c nearby_moments.c gl_transform.c) \
     $(addprefix $(LQ)/linepot16/apple_arm64/,ssq.c line3_weights.c lap3d_edge_weights.c) \
-    $(LQ)/solidangle16/apple_arm64/asvestas.c $(LP)/apple_arm64/gemv136_sme.c $(LP)/apple_arm64/lap3d_layerpot.c
+    $(LQ)/solidangle16/apple_arm64/asvestas.c $(LP)/apple_arm64/gemv136_sme.c $(LP)/apple_arm64/lap3d_layerpot.c \
+    $(LP)/apple_arm64/arm_math.c $(LP)/apple_arm64/helm3d_layerpot.c
 # The ARM wrappers still reference their assembly entry points with SME dispatch off.
 ASM_SRC := $(LQ)/linepot16/apple_arm64/line3_weights.S $(LP)/apple_arm64/gemv136_sme.S \
-           $(LP)/apple_arm64/lap3d_layerpot.S
+           $(LP)/apple_arm64/lap3d_layerpot.S $(LP)/apple_arm64/helm3d_layerpot.S
 OBJ := $(addprefix $(OUT)/,$(addsuffix .o,$(C_SRC) $(ASM_SRC)))
 
 .DELETE_ON_ERROR:
-.PHONY: check mex
+HELM := helm3ddlp helm3dslp helm3dslpn helm3ddlpn
+.PHONY: check mex helmholtz $(HELM)
 check: $(OUT)/$(BIN)
 	@cd "$(OUT)" && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 ./$(BIN)
+
+helmholtz: $(HELM)
+
+$(HELM): $(OUT)/helm3d
+	@cd "$(OUT)" && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 ./helm3d $@
 
 $(REF_LIB): $(addprefix $(ROOT)/,$(REF_SRC) $(REF_DATA)) $(THIS_MK)
 	@mkdir -p $(@D)
@@ -81,6 +89,12 @@ $(CORE_LIB): $(addprefix $(ROOT)/,$(FORTRAN)) $(REF_LIB) $(THIS_MK)
 $(OUT)/$(BIN): $(ROOT)/test/rrq16/lap3ddlp.f90 $(CORE_LIB) $(OBJ)
 	@echo "Building $(BIN) with $(FC) (GL$(GL))"
 	@$(FC) $(FFLAGS) $(DEFS) -DRRQ_EDGE_ORDER=$(GL) -I$(OUT) -I$(REF_DIR) "$<" \
+	    $(CORE_LIB) $(REF_LIB) $(OBJ) "$$($(CC) --print-libgcc-file-name)" \
+	    -L$(OPENBLAS)/lib -lopenblas -o "$@"
+
+$(OUT)/helm3d: $(ROOT)/test/rrq16/helm3d.f90 $(CORE_LIB) $(OBJ)
+	@echo "Building helm3d with $(FC) (GL16)"
+	@$(FC) $(FFLAGS) $(DEFS) -I$(OUT) -I$(REF_DIR) "$<" \
 	    $(CORE_LIB) $(REF_LIB) $(OBJ) "$$($(CC) --print-libgcc-file-name)" \
 	    -L$(OPENBLAS)/lib -lopenblas -o "$@"
 
