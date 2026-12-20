@@ -8,8 +8,14 @@ module lp16_lap3d_mod
   public :: lp16_lap3dslp_direct_r64, lp16_lap3ddlp_direct_r64, lp16_lap3dsdlp_direct_r64
 
   public :: lp16_lap3dslpn_direct_r64, lp16_lap3ddlpn_direct_r64, lp16_lap3dsdlpn_direct_r64
+  public :: lp16_lap3ddlpnn_direct_r64
 
   public :: lp16_lap3d_rule_r64
+#ifdef LP16_APPLE_ARM64
+  public :: lp16_lap3ddlp_paired_matrix_r64, lp16_lap3dslp_paired_matrix_r64, lp16_lap3dslpn_paired_matrix_r64
+  public :: lp16_lap3ddlpn_paired_matrix_r64, lp16_lap3ddlpnn_paired_matrix_r64
+  public :: lp16_dlpnn_neon_enabled
+#endif
 
   interface
     function evaluate(m,tx,n,sx,snx,sw,sigma,us,ud) bind(C,name='lp16_lap3d_backend_r64') result(status)
@@ -26,6 +32,68 @@ module lp16_lap3d_mod
       type(c_ptr),value :: snx,sigma_x,gs,gd
       integer(c_int) :: status
     end function
+#ifdef LP16_APPLE_ARM64
+    function lp16_dlpnn_neon_enabled() bind(C,name='lp16_dlpnn_neon_enabled') result(enabled)
+      import :: c_int
+      integer(c_int) :: enabled
+    end function
+    function dlpnn_neon(m,tx,n,sx,snx,sw,sigma,hd) bind(C,name='lp16_lap3ddlpnn_neon_r64') result(status)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(n)
+      real(c_double), intent(out) :: hd(6,m)
+      integer(c_int) :: status
+    end function
+    ! One-based source indices. The first nodd pairs give sums and differences,
+    ! followed by neven-nodd singletons. K has neven+nodd=n columns, sums first.
+    subroutine lp16_lap3ddlp_paired_matrix_r64(m,tx,n,sx,snx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_lap3ddlp_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      integer(c_int), value :: neven,nodd
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
+      integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double), intent(out) :: K(m*n)
+    end subroutine
+    subroutine lp16_lap3dslp_paired_matrix_r64(m,tx,n,sx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_lap3dslp_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      integer(c_int), value :: neven,nodd
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),sw(n)
+      integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double), intent(out) :: K(m*n)
+    end subroutine
+    ! Both gradients pack three consecutive Cartesian rows per target.
+    subroutine lp16_lap3ddlpn_paired_matrix_r64(m,tx,n,sx,snx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_lap3ddlpn_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      integer(c_int), value :: neven,nodd
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
+      integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double), intent(out) :: K(3*m*n)
+    end subroutine
+    ! Six consecutive target Hessian rows in xx, xy, xz, yy, yz, zz order.
+    subroutine lp16_lap3ddlpnn_paired_matrix_r64(m,tx,n,sx,snx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_lap3ddlpnn_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      integer(c_int), value :: neven,nodd
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
+      integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double), intent(out) :: K(6*m*n)
+    end subroutine
+    subroutine lp16_lap3dslpn_paired_matrix_r64(m,tx,n,sx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_lap3dslpn_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      integer(c_int), value :: neven,nodd
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),sw(n)
+      integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double), intent(out) :: K(3*m*n)
+    end subroutine
+#endif
   end interface
 contains
   subroutine lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us,region,rules)
@@ -219,6 +287,41 @@ contains
     if(derivatives(m,tx,n,sx,c_null_ptr,sw,sigma,c_null_ptr,c_loc(gs),c_null_ptr)/=0) &
       error stop 'lp16: backend allocation or size failure'
   end subroutine
+
+  ! Cartesian target Hessian of the Laplace double layer on resolved nodes.
+  ! u=(x-y)/R. All six components share (n.u), R^-4 and the density weight.
+  subroutine lp16_lap3ddlpnn_direct_r64(m,tx,n,sx,snx,sw,sigma,hd)
+    integer(int64),intent(in) :: m,n
+    real(r64),intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(n)
+    real(r64),intent(out) :: hd(6,m)
+    integer,parameter :: ix(6)=[1,1,1,2,2,3], iy(6)=[1,2,3,2,3,3]
+    real(r64),parameter :: diag(6)=[1,0,0,1,0,1], factor=3._r64/(4*acos(-1._r64))
+    integer(int64) :: i,j
+    real(r64) :: u(3),normal(3),rinv,un,weight,total(6),corr(6),term(6),next(6)
+
+#ifdef LP16_APPLE_ARM64
+    if (lp16_dlpnn_neon_enabled()/=0) then
+      if (dlpnn_neon(m,tx,n,sx,snx,sw,sigma,hd)==0) return
+    end if
+#endif
+    do i=1,m
+      total=0
+      corr=0
+      do j=1,n
+        u=tx(:,i)-sx(:,j)
+        rinv=1/sqrt(dot_product(u,u))
+        u=u*rinv
+        normal=snx(:,j)
+        un=dot_product(u,normal)
+        weight=factor*sw(j)*sigma(j)*rinv**4
+        term=weight*(un*(5*u(ix)*u(iy)-diag)-u(ix)*normal(iy)-normal(ix)*u(iy))-corr
+        next=total+term
+        corr=(next-total)-term
+        total=next
+      end do
+      hd(:,i)=total
+    end do
+  end subroutine lp16_lap3ddlpnn_direct_r64
 
   subroutine lp16_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma,gd,region,rules,sigma_x)
     integer(int64),intent(in) :: m

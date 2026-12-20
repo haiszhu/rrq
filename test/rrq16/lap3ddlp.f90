@@ -3,59 +3,51 @@
 program lap3ddlp
   use iso_fortran_env, only: dp => real64, real128, int64, output_unit
   use ieee_arithmetic, only: ieee_is_finite
-  use patchgeom16, only: pg16_batch, pg16_upsample_r64, pg16_bounds_r64, &
-       pg16_candidate_r64, pg16_build_batch_r64
-  use lp16_regions_mod, only: interpolate
+  use rrq16_mod, only: rrq16_reference, rrq16_reference_r64, rrq16_workspace, rrq16_apply_r64, RRQ16_LAP3DDLP
+  use patchgeom16, only: pg16_upsample_r64, pg16_bounds_r64, pg16_candidate_r64
   use lp16_lap3d_mod, only: lp16_lap3ddlp_direct_r64
-  use lp16_lap3d_close_mod, only: lp16_vr16_reference_r64, lp16_build_closepanel_precomp_r64, &
-       lp16_lap3ddlp_closepanel_r64
-  use line_ssq_moments, only: rsqrt_pow_integrals_prepare_gl_transform_r64
+#if RRQ_EDGE_ORDER == 24
+  use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64, lp16_lap3ddlp_closepanel_r64
+#endif
   implicit none
 
   integer, parameter :: grid=8, nv=136, np=12*grid**2, nt=nv*np
-  integer(int64), parameter :: gl=RRQ_EDGE_ORDER, nq(4)=gl*[1,4,8,16], ne=sum(nq)
-  integer, parameter :: mid(0:4)=[0,171,769,2989,9224], levels(0:4)=[0,1,4,14,44], nm=mid(4)
+  integer(int64), parameter :: gl=RRQ_EDGE_ORDER
   real(dp), parameter :: tolerance=5.e-12_dp
 
   type panel
-    real(dp) :: x(3,nv), normal(3,nv), weight(nv), sigma(nv)
-    real(dp) :: mx(3,nm), mn(3,nm), mw(nm), rho(nm)
+    real(dp) :: x(3,nv), normal(3,nv), weight(nv), sigma(1,nv), du(3,nv), dv(3,nv)
+    real(dp), allocatable :: mx(:,:), mn(:,:), mw(:), rho(:)
+    real(dp) :: center(3), radius2, centers(3,4), radii2(4)
+    integer, allocatable :: ids(:)
   end type
   type(panel), allocatable :: src(:)
-  type(pg16_batch) :: batch
-  real(dp) :: uv(2,nv), vr_w(nv), corners(3,nv), mid_w(nm), mid_p(nm,nv)
-  integer(int64) :: offsets(45), types(44)
-  real(dp) :: edge_p(3*gl,nv), edge_dp(3*gl,nv), t(gl), w(gl), leg(gl,gl), hi(gl,gl), lo(gl,gl)
-  real(dp) :: wp(ne), refine(ne,gl)
-  real(dp) :: tx(3,nt), exact(nt), pot(nt), contribution(nt)
-  real(dp) :: refxy(2,nv), zref_inv(nv,nv), dxi(nv,nv), deta(nv,nv), poly2(nv,6)
+  type(rrq16_reference) :: ref
+  type(rrq16_workspace) :: work
+  real(dp) :: tx(3,nt), exact(nt), pot(nt), contribution(1,nt), timeinfo(10)
   integer :: p, info
-  integer(int64) :: rate, start, finish, prep_ticks, eval_ticks
+  integer(int64) :: rate, start, finish
   real(dp) :: max_abs, rms
 
   print '(a,i0,a,i0,a,i0,a,i0,a,i0,a)', 'Laplace DLP, sphere ',grid,'x',grid,', VR16, GL',gl, &
        ', FP64: ',np,' patches, ',nt,' targets'
   call system_clock(count_rate=rate)
-  call show_progress('Loading quadrature rules...')
-  call read_rules()
+  call show_progress('Generating quadrature rules...')
+  call rrq16_reference_r64(ref,info)
+  if (info/=0) error stop 'RRQ16 reference construction failed'
   allocate(src(np))
   call build_sphere()
 
   call show_progress('Mid, near and self',0)
   pot=0
-  eval_ticks=0
+  timeinfo=0
   call system_clock(start)
-  call lp16_vr16_reference_r64(uv,refxy,zref_inv,dxi,deta,poly2,info)
-  if (info/=0) error stop 'VR16 reference construction failed'
-  call system_clock(finish)
-  prep_ticks=finish-start
-
-  ! Only one density is applied. Reuse the fit workspace one patch at a time.
   do p=1,np
     call apply_panel(p,src(p))
     call show_progress('Mid, near and self',p)
   end do
-  print '(2a,f10.4,a)', achar(13),'Mid, near and self   ', real(eval_ticks,dp)/rate, ' s'
+  call system_clock(finish)
+  print '(2a,f10.4,a)', achar(13),'Mid, near and self   ', real(finish-start,dp)/rate, ' s'
   flush(output_unit)
 
   ! Preserve the reference accumulation order. Add far interactions last.
@@ -92,66 +84,6 @@ contains
     last_report=now
   end subroutine
 
-  subroutine read_rules()
-    integer :: u, i, j, l
-    integer(int64) :: header(5), order, a, b
-    real(dp) :: xyz(9), mid_uv(2,nm), param(maxval(nq)), skip(24*maxval(nq))
-    character(32) :: path
-    save :: mid_uv, skip
-
-    open(newunit=u,file='linepot16/data/source_geometry.txt',status='old',action='read')
-    read(u,*)
-    do j=1,nv
-      read(u,*) i,uv(:,j),xyz,vr_w(j)
-      if (i/=j) error stop 'Unexpected VR16 node order'
-    end do
-    close(u)
-    open(newunit=u,file='corners.bin',access='stream',form='unformatted',status='old',action='read')
-    do i=1,3
-      read(u) corners(i,:)
-    end do
-    close(u)
-
-    open(newunit=u,file='surface_rules.bin',access='stream',form='unformatted',status='old',action='read')
-    do l=1,4
-      a=mid(l-1)+1
-      b=mid(l)
-      i=levels(l-1)+1
-      j=levels(l)
-      read(u) header(:2)
-      if (header(1)/=b-a+1 .or. header(2)/=j-i+1) error stop 'Unexpected mid rule dimensions'
-      read(u) mid_uv(:,a:b),mid_w(a:b),offsets(i:j+1),types(i:j),mid_p(a:b,:)
-      offsets(i:j+1)=offsets(i:j+1)+mid(l-1)
-    end do
-    close(u)
-
-    ! The exporter writes GL16 then GL24, each with a header and two matrices.
-    open(newunit=u,file='edge_rules.bin',access='stream',form='unformatted',status='old',action='read')
-    read(u) order
-    if (order/=16) error stop 'Unexpected edge rule layout'
-    if (gl==24) read(u,pos=1+8*(1+6*16*nv)) order
-    if (order/=gl) error stop 'Missing requested edge rule'
-    read(u) edge_p,edge_dp
-    close(u)
-    write(path,'(a,i0,a)') 'solidangle16/GL',gl,'_asvestas.bin'
-    open(newunit=u,file=path,access='stream',form='unformatted',status='old',action='read')
-    read(u) header(:4),skip(:3),t,w,leg
-    if (header(2)/=gl) error stop 'Unexpected solid angle rule'
-    close(u)
-    call rsqrt_pow_integrals_prepare_gl_transform_r64(gl,t,hi,lo)
-
-    do l=1,4
-      a=sum(nq(:l-1))+1
-      b=sum(nq(:l))
-      write(path,'(a,i0,a,i0,a)') 'linepot16/data/GL',gl,'_L',l,'.bin'
-      open(newunit=u,file=path,access='stream',form='unformatted',status='old',action='read')
-      read(u) header
-      if (header(2)/=gl.or.header(4)/=nq(l)) error stop 'Unexpected edge refinement rule'
-      read(u) param(:nq(l)),wp(a:b),skip(:24*nq(l)),refine(a:b,:)
-      close(u)
-    end do
-  end subroutine
-
   ! For the outward normal, the principal-value eigenvalue of D on a
   ! spherical harmonic of degree l is -1/(2*(2*l+1)).
   pure subroutine density_and_exact(x,sigma,value)
@@ -176,9 +108,9 @@ contains
   end subroutine
 
   subroutine build_sphere()
-    integer :: face, side, i, j, k, q, node, first(np), width(np), status
-    real(dp) :: st(2,3), vertices(3,3), centers(3,44,np), radii2(44,np), c(3,np), r2(np)
-    save :: centers, radii2, c
+    integer :: face, side, i, j, k, q, node, first, ids(nt), nm
+    real(dp) :: st(2,3), vertices(3,3), d(3)
+    logical :: candidate(nt)
 
     ! Each square on a cube face gives two outward-oriented triangles.
     q=0
@@ -193,12 +125,14 @@ contains
               vertices(1,:)=side
               vertices(2,:)=st(1,:)
               vertices(3,:)=side*st(2,:)
-              first(q)=(q-1)*nv
-              call map_panel(cshift(vertices,1-face,1),src(q),centers(:,:,q),radii2(:,q),c(:,q),r2(q))
-              tx(:,first(q)+1:first(q)+nv)=src(q)%x
+              first=(q-1)*nv
+              call map_panel(cshift(vertices,1-face,1),src(q))
+              tx(:,first+1:first+nv)=src(q)%x
               do node=1,nv
-                call density_and_exact(src(q)%x(:,node),src(q)%sigma(node),exact(first(q)+node))
+                call density_and_exact(src(q)%x(:,node),src(q)%sigma(1,node),exact(first+node))
               end do
+              nm=size(src(q)%mw)
+              call dgemv('N',nm,nv,1._dp,ref%mid_p,size(ref%mid_p,1),src(q)%sigma,1,0._dp,src(q)%rho,1)
               call show_progress('Preparing patches',q)
             end do
           end do
@@ -206,90 +140,111 @@ contains
       end do
     end do
     call show_progress('Routing targets...')
-    width=nv
-    call pg16_build_batch_r64(tx,first,width,c,r2,levels,centers,radii2,batch,status)
-    if (status/=0) error stop 'Target classification failed'
-    if (count(batch%self)/=nt) error stop 'Expected one self interaction per target'
+    ids=[(i,i=1,nt)]
+    do q=1,np
+      do i=1,nt
+        d=tx(:,i)-src(q)%center
+        candidate(i)=dot_product(d,d)<src(q)%radius2
+      end do
+      candidate((q-1)*nv+1:q*nv)=.true.
+      src(q)%ids=pack(ids,candidate)
+    end do
   end subroutine
 
-  subroutine map_panel(v,s,centers,radii2,c,r2)
+  subroutine map_panel(v,s)
     real(dp), intent(in) :: v(3,3)
     type(panel), intent(out) :: s
-    real(dp), intent(out) :: centers(3,44),radii2(44),c(3),r2
-    real(dp) :: a(3),b(3),y(3),du(3,nv),dv(3,nv),jac
-    integer :: j,status
+    real(dp) :: a(3),b(3),y(3),jac
+    integer, parameter :: direct_levels=merge(1,2,gl==16)
+    integer :: j,status,nm,nb
 
     a=v(:,2)-v(:,1)
     b=v(:,3)-v(:,1)
     do j=1,nv
-      y=v(:,1)+uv(1,j)*a+uv(2,j)*b
+      y=v(:,1)+ref%uv(1,j)*a+ref%uv(2,j)*b
       s%x(:,j)=y/norm2(y)
-      associate(x=>s%x(:,j),u=>du(:,j),d=>dv(:,j),normal=>s%normal(:,j))
+      associate(x=>s%x(:,j),u=>s%du(:,j),d=>s%dv(:,j),normal=>s%normal(:,j))
         u=(a-x*dot_product(x,a))/norm2(y)
         d=(b-x*dot_product(x,b))/norm2(y)
         normal=[u(2)*d(3)-u(3)*d(2),u(3)*d(1)-u(1)*d(3),u(1)*d(2)-u(2)*d(1)]
         jac=norm2(normal)
         if (.not.(jac>0)) error stop 'Degenerate sphere panel'
         normal=normal/jac
-        s%weight(j)=vr_w(j)*jac
+        s%weight(j)=ref%vr_w(j)*jac
       end associate
     end do
-    call pg16_upsample_r64(s%x,du,dv,mid_p,mid_w,s%mx,s%mn,s%mw,status)
+    ! The far field uses L1. The GL24 test also needs L2 for the direct pass.
+    nm=int(ref%mid(direct_levels))
+    nb=int(ref%levels(direct_levels))
+    allocate(s%mx(3,nm),s%mn(3,nm),s%mw(nm),s%rho(nm))
+    call pg16_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:nm,:),ref%mid_w(:nm),s%mx,s%mn,s%mw,status)
     if (status/=0) error stop 'Mid geometry failed'
-    call pg16_bounds_r64(s%mx,s%mw,int(offsets),int(types),centers,radii2,status)
+    call pg16_bounds_r64(s%mx,s%mw,int(ref%offsets(:nb+1)),int(ref%types(:nb)),s%centers(:,:nb),s%radii2(:nb),status)
     if (status/=0) error stop 'Subregion bounds failed'
-    call pg16_candidate_r64(s%x,s%mw(:mid(1)),c,r2,status,centers(:,1),radii2(1))
+    call pg16_candidate_r64(s%x,s%mw(:ref%mid(1)),s%center,s%radius2,status,s%centers(:,1),s%radii2(1))
     if (status/=0) error stop 'Candidate sphere failed'
   end subroutine
 
   subroutine apply_panel(q,s)
     integer, intent(in) :: q
-    type(panel), intent(inout) :: s
-    real(dp) :: dx(3,nv), vertex(3,3), edge(3,ne,3), deriv(3,ne,3)
+    type(panel), intent(in) :: s
+    logical :: self(size(s%ids))
+#if RRQ_EDGE_ORDER == 16
+    self=(s%ids-1)/nv+1==q
+    call rrq16_apply_r64(RRQ16_LAP3DDLP,size(s%ids,kind=int64),tx(:,s%ids),self, &
+         s%x,s%normal,s%weight,s%du,s%dv,1,1,ref,work,timeinfo,info,sigma=s%sigma,pot=contribution)
+    if (info/=0) error stop 'RRQ16 apply failed'
+    pot(s%ids)=pot(s%ids)+contribution(1,:size(s%ids))
+#else
+    ! The regular RRQ16 apply path uses GL16. Keep the explicit GL24 comparison.
+    real(dp) :: dx(3,nv), vertex(3,3), edge(3,sum(ref%nq24),3), deriv(3,sum(ref%nq24),3)
     real(dp) :: qhat(3), frame(13), md(4*nv,4*nv), lu(nv,nv,4), fm(nv,nv)
     real(dp) :: local_edge(3,3*gl), local_deriv(3,3*gl), basis(3*gl,900), values(3*gl,304)
-    integer :: pivots(nv), e, l, k
-    integer(int64) :: a,b,t0,t1,t2
+    integer :: pivots(nv), e, l, k, j, a, b, level(size(s%ids))
     integer, allocatable :: ids(:)
+    real(dp) :: d(3)
     logical, parameter :: if_lu=.false.
     save :: md, lu, fm, basis, values
 
-    call system_clock(t0)
+    self=(s%ids-1)/nv+1==q
+    level=3
+    do j=1,size(s%ids)
+      if (self(j)) cycle
+      levels: do l=1,2
+        do k=ref%levels(l-1)+1,ref%levels(l)
+          d=tx(:,s%ids(j))-s%centers(:,k)
+          if (dot_product(d,d)<s%radii2(k)) cycle levels
+        end do
+        level(j)=l
+        exit
+      end do levels
+    end do
+    do l=1,2
+      call add_direct(s,l,pack(s%ids,level==l))
+    end do
+    ids=pack(s%ids,level==3)
     ! Interpolate differences relative to a VR node to reduce cancellation.
     dx=s%x-spread(s%x(:,1),2,nv)
-    vertex=spread(s%x(:,1),2,3)+matmul(dx,transpose(corners))
+    vertex=spread(s%x(:,1),2,3)+matmul(dx,transpose(ref%corners))
     do e=1,3
       a=(e-1)*gl+1
       b=e*gl
-      edge(:,:gl,e)=matmul(dx,transpose(edge_p(a:b,:)))
-      deriv(:,:gl,e)=matmul(dx,transpose(edge_dp(a:b,:)))
-      edge(:,gl+1:,e)=matmul(edge(:,:gl,e),transpose(refine(gl+1:,:)))
-      deriv(:,gl+1:,e)=matmul(deriv(:,:gl,e),transpose(refine(gl+1:,:)))
-      edge(:,:,e)=edge(:,:,e)+spread(s%x(:,1),2,ne)
+      edge(:,:gl,e)=matmul(dx,transpose(ref%edge_p24(a:b,:)))
+      deriv(:,:gl,e)=matmul(dx,transpose(ref%edge_dp24(a:b,:)))
+      edge(:,gl+1:,e)=matmul(edge(:,:gl,e),transpose(ref%refine24(gl+1:,:)))
+      deriv(:,gl+1:,e)=matmul(deriv(:,:gl,e),transpose(ref%refine24(gl+1:,:)))
+      edge(:,:,e)=edge(:,:,e)+spread(s%x(:,1),2,size(edge,2))
     end do
-    call lp16_build_closepanel_precomp_r64(s%x,s%normal,s%weight,vertex,gl,nq,edge,deriv, &
+    call lp16_build_closepanel_precomp_r64(s%x,s%normal,s%weight,vertex,gl,ref%nq24,edge,deriv, &
          qhat,frame,md,if_lu,lu,pivots,fm,local_edge,local_deriv,basis,values)
-    call system_clock(t1)
-
-    s%rho=interpolate(mid_p,s%sigma,.false.)
-    do l=1,4
-      k=4*(q-1)+l
-      a=batch%mid_ptr(k-1)+1
-      b=batch%mid_ptr(k)
-      if (b>=a) call add_direct(s,l,1+batch%mid_ids(a:b))
-    end do
-    a=batch%close_ptr(q-1)+1
-    b=batch%close_ptr(q)
-    ids=1+batch%close_ids(a:b)
-    call lp16_lap3ddlp_closepanel_r64(size(ids,kind=int64),tx(:,ids),batch%self(a:b), &
-         s%x,s%normal,s%weight,vertex,gl,nq,edge,deriv,qhat,frame,md,if_lu,lu,pivots,fm, &
-         local_edge,local_deriv,basis,values,t,w,leg,hi,lo,wp,refine,contribution, &
-         sigma=s%sigma,fit_method=2,refxy=refxy,zref_inv=zref_inv,dxi=dxi,deta=deta,poly2=poly2, &
+    call lp16_lap3ddlp_closepanel_r64(size(ids,kind=int64),tx(:,ids),pack(self,level==3), &
+         s%x,s%normal,s%weight,vertex,gl,ref%nq24,edge,deriv,qhat,frame,md,if_lu,lu,pivots,fm, &
+         local_edge,local_deriv,basis,values,ref%tgl24,ref%wgl24,ref%legmat24,ref%transform_hi24, &
+         ref%transform_lo24,ref%wparam24,ref%refine24,contribution(1,:),sigma=s%sigma(1,:), &
+         fit_method=2,refxy=ref%refxy,zref_inv=ref%zref_inv,dxi=ref%dxi,deta=ref%deta,poly2=ref%poly2, &
          use_remainder=.true.)
-    pot(ids)=pot(ids)+contribution(:size(ids))
-    call system_clock(t2)
-    prep_ticks=prep_ticks+t1-t0
-    eval_ticks=eval_ticks+t2-t1
+    pot(ids)=pot(ids)+contribution(1,:size(ids))
+#endif
   end subroutine
 
   subroutine add_direct(s,l,ids)
@@ -298,11 +253,11 @@ contains
     integer(int64) :: a,b
 
     if (size(ids)==0) return
-    a=mid(l-1)+1
-    b=mid(l)
+    a=ref%mid(l-1)+1
+    b=ref%mid(l)
     call lp16_lap3ddlp_direct_r64(size(ids,kind=int64),tx(:,ids),b-a+1,s%mx(:,a:b),s%mn(:,a:b), &
-         s%mw(a:b),s%rho(a:b),contribution)
-    pot(ids)=pot(ids)+contribution(:size(ids))
+         s%mw(a:b),s%rho(a:b),contribution(1,:))
+    pot(ids)=pot(ids)+contribution(1,:size(ids))
   end subroutine
 
   subroutine add_far_field(far_start)
@@ -316,8 +271,7 @@ contains
     all_ids=[(k,k=1,nt)]
     do q=1,np
       far=.true.
-      far(1+batch%mid_ids(batch%mid_ptr(4*q-4)+1:batch%mid_ptr(4*q)))=.false.
-      far(1+batch%close_ids(batch%close_ptr(q-1)+1:batch%close_ptr(q)))=.false.
+      far(src(q)%ids)=.false.
       call add_direct(src(q),1,pack(all_ids,far))
       call system_clock(now)
       if (now-last_report>=rate .or. q==np) then

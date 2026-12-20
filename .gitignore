@@ -2,6 +2,8 @@
 *.mexmaci64
 *.mexmaca64
 *.mexa64
+/matlab/rrq16_*_r64.m
+/matlab/lp16_lap3d*_direct_r64.m
 *.o
 *.asv
 fort.*

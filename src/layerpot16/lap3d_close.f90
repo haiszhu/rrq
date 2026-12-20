@@ -32,6 +32,7 @@ module lp16_lap3d_close_mod
   use solidangle16_mod, only: solidangle16_evaluate_solid_angle_integral_fast_r64
 #ifdef LP16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_gemm
+  use qa16_lap3d_mod, only: qa16_lap3ddlp_translate_edge_integrand_r64
 #endif
   implicit none
   private
@@ -446,15 +447,14 @@ contains
       allocate(local_at(4,ncoeff,m))
       at=>local_at
     end if
+    if (any(swap)) allocate(f0(nbd,3,m))
+#ifdef LP16_APPLE_ARM64
+    call qa16_lap3ddlp_translate_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
+         a,g1,g3,gas,at,f0)
+#else
     call qa16_lap3ddlp_translate_r64(m,txt,a,at)
-    if (any(swap)) then
-      allocate(f0(nbd,3,m))
-      call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           at,g1,g3,gas,f0=f0)
-    else
-      call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           at,g1,g3,gas)
-    end if
+    call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis,at,g1,g3,gas,f0=f0)
+#endif
     ! The dot products of the edge integrands with the line weights, summed in
     ! dot_product's order without flattening the weights.
     do j=1,m

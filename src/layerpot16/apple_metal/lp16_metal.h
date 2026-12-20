@@ -36,8 +36,7 @@ int lp16_metal_mid_destroy(lp16_metal_mid_plan *plan);
  * active rows and pairs of ONE patch, across all levels; the outputs are
  * float pairs, (6,count). Positions are centred on the patch's sources in
  * double precision before they are split, so the 48 bits describe offsets
- * from the patch and not its place in the caller's frame: on rrq-v2's sphere
- * that took the largest error of a pair value from 2.8e-14 to 1.5e-15.
+ * relative to the patch center.
  * A patch with zero rows and zero pairs requires no buffers. normal may be
  * NULL when the SLP alone takes the patch. */
 int lp16_metal_mid_pack_patch_r64(int rows, int pairs, const double *sx, const double *snx,

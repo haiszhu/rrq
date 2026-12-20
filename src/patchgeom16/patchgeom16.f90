@@ -1,5 +1,4 @@
 ! Operator-independent geometry and routing for oriented triangular patches.
-! Extracted from rrq-v2 benchmarks/sphere_solid_angle at 2720f01.
 module patchgeom16
   use iso_fortran_env, only: int64
   use iso_c_binding, only: dp=>c_double, c_int
@@ -83,7 +82,7 @@ contains
     real(dp), intent(in) :: v(2,3)
     integer(c_int), intent(in) :: branch
     real(dp) :: child(2,3)
-    real(dp), parameter :: alpha=0.4516_dp
+    real(dp), parameter :: alpha=0.4563_dp
     integer :: a,b
     if(branch<1.or.branch>6)error stop "pg16_child_r64: invalid branch"
     b=(branch+1)/2
