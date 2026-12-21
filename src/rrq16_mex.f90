@@ -7,13 +7,13 @@ module rrq16_mex_state
   logical :: ready=.false.
 end module
 
-subroutine rrq16_apply_r64(ikernel,nout,m,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv,pot,info)
+subroutine rrq16_apply_r64(ikernel,nin,nout,m,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv,pot,info)
   use rrq16_mex_state
   use rrq16_mod, only: apply => rrq16_apply_r64
   implicit none
   integer(int64), intent(in) :: m
-  integer, intent(in) :: ikernel,nout,self(m)
-  real(real64), intent(in) :: tx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136),sigma(1,136)
+  integer, intent(in) :: ikernel,nin,nout,self(m)
+  real(real64), intent(in) :: tx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136),sigma(nin,136)
   real(real64), intent(in) :: r_vert(3,3),sxbd(3,16,3),sxbd_deriv(3,16,3)
   real(real64), intent(out) :: pot(nout,m)
   integer, intent(out) :: info
@@ -22,27 +22,65 @@ subroutine rrq16_apply_r64(ikernel,nout,m,tx,self,sx,snx,sw,rts,rps,sigma,r_vert
   info=-1
   if (.not.ready) return
   timeinfo=0
-  call apply(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,1,nout,ref,work_apply,timeinfo,info, &
+  call apply(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,nin,nout,ref,work_apply,timeinfo,info, &
        sigma=sigma,pot=pot,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
 end subroutine
 
-subroutine rrq16_matrix_r64(ikernel,nout,m,tx,self,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,A,info)
+subroutine rrq16_matrix_r64(ikernel,nin,nout,m,tx,self,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,A,info)
   use rrq16_mex_state
   use rrq16_mod, only: matrix => rrq16_matrix_r64
   implicit none
   integer(int64), intent(in) :: m
-  integer, intent(in) :: ikernel,nout,self(m)
+  integer, intent(in) :: ikernel,nin,nout,self(m)
   real(real64), intent(in) :: tx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136)
   real(real64), intent(in) :: r_vert(3,3),sxbd(3,16,3),sxbd_deriv(3,16,3)
-  real(real64), intent(out) :: A(nout*m,136)
+  real(real64), intent(out) :: A(nout*m,nin*136)
   integer, intent(out) :: info
   real(real64) :: timeinfo(10)
 
   info=-1
   if (.not.ready) return
   timeinfo=0
-  call matrix(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,1,nout,ref,work_matrix,timeinfo,info, &
+  call matrix(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,nin,nout,ref,work_matrix,timeinfo,info, &
        A=A,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
+end subroutine
+
+subroutine rrq16_traction_apply_r64(ikernel,m,tx,tnx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv,pot,info)
+  use rrq16_mex_state
+  use rrq16_mod, only: apply => rrq16_apply_r64
+  implicit none
+  integer(int64), intent(in) :: m
+  integer, intent(in) :: ikernel,self(m)
+  real(real64), intent(in) :: tx(3,m),tnx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136),sigma(3,136)
+  real(real64), intent(in) :: r_vert(3,3),sxbd(3,16,3),sxbd_deriv(3,16,3)
+  real(real64), intent(out) :: pot(3,m)
+  integer, intent(out) :: info
+  real(real64) :: timeinfo(10)
+
+  info=-1
+  if (.not.ready) return
+  timeinfo=0
+  call apply(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,3,3,ref,work_apply,timeinfo,info, &
+       sigma=sigma,pot=pot,tnx=tnx,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
+end subroutine
+
+subroutine rrq16_traction_matrix_r64(ikernel,m,tx,tnx,self,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,A,info)
+  use rrq16_mex_state
+  use rrq16_mod, only: matrix => rrq16_matrix_r64
+  implicit none
+  integer(int64), intent(in) :: m
+  integer, intent(in) :: ikernel,self(m)
+  real(real64), intent(in) :: tx(3,m),tnx(3,m),sx(3,136),snx(3,136),sw(136),rts(3,136),rps(3,136)
+  real(real64), intent(in) :: r_vert(3,3),sxbd(3,16,3),sxbd_deriv(3,16,3)
+  real(real64), intent(out) :: A(3*m,408)
+  integer, intent(out) :: info
+  real(real64) :: timeinfo(10)
+
+  info=-1
+  if (.not.ready) return
+  timeinfo=0
+  call matrix(ikernel,m,tx,self/=0,sx,snx,sw,rts,rps,3,3,ref,work_matrix,timeinfo,info, &
+       A=A,tnx=tnx,r_vert=r_vert,sxbd=sxbd,sxbd_deriv=sxbd_deriv)
 end subroutine
 
 subroutine rrq16_helm_apply_r64(ikernel,nout,m,zk,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv,pot,info)
@@ -158,6 +196,50 @@ subroutine lp16_helm3ddlp_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,ud)
   complex(real64), intent(out) :: ud(m)
 
   call f(m,tx,n,sx,snx,sw,zk,sigma,ud)
+end subroutine
+
+subroutine lp16_sto3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
+  use iso_fortran_env, only: real64, int64
+  use lp16_sto3d_mod, only: f => lp16_sto3ddlp_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(3,n)
+  real(real64), intent(out) :: ud(3,m)
+
+  call f(m,tx,n,sx,snx,sw,sigma,ud)
+end subroutine
+
+subroutine lp16_sto3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
+  use iso_fortran_env, only: real64, int64
+  use lp16_sto3d_mod, only: f => lp16_sto3dslp_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n),sigma(3,n)
+  real(real64), intent(out) :: us(3,m)
+
+  call f(m,tx,n,sx,sw,sigma,us)
+end subroutine
+
+subroutine lp16_sto3dslpn_direct_r64(m,tx,tnx,n,sx,sw,sigma,usn)
+  use iso_fortran_env, only: real64, int64
+  use lp16_sto3d_mod, only: f => lp16_sto3dslpn_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),tnx(3,m),sx(3,n),sw(n),sigma(3,n)
+  real(real64), intent(out) :: usn(3,m)
+
+  call f(m,tx,tnx,n,sx,sw,sigma,usn)
+end subroutine
+
+subroutine lp16_sto3ddlpn_direct_r64(m,tx,tnx,n,sx,snx,sw,sigma,udn)
+  use iso_fortran_env, only: real64, int64
+  use lp16_sto3d_mod, only: f => lp16_sto3ddlpn_direct_r64
+  implicit none
+  integer(int64), intent(in) :: m,n
+  real(real64), intent(in) :: tx(3,m),tnx(3,m),sx(3,n),snx(3,n),sw(n),sigma(3,n)
+  real(real64), intent(out) :: udn(3,m)
+
+  call f(m,tx,tnx,n,sx,snx,sw,sigma,udn)
 end subroutine
 
 subroutine lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)

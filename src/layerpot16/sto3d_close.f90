@@ -11,9 +11,10 @@ module lp16_sto3d_close_mod
   ! f_j takes the SLP (lp16_lap3dslp_closepanel_r64), which starts from the fit
   ! d of [0; f_j*n] that the gradient (lp16_lap3dslpn_closepanel_r64) also uses.
   ! The gradient part d_i S[(y-c).f] - (x-c)_j d_i S[f_j] = d_i S[(y-x).f] is
-  ! linear in the translated coefficients, so each target combines the four
-  ! translated sets first and takes one edge integrand of the result instead
-  ! of four. On self targets the gradients are principal values, whose jumps
+  ! linear in the translated coefficients. RRQ16 shares backward LocLoc across
+  ! the four gradients and three scalar SLPs. The forward translation path
+  ! combines the four translated sets before evaluating the gradient.
+  ! On self targets the gradients are principal values, whose jumps
   ! -+(1/2) sigma n cancel in u.
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use qa16_lap3d_mod, only: qa16_lap3ddlp_fit_r64, qa16_lap3ddlp_translate_r64, qa16_lap3ddlp_edge_integrand_r64, &
@@ -37,9 +38,14 @@ contains
 
   ! The arguments are those of lp16_lap3dslp_closepanel_r64, with the density
   ! sigma(:,k) at VR node k and the velocity us(:,j) at target j three-vectors.
+  ! RRQ16 supplies factors of Q and the parent self flags on HAR leaves.
   subroutine lp16_sto3dslp_closepanel_r64(m, tx, self, sx, snx, sw, r_vert, nquad, nq, sxbd, sxbd_deriv, &
        qhat, frame, md, if_lu, lu, pivots, fm, local_edge, local_deriv, edge_basis, edge_values, &
-       tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, us, sigma, rfc)
+       tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, us, sigma, rfc, forward_lu, har_leaf)
+#ifdef LP16_APPLE_ARM64
+    use quaternion_lu_mod, only: quaternion_solve
+    use qa16_lap3d_mod, only: qa16_lap3dslp_edge_translate_r64
+#endif
     integer(int64), intent(in) :: m
     real(real64), intent(in) :: tx(3,m)
     logical, intent(in) :: self(m)
@@ -58,6 +64,17 @@ contains
     real(real64), intent(out) :: us(3,m)
     real(real64), intent(in) :: sigma(3,nsource)
     integer(int64), intent(out), optional :: rfc(3,m)
+    logical, intent(in), optional :: forward_lu, har_leaf
+    logical :: forward, leaf
+#ifdef LP16_APPLE_ARM64
+    integer(int64), parameter :: batch=120
+    integer(int32), parameter :: ns=int(nsource,int32), fit_size=4*ns, ncols=15
+    integer(int64) :: first, last, nt, i
+    integer :: col
+    real(real64) :: drhs(4,nsource,4), grhs(3,nsource,4), rhs(nsource,4,ncols), chi_rhs(nsource,4,3)
+    real(real64), allocatable :: moments(:,:,:), chi(:,:,:), val(:,:)
+    external :: dgemm
+#endif
     integer(int64) :: n, nbd, levels(3,m), j, e, k
     real(real64) :: omega(m), d(4,nsource), g(4,nsource), density(nsource,4), normal(3,nsource), c(3)
     real(real64) :: rho(nsource), s(m,3), gs(3,m), xc(3,m), local(3), s1, s3
@@ -70,6 +87,10 @@ contains
     integer :: info
 
     if (m == 0) return
+    forward=.false.
+    if (present(forward_lu)) forward=if_lu.and.forward_lu
+    leaf=.false.
+    if (present(har_leaf)) leaf=har_leaf
     if (.not. if_lu) then
       ! The factor of md^H, as qa16_build_closepanel_precomp_r64 makes it with if_lu.
       lu(:,:,1)=0
@@ -95,15 +116,81 @@ contains
     call solidangle16_evaluate_solid_angle_integral_fast_r64(m,tx,n,3_int64,nq,sxbd, &
          sxbd_deriv,wparam,sxbd_end,qhat,tgl,wgl,legmat,transform_hi,transform_lo, &
          levels,troot,omega)
-    where (self) omega=omega+2*pi
+    where (self.and.(.not.leaf.or.omega < -pi)) omega=omega+2*pi
     if (present(rfc)) rfc=levels
 
     normal=matmul(rot,snx)
-    allocate(txt(3,m),g1(nbd,m),g3(nbd,m),gas(m),at(4,ncoeff,m))
-    allocate(g1_0123(nbd,0:3,m),g3_0123(nbd,0:3,m),gas_0123(0:3,m))
+    allocate(txt(3,m))
     txt=alpha*matmul(rot,tx-spread(origin,2,m))
     c=sum(sx,dim=2)/nsource
     xc=tx-spread(c,2,m)
+    if (forward) then
+#ifdef LP16_APPLE_ARM64
+      ! Q D = [0, rho R n] for the three components of f and (y-c).f.
+      rho=sum((sx-spread(c,2,nsource))*sigma,dim=1)
+      drhs(:,:,1)=0
+      do k=1,nsource
+        do q=1,3
+          drhs(1:3,k,q+1)=sigma(:,k)*normal(q,k)
+          drhs(4,k,q+1)=rho(k)*normal(q,k)
+        end do
+      end do
+      call quaternion_solve(ns,4,lu,pivots,drhs)
+
+      ! Only the three scalar SLPs need Q G = -F D. RHS storage is transposed.
+      do q=1,4
+        call dgemm('N','T',3,ns,ns,-1.0_real64,drhs(:,:,q),4,fm,ns,0.0_real64,grhs(:,:,q),3)
+      end do
+      call quaternion_solve(ns,3,lu,pivots,grhs)
+
+      ! Columns 1:12 project the four gradients via D*conjg(e_i).
+      ! Columns 13:15 accumulate W_alpha G + W_chi D.
+      do f=1,4
+        d=transpose(drhs(f,:,:))
+        col=3*(f-1)
+        rhs(:,1,col+1)= d(2,:)
+        rhs(:,2,col+1)=-d(1,:)
+        rhs(:,3,col+1)=-d(4,:)
+        rhs(:,4,col+1)= d(3,:)
+        rhs(:,1,col+2)= d(3,:)
+        rhs(:,2,col+2)= d(4,:)
+        rhs(:,3,col+2)=-d(1,:)
+        rhs(:,4,col+2)=-d(2,:)
+        rhs(:,1,col+3)= d(4,:)
+        rhs(:,2,col+3)=-d(3,:)
+        rhs(:,3,col+3)= d(2,:)
+        rhs(:,4,col+3)=-d(1,:)
+      end do
+      do f=1,3
+        rhs(:,:,12+f)=grhs(f,:,:)
+        chi_rhs(:,:,f)=drhs(f,:,:)
+      end do
+
+      do first=1,m,batch
+        last=min(first+batch-1,m)
+        nt=last-first+1
+        allocate(moments(nt,nsource,4),chi(nt,nsource,4),val(nt,ncols))
+        call qa16_lap3dslp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv, &
+             edge_basis,edge_values,w1(:,:,first:last),w3(:,:,first:last),omega(first:last),moments,chi)
+        call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
+             rhs,fit_size,0.0_real64,val,int(nt,int32))
+        call dgemm('N','N',int(nt,int32),3,fit_size,1.0_real64,chi,int(nt,int32), &
+             chi_rhs,fit_size,1.0_real64,val(:,13:15),int(nt,int32))
+        do i=1,nt
+          j=first+i-1
+          local=val(i,10:12)-xc(1,j)*val(i,1:3)-xc(2,j)*val(i,4:6)-xc(3,j)*val(i,7:9)
+          us(:,j)=(matmul(local,rot)+val(i,13:15)/alpha)/(8*pi)
+        end do
+        deallocate(moments,chi,val)
+      end do
+      return
+#else
+      error stop 'layerpot16: Stokes SLP forward LU requires Apple NEON'
+#endif
+    end if
+
+    allocate(g1(nbd,m),g3(nbd,m),gas(m),at(4,ncoeff,m))
+    allocate(g1_0123(nbd,0:3,m),g3_0123(nbd,0:3,m),gas_0123(0:3,m))
     allocate(at_comb(4,ncoeff,m))
     do f=1,4
       if (f <= 3) then
@@ -196,10 +283,10 @@ contains
   !   u = D[f] - vec C[[0; sum_j (y-x)_j grad_s f_j]] + (1/(4 pi)) int_edges g_x r x dl/r^3.
   ! The quaternion density vanishes at the target and the edge density g_x near
   ! it. grad_s f_j is the tangential part of the gradient of f_j's fit at the VR
-  ! nodes, g_asvestas(1:3) of the DLP gradient's translation there
-  ! (qa16_lap3ddlpn_edge_integrand_r64), and f_j on the edges that fit's value
-  ! g_asvestas(0). The vector C is the combination of (y-c).grad_s f and the
-  ! grad_s f_j, translated and combined target by target, for c the mean VR node.
+  ! nodes, and f_j on the edges is the value of the same fit. NEON evaluates
+  ! these directly from the three sets of fitted coefficients.
+  ! The vector C combines (y-c).grad_s f and the grad_s f_j at each target,
+  ! for c the mean VR node. NEON shares one backward LocLoc across all seven fits.
   ! The arguments are those of lp16_sto3dslp_closepanel_r64, with the velocity
   ! ud(:,j) at target j.
   ! On the pairs that linepot16 gives singularity swap weights (rfc = 4) the
@@ -209,9 +296,16 @@ contains
   ! rounded values at the 16 nodes of the whole edge leave about
   ! eps (L/d)^2 |f| after the 1/r^3 weights, 1e-11 next to the patch vertices
   ! on the full sphere; a quarter of the edge divides L by 4.
+  ! RRQ16 supplies factors of Q (forward_lu) in place of the usual Q^H.
+  ! On a HAR leaf, self refers to the parent patch.
   subroutine lp16_sto3ddlp_closepanel_r64(m, tx, self, sx, snx, sw, r_vert, nquad, nq, sxbd, sxbd_deriv, &
        qhat, frame, md, if_lu, lu, pivots, fm, local_edge, local_deriv, edge_basis, edge_values, &
-       tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, ud, sigma, rfc)
+       tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, ud, sigma, rfc, forward_lu, har_leaf)
+    use quaternion_lu_mod, only: quaternion_solve
+#ifdef LP16_APPLE_ARM64
+    use qa16_arm_mod, only: qa16_arm_fit_trace3
+    use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64
+#endif
     integer(int64), intent(in) :: m
     real(real64), intent(in) :: tx(3,m)
     logical, intent(in) :: self(m)
@@ -230,8 +324,22 @@ contains
     real(real64), intent(out) :: ud(3,m)
     real(real64), intent(in) :: sigma(3,nsource)
     integer(int64), intent(out), optional :: rfc(3,m)
+    logical, intent(in), optional :: forward_lu, har_leaf
+    logical :: forward, leaf
     integer(int64) :: n, nbd, levels(3,m), i, j, e, k, my
-    real(real64) :: omega(m), a(4,nsource,3), d(4,nsource), density(nsource,4), c(3), xc(3,m), local(3)
+    real(real64) :: omega(m), a(4,nsource,3), d(4,nsource), c(3), xc(3,m), local(3)
+    real(real64) :: scalar_rhs(3,nsource,4), maue_rhs(4,nsource,4)
+#ifdef LP16_APPLE_ARM64
+    integer(int64), parameter :: batch=256
+    integer(int32), parameter :: fit_size=int(4*nsource,int32), ncols=15
+    integer(int64) :: first, last, nt
+    integer :: col
+    real(real64) :: rhs(nsource,4,ncols)
+    real(real64), allocatable :: moments(:,:,:), val(:,:)
+    external :: dgemm
+#endif
+    real(real64) :: grad_trace(nsource,3,3)
+    real(real64), allocatable :: edge_trace(:,:)
     real(real64) :: grads(3,nsource,3), fe(3,3*nquad), r(3), dy(3), g, s1, s3, line(3), nk(3)
     complex(real64), allocatable :: at_y(:,:,:,:), at(:,:,:), at_comb(:,:,:), at_dlp(:,:,:)
     real(real64), allocatable :: ty(:,:), g_y(:,:), none1(:,:,:), none3(:,:,:), none5(:,:,:), nonef(:,:,:)
@@ -250,6 +358,10 @@ contains
     integer :: info
 
     if (m == 0) return
+    forward=.false.
+    if (present(forward_lu)) forward=if_lu.and.forward_lu
+    leaf=.false.
+    if (present(har_leaf)) leaf=har_leaf
     if (.not. if_lu) then
       ! The factor of md^H, as qa16_build_closepanel_precomp_r64 makes it with if_lu.
       lu(:,:,1)=0
@@ -275,14 +387,14 @@ contains
     call solidangle16_evaluate_solid_angle_integral_fast_r64(m,tx,n,3_int64,nq,sxbd, &
          sxbd_deriv,wparam,sxbd_end,qhat,tgl,wgl,legmat,transform_hi,transform_lo, &
          levels,troot,omega)
-    where (self) omega=omega+2*pi
+    where (self.and.(.not.leaf.or.omega < -pi)) omega=omega+2*pi
     if (present(rfc)) rfc=levels
 
     ! The fits of f_j, their gradients at the VR nodes and their values at the
     ! edge nodes, and at the level-2 nodes of the edges with an rfc = 4 pair.
     quarter=[(any(levels(e,:)==4),e=1,3)]
     my=nsource+nbd+4*n*count(quarter)
-    allocate(ty(3,my),at_y(4,ncoeff,0:3,my),g_y(0:3,my),none1(0,3,my),none3(0,3,my),none5(0,3,my),nonef(0,3,my))
+    allocate(ty(3,my),edge_trace(nsource+1:my,3))
     ty(:,:nsource)=sx
     lo=nsource+nbd
     do e=1,3
@@ -293,39 +405,112 @@ contains
       lo=lo+4*n
     end do
     ty=alpha*matmul(rot,ty-spread(origin,2,my))
+    if (forward) then
+      scalar_rhs(:,:,1)=sigma
+      scalar_rhs(:,:,2:4)=0
+      call quaternion_solve(int(nsource),3,lu,pivots,scalar_rhs)
+      do f=1,3
+        a(:,:,f)=transpose(scalar_rhs(f,:,:))
+      end do
+    else
+      do f=1,3
+        call qa16_lap3ddlp_fit_r64(md,sigma(f,:),a(:,:,f),lu,pivots)
+      end do
+    end if
+#ifdef LP16_APPLE_ARM64
+    if (qa16_arm_sme_available()==0) then
+      call qa16_arm_fit_trace3(my,ty,a,grad_trace,edge_trace)
+    else
+#endif
+      allocate(at_y(4,ncoeff,0:3,my),g_y(0:3,my),none1(0,3,my),none3(0,3,my),none5(0,3,my),nonef(0,3,my))
+      do f=1,3
+        call qa16_lap3ddlpn_translate_r64(my,ty,a(:,:,f),at_y)
+        call qa16_lap3ddlpn_edge_integrand_r64(my,ty,0_int64,local_edge,local_deriv,edge_basis, &
+             at_y,none1,none3,none5,g_y,nonef)
+        grad_trace(:,:,f)=transpose(g_y(1:3,:nsource))
+        edge_trace(:,f)=g_y(0,nsource+1:my)
+      end do
+      deallocate(at_y,g_y,none1,none3,none5,nonef)
+#ifdef LP16_APPLE_ARM64
+    end if
+#endif
     do f=1,3
-      call qa16_lap3ddlp_fit_r64(md,sigma(f,:),a(:,:,f),lu,pivots)
-      call qa16_lap3ddlpn_translate_r64(my,ty,a(:,:,f),at_y)
-      call qa16_lap3ddlpn_edge_integrand_r64(my,ty,0_int64,local_edge,local_deriv,edge_basis, &
-           at_y,none1,none3,none5,g_y,nonef)
       do k=1,nsource
         nk=snx(:,k)
-        grads(:,k,f)=alpha*matmul(g_y(1:3,k),rot)
+        grads(:,k,f)=alpha*matmul(grad_trace(k,:,f),rot)
         grads(:,k,f)=grads(:,k,f)-dot_product(nk,grads(:,k,f))*nk
       end do
-      fe(f,:)=g_y(0,nsource+1:nsource+nbd)
+      fe(f,:)=edge_trace(nsource+1:nsource+nbd,f)
       do e=1,3
-        if (quarter(e)) fq(f,:,e)=g_y(0,offset(e)+1:offset(e)+4*n)
+        if (quarter(e)) fq(f,:,e)=edge_trace(offset(e)+1:offset(e)+4*n,f)
       end do
     end do
-    deallocate(at_y,g_y,none1,none3,none5,nonef,ty)
+    deallocate(ty,edge_trace)
 
-    ! vec C of sum_j (y-c)_j grad_s f_j minus (x-c)_j times that of grad_s f_j;
-    ! components i, j, k are 1:3 of g1(:,0:3,:).
-    allocate(txt(3,m),txt3(3,3*m),at(4,ncoeff,m),at_comb(4,ncoeff,m),at_dlp(4,ncoeff,3*m))
+    ! vec C of sum_j (y-c)_j grad_s f_j minus (x-c)_j times that of grad_s f_j.
+    allocate(txt(3,m))
     txt=alpha*matmul(rot,tx-spread(origin,2,m))
     c=sum(sx,dim=2)/nsource
     xc=tx-spread(c,2,m)
-    do f=1,4
-      density(:,1)=0
-      if (f <= 3) then
-        density(:,2:4)=transpose(matmul(rot,grads(:,:,f)))
-      else
-        do k=1,nsource
-          density(k,2:4)=matmul(rot,matmul(grads(:,k,:),sx(:,k)-c))
+    maue_rhs(:,:,1)=0
+    do f=1,3
+      maue_rhs(f,:,2:4)=transpose(matmul(rot,grads(:,:,f)))
+    end do
+    do k=1,nsource
+      maue_rhs(4,k,2:4)=matmul(rot,matmul(grads(:,k,:),sx(:,k)-c))
+    end do
+    if (forward) call quaternion_solve(int(nsource),4,lu,pivots,maue_rhs)
+#ifdef LP16_APPLE_ARM64
+    if (qa16_arm_sme_available()==0) then
+      ! Columns 1:12 take the three vector components of each Maue fit
+      ! through the scalar DLP moments using d*conjg(e_i). Columns 13:15 give D[f].
+      do f=1,4
+        if (forward) then
+          d=transpose(maue_rhs(f,:,:))
+        else
+          call qa16_lap3ddlp_fit_r64(md,maue_rhs(f,:,:),d,lu,pivots)
+        end if
+        col=3*(f-1)
+        rhs(:,1,col+1)= d(2,:)
+        rhs(:,2,col+1)=-d(1,:)
+        rhs(:,3,col+1)=-d(4,:)
+        rhs(:,4,col+1)= d(3,:)
+        rhs(:,1,col+2)= d(3,:)
+        rhs(:,2,col+2)= d(4,:)
+        rhs(:,3,col+2)=-d(1,:)
+        rhs(:,4,col+2)=-d(2,:)
+        rhs(:,1,col+3)= d(4,:)
+        rhs(:,2,col+3)=-d(3,:)
+        rhs(:,3,col+3)= d(2,:)
+        rhs(:,4,col+3)=-d(1,:)
+      end do
+      do f=1,3
+        rhs(:,:,12+f)=transpose(a(:,:,f))
+      end do
+      do first=1,m,batch
+        last=min(first+batch-1,m)
+        nt=last-first+1
+        allocate(moments(nt,nsource,4),val(nt,ncols))
+        call qa16_lap3ddlp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv,edge_basis, &
+             w1(:,:,first:last),w3(:,:,first:last),omega(first:last),moments)
+        call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
+             rhs,fit_size,0.0_real64,val,int(nt,int32))
+        do i=1,nt
+          j=first+i-1
+          local=val(i,10:12)-xc(1,j)*val(i,1:3)-xc(2,j)*val(i,4:6)-xc(3,j)*val(i,7:9)
+          ud(:,j)=-(matmul(local,rot)+val(i,13:15))/(4*pi)
         end do
+        deallocate(moments,val)
+      end do
+    else
+#endif
+    allocate(txt3(3,3*m),at(4,ncoeff,m),at_comb(4,ncoeff,m),at_dlp(4,ncoeff,3*m))
+    do f=1,4
+      if (forward) then
+        d=transpose(maue_rhs(f,:,:))
+      else
+        call qa16_lap3ddlp_fit_r64(md,maue_rhs(f,:,:),d,lu,pivots)
       end if
-      call qa16_lap3ddlp_fit_r64(md,density,d,lu,pivots)
       call qa16_lap3ddlp_translate_r64(m,txt,d,at)
       if (f == 4) then
         at_comb=at_comb+at
@@ -378,6 +563,9 @@ contains
         ud(f,j)=ud(f,j)-(s1+s3+hgas(i)*omega(j))/(4*pi)
       end do
     end do
+#ifdef LP16_APPLE_ARM64
+    end if
+#endif
 
     ! The edges' g_x r x dl/r^3 on the 1/R^3 weights, as the solid angle's
     ! gradient takes them in lp16_lap3ddlpn_closepanel_r64 (r there is y-x).
@@ -449,21 +637,21 @@ contains
   ! weights only. With c the mean VR node and s = n.f,
   ! W[v] = sum_m a_m G_m - (a.(x-c)) W[f] for G_m = (y-c)_m W[f] + s e_m
   ! + (f_m - 2 n_m s) n, four densities that do not depend on the target,
-  ! translated once and combined target by target before one edge integrand,
-  ! as the Stokes DLP combines its four. grad_s f_j and grad_s n_m are the
-  ! tangential gradients of their fits at the VR nodes, and f and n on the edges
-  ! those fits' values; both are linear in the fits' coefficients through maps of
-  ! the patch alone, the frame gradient's from qa16_omegasdlp_r64's moments for
-  ! omega 1 and no edges, as in the DLP gradient's rows
-  ! (lp16_lap3ddlpn_closepanel_r64), and the scalar rows of
-  ! qa16_lap3ddlp_build_matrix_r64 at the edge nodes; f and n take one
-  ! quaternion fit each. The edge term runs on the
+  ! combined with the three gradients using one backward LocLoc per NEON batch.
+  ! The surface gradients and edge values of f and n come from one vector
+  ! quaternion fit each. RRQ16 supplies forward factors of Q and the parent
+  ! self flags on HAR leaves. The edge term runs on the
   ! quarters of the edges with an rfc = 4 pair, as the Stokes DLP's does. The
   ! arguments are those of lp16_sto3ddlp_closepanel_r64, with the target
   ! normals tnx and the traction usn(:,j) at target j.
   subroutine lp16_sto3dslpn_closepanel_r64(m, tx, tnx, self, sx, snx, sw, r_vert, nquad, nq, sxbd, sxbd_deriv, &
        qhat, frame, md, if_lu, lu, pivots, fm, local_edge, local_deriv, edge_basis, edge_values, &
-       tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, usn, sigma, rfc)
+       tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, usn, sigma, rfc, forward_lu, har_leaf)
+#ifdef LP16_APPLE_ARM64
+    use quaternion_lu_mod, only: quaternion_solve
+    use qa16_arm_mod, only: qa16_arm_fit_trace3
+    use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64
+#endif
     integer(int64), intent(in) :: m
     real(real64), intent(in) :: tx(3,m), tnx(3,m)
     logical, intent(in) :: self(m)
@@ -482,11 +670,22 @@ contains
     real(real64), intent(out) :: usn(3,m)
     real(real64), intent(in) :: sigma(3,nsource)
     integer(int64), intent(out), optional :: rfc(3,m)
+    logical, intent(in), optional :: forward_lu, har_leaf
+    logical :: forward, leaf
+    real(real64) :: trace_rhs(2,nsource,4), fits(7,nsource,4)
+#ifdef LP16_APPLE_ARM64
+    integer(int64), parameter :: batch=256
+    integer(int32), parameter :: fit_size=int(4*nsource,int32), ncols=12
+    integer(int64) :: first, last, nt
+    integer :: col
+    real(real64) :: trace_a(4,nsource,3), projected(nsource,4), rhs(nsource,4,ncols)
+    real(real64), allocatable :: moments(:,:,:), val(:,:)
+#endif
     integer(int64) :: n, nbd, levels(3,m), i, j, e, k, kk, my, s, lo, hi, level, me, offset(3)
-    real(real64) :: omega(m), a(4,nsource), d(4,nsource), density(nsource,4), c(3), xc(3,m), local(3)
+    real(real64) :: omega(m), a(4,nsource), d(4,nsource), c(3), xc(3,m), local(3)
     real(real64) :: grads(3,nsource,6), fe(6,3*nquad), fq(6,4*nquad,3), kappa(nsource)
     real(real64) :: v(3), nk(3), coef, r(3), dy(3), ne(3), fv(3), an(3), g, s1, s3, line(3), sk, gs(3)
-    real(real64) :: wf(3,nsource), sxt(3,nsource), none(0,nsource), ones(nsource), zeros(3,nsource), acolt(6,4*nsource)
+    real(real64) :: wf(3,nsource), none(0,nsource), ones(nsource), zeros(3,nsource), acolt(6,4*nsource)
     complex(real64), allocatable :: at(:,:,:), at_comb(:,:,:), at3(:,:,:), ialpha4(:,:,:,:)
     real(real64), allocatable :: ty(:,:), gmom(:,:,:,:), be(:,:), gv(:,:,:), edge(:,:)
     real(real64), allocatable :: txt(:,:), txt3(:,:), g1(:,:,:), g3(:,:,:), gas(:,:)
@@ -503,6 +702,17 @@ contains
     integer :: info
 
     if (m == 0) return
+    forward=.false.
+    if (present(forward_lu)) forward=if_lu.and.forward_lu
+    leaf=.false.
+    if (present(har_leaf)) leaf=har_leaf
+    if (forward) then
+#ifdef LP16_APPLE_ARM64
+      if (qa16_arm_sme_available()/=0) error stop 'layerpot16: Stokes SLPn forward LU requires Apple NEON'
+#else
+      error stop 'layerpot16: Stokes SLPn forward LU requires Apple NEON'
+#endif
+    end if
     if (.not. if_lu) then
       ! The factor of md^H, as qa16_build_closepanel_precomp_r64 makes it with if_lu.
       lu(:,:,1)=0
@@ -528,50 +738,41 @@ contains
     call solidangle16_evaluate_solid_angle_integral_fast_r64(m,tx,n,3_int64,nq,sxbd, &
          sxbd_deriv,wparam,sxbd_end,qhat,tgl,wgl,legmat,transform_hi,transform_lo, &
          levels,troot,omega)
-    where (self) omega=omega+2*pi
+    where (self.and.(.not.leaf.or.omega < -pi)) omega=omega+2*pi
     if (present(rfc)) rfc=levels
 
     ! The fits of f_j and n_m, their frame gradients at the VR nodes and values
     ! at the edge nodes, and at the level-2 nodes of the edges with an rfc = 4 pair.
     quarter=[(any(levels(e,:)==4),e=1,3)]
     my=nbd+4*n*count(quarter)
-    allocate(ty(3,my))
+    allocate(ty(3,nsource+my))
+    ty(:,:nsource)=sx
     lo=nbd
     do e=1,3
-      ty(:,(e-1)*n+1:e*n)=sxbd(:,:n,e)
+      ty(:,nsource+(e-1)*n+1:nsource+e*n)=sxbd(:,:n,e)
       offset(e)=lo
       if (.not.quarter(e)) cycle
-      ty(:,lo+1:lo+4*n)=sxbd(:,n+1:5*n,e)
+      ty(:,nsource+lo+1:nsource+lo+4*n)=sxbd(:,n+1:5*n,e)
       lo=lo+4*n
     end do
-    allocate(be(4*my,4*nsource))
-    call qa16_lap3ddlp_build_matrix_r64(my,alpha*matmul(rot,ty-spread(origin,2,my)),be)
-    sxt=alpha*matmul(rot,sx-spread(origin,2,nsource))
-    ones=1
-    zeros=0
-    allocate(ialpha4(4,ncoeff,0:3,nsource),gmom(nsource,4*nsource,1,3))
-    call qa16_build_tc_chialpha_r64(nsource,sxt,0_int64,local_edge,local_deriv,edge_basis, &
-         none,none,none,ones,zeros,ialpha4)
-    call qa16_omegasdlp_r64(nsource,sxt,ialpha4,gmom,gradient=.true.)
-    deallocate(ialpha4)
-    ! f and n each take one fit of [0; R v]. The fit is sum_k U_k(y) a_k with
-    ! U_k pure and a_k on the right, so v's frame component i is the scalar part
-    ! of the fit with coefficients a ebar_i, and world component j that of
-    ! sum_i R(i,j) a ebar_i: columns 3(f-1)+j of acolt, ordered as a(cc,kk) at
-    ! (cc-1)*136+kk. gmom(k,(cc-1)*136+kk,1,comp) weighs it in frame component
-    ! comp of the scalar part's gradient at node k, be(j,(cc-1)*136+kk) in the
-    ! value at edge node j.
-    density(:,1)=0
+    ty=alpha*matmul(rot,ty-spread(origin,2,nsource+my))
+
+    ! Right multiplication by [0,-R(:,j)] extracts the world component j
+    ! of the fitted vector, including the cross terms of its quaternion extension.
+    trace_rhs(:,:,1)=0
+    do k=1,nsource
+      trace_rhs(1,k,2:4)=matmul(rot,sigma(:,k))
+      trace_rhs(2,k,2:4)=matmul(rot,snx(:,k))
+    end do
+#ifdef LP16_APPLE_ARM64
+    if (forward) call quaternion_solve(int(nsource),2,lu,pivots,trace_rhs)
+#endif
     do f=1,2
-      do k=1,nsource
-        if (f == 1) then
-          v=sigma(:,k)
-        else
-          v=snx(:,k)
-        end if
-        density(k,2:4)=rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3)
-      end do
-      call qa16_lap3ddlp_fit_r64(md,density,a,lu,pivots)
+      if (forward) then
+        a=transpose(trace_rhs(f,:,:))
+      else
+        call qa16_lap3ddlp_fit_r64(md,trace_rhs(f,:,:),a,lu,pivots)
+      end if
       do j=1,3
         kk=3*(f-1)+j
         acolt(kk,1:nsource)=rot(1,j)*a(2,:)+rot(2,j)*a(3,:)+rot(3,j)*a(4,:)
@@ -582,25 +783,48 @@ contains
     end do
     allocate(gv(nsource,3,6),edge(my,6))
 #ifdef LP16_APPLE_ARM64
-    if (qa16_arm_sme_available() /= 0) then
-      ! qa16_arm_gemm takes its right factor row-major: acolt.
-      do comp=1,3
-        call qa16_arm_gemm(int(nsource,int64),6_int64,int(4*nsource,int64),gmom(1,1,1,comp),int(nsource,int64), &
-             acolt,6_int64,gv(1,comp,1),int(3*nsource,int64),0)
+    if (forward) then
+      do f=1,6,3
+        do comp=1,4
+          trace_a(comp,:,:)=transpose(acolt(f:f+2,(comp-1)*nsource+1:comp*nsource))
+        end do
+        call qa16_arm_fit_trace3(nsource+my,ty,trace_a,gv(:,:,f:f+2),edge(:,f:f+2))
       end do
-      call qa16_arm_gemm(my,6_int64,int(4*nsource,int64),be,4*my,acolt,6_int64,edge,my,0)
     else
 #endif
-      do comp=1,3
-        call dgemm('N','T',int(nsource,int32),6_int32,int(4*nsource,int32),1.0_real64,gmom(1,1,1,comp), &
-             int(nsource,int32),acolt,6_int32,0.0_real64,gv(1,comp,1),int(3*nsource,int32))
-      end do
-      call dgemm('N','T',int(my,int32),6_int32,int(4*nsource,int32),1.0_real64,be,int(4*my,int32),acolt,6_int32, &
-           0.0_real64,edge,int(my,int32))
+      allocate(be(4*my,4*nsource))
+      call qa16_lap3ddlp_build_matrix_r64(my,ty(:,nsource+1:),be)
+      ones=1
+      zeros=0
+      allocate(ialpha4(4,ncoeff,0:3,nsource),gmom(nsource,4*nsource,1,3))
+      call qa16_build_tc_chialpha_r64(nsource,ty(:,:nsource),0_int64,local_edge,local_deriv,edge_basis, &
+           none,none,none,ones,zeros,ialpha4)
+      call qa16_omegasdlp_r64(nsource,ty(:,:nsource),ialpha4,gmom,gradient=.true.)
+      deallocate(ialpha4)
+#ifdef LP16_APPLE_ARM64
+      if (qa16_arm_sme_available() /= 0) then
+        ! qa16_arm_gemm takes its right factor row-major: acolt.
+        do comp=1,3
+          call qa16_arm_gemm(int(nsource,int64),6_int64,int(4*nsource,int64),gmom(1,1,1,comp),int(nsource,int64), &
+               acolt,6_int64,gv(1,comp,1),int(3*nsource,int64),0)
+        end do
+        call qa16_arm_gemm(my,6_int64,int(4*nsource,int64),be,4*my,acolt,6_int64,edge,my,0)
+      else
+#endif
+        do comp=1,3
+          call dgemm('N','T',int(nsource,int32),6_int32,int(4*nsource,int32),1.0_real64,gmom(1,1,1,comp), &
+               int(nsource,int32),acolt,6_int32,0.0_real64,gv(1,comp,1),int(3*nsource,int32))
+        end do
+        call dgemm('N','T',int(my,int32),6_int32,int(4*nsource,int32),1.0_real64,be,int(4*my,int32),acolt,6_int32, &
+             0.0_real64,edge,int(my,int32))
+#ifdef LP16_APPLE_ARM64
+      end if
+#endif
+      deallocate(gmom,be)
 #ifdef LP16_APPLE_ARM64
     end if
 #endif
-    deallocate(gmom,be,ty)
+    deallocate(ty)
     do f=1,6
       do k=1,nsource
         nk=snx(:,k)
@@ -626,17 +850,72 @@ contains
       kappa(k)=grads(1,k,4)+grads(2,k,5)+grads(3,k,6)
     end do
 
+    ! The seven vector densities are W[f], G_1:3 and f_1:3 n, in that order.
+    allocate(txt(3,m))
+    txt=alpha*matmul(rot,tx-spread(origin,2,m))
+    c=sum(sx,dim=2)/nsource
+    xc=tx-spread(c,2,m)
+    fits(:,:,1)=0
+    do k=1,nsource
+      nk=snx(:,k)
+      sk=dot_product(nk,sigma(:,k))
+      gs=0
+      do i=1,3
+        gs=gs+nk(i)*grads(:,k,i)+sigma(i,k)*grads(:,k,3+i)
+      end do
+      wf(:,k)=gs+(grads(1,k,1)+grads(2,k,2)+grads(3,k,3)-kappa(k)*sk)*nk
+      fits(1,k,2:4)=matmul(rot,wf(:,k))
+      do q=1,3
+        v=(sx(q,k)-c(q))*wf(:,k)+(sigma(q,k)-2*nk(q)*sk)*nk
+        v(q)=v(q)+sk
+        fits(q+1,k,2:4)=matmul(rot,v)
+        fits(q+4,k,2:4)=matmul(rot,sigma(q,k)*nk)
+      end do
+    end do
+
+#ifdef LP16_APPLE_ARM64
+    if (forward) then
+      call quaternion_solve(int(nsource),7,lu,pivots,fits)
+      ! Columns 1:3 give C[W]. Column 3*j+i combines C[G_j]_i and
+      ! d_j S[f_i] in physical coordinates before the moment contraction.
+      do f=1,7
+        d=transpose(fits(f,:,:))
+        do q=1,3
+          projected(:,1)= rot(1,q)*d(2,:)+rot(2,q)*d(3,:)+rot(3,q)*d(4,:)
+          projected(:,2)=-rot(1,q)*d(1,:)+rot(2,q)*d(4,:)-rot(3,q)*d(3,:)
+          projected(:,3)=-rot(1,q)*d(4,:)-rot(2,q)*d(1,:)+rot(3,q)*d(2,:)
+          projected(:,4)= rot(1,q)*d(3,:)-rot(2,q)*d(2,:)-rot(3,q)*d(1,:)
+          if (f<=4) then
+            rhs(:,:,3*(f-1)+q)=projected
+          else
+            col=3*q+(f-4)
+            rhs(:,:,col)=rhs(:,:,col)+projected
+          end if
+        end do
+      end do
+      do first=1,m,batch
+        last=min(first+batch-1,m)
+        nt=last-first+1
+        allocate(moments(nt,nsource,4),val(nt,ncols))
+        call qa16_lap3ddlp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv,edge_basis, &
+             w1(:,:,first:last),w3(:,:,first:last),omega(first:last),moments)
+        call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
+             rhs,fit_size,0.0_real64,val,int(nt,int32))
+        do i=1,nt
+          j=first+i-1
+          an=tnx(:,j)
+          usn(:,j)=(an(1)*val(i,4:6)+an(2)*val(i,7:9)+an(3)*val(i,10:12) &
+                    -dot_product(an,xc(:,j))*val(i,1:3))/(4*pi)
+        end do
+        deallocate(moments,val)
+      end do
+    else
+#endif
     ! (a.grad) S[f]: vec C[[0; f_i n]] for the three f_i as 3m targets of one
     ! edge integrand, each dotted with the target's normal.
-    allocate(txt(3,m),txt3(3,3*m),at(4,ncoeff,m),at3(4,ncoeff,3*m))
-    txt=alpha*matmul(rot,tx-spread(origin,2,m))
-    density(:,1)=0
+    allocate(txt3(3,3*m),at(4,ncoeff,m),at3(4,ncoeff,3*m))
     do i=1,3
-      do k=1,nsource
-        v=sigma(i,k)*snx(:,k)
-        density(k,2:4)=rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3)
-      end do
-      call qa16_lap3ddlp_fit_r64(md,density,d,lu,pivots)
+      call qa16_lap3ddlp_fit_r64(md,fits(i+4,:,:),d,lu,pivots)
       call qa16_lap3ddlp_translate_r64(m,txt,d,at3(:,:,(i-1)*m+1:i*m))
       txt3(:,(i-1)*m+1:i*m)=txt
     end do
@@ -666,32 +945,9 @@ contains
 
     ! grad div S[v]: vec C of sum_m a_m G_m - (a.(x-c)) W[f], components i, j, k
     ! of g1(:,0:3,:).
-    c=sum(sx,dim=2)/nsource
-    xc=tx-spread(c,2,m)
-    do k=1,nsource
-      nk=snx(:,k)
-      sk=dot_product(nk,sigma(:,k))
-      gs=0
-      do i=1,3
-        gs=gs+nk(i)*grads(:,k,i)+sigma(i,k)*grads(:,k,3+i)
-      end do
-      wf(:,k)=gs+(grads(1,k,1)+grads(2,k,2)+grads(3,k,3)-kappa(k)*sk)*nk
-    end do
     allocate(at_comb(4,ncoeff,m))
-    density(:,1)=0
     do q=0,3
-      do k=1,nsource
-        nk=snx(:,k)
-        if (q == 0) then
-          v=wf(:,k)
-        else
-          sk=dot_product(nk,sigma(:,k))
-          v=(sx(q,k)-c(q))*wf(:,k)+(sigma(q,k)-2*nk(q)*sk)*nk
-          v(q)=v(q)+sk
-        end if
-        density(k,2:4)=rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3)
-      end do
-      call qa16_lap3ddlp_fit_r64(md,density,d,lu,pivots)
+      call qa16_lap3ddlp_fit_r64(md,fits(q+1,:,:),d,lu,pivots)
       call qa16_lap3ddlp_translate_r64(m,txt,d,at)
       do j=1,m
         if (q == 0) then
@@ -720,7 +976,11 @@ contains
       end do
       usn(:,j)=usn(:,j)+(rot(1,:)*local(1)+rot(2,:)*local(2)+rot(3,:)*local(3))/(4*pi)
     end do
-    deallocate(at_comb,g1,g3,gas,txt)
+    deallocate(at_comb,g1,g3,gas)
+#ifdef LP16_APPLE_ARM64
+    end if
+#endif
+    deallocate(txt)
 
     ! The edges' (((n x v).dl) r - (n.v) r x dl)/r^3 for v = ((y-x).a) f on the
     ! 1/R^3 weights, r here y-x, so the term is subtracted; an rfc = 4 pair takes

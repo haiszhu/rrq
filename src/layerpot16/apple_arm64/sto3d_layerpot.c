@@ -3,6 +3,7 @@
 #if !defined(__APPLE__) || !defined(__aarch64__)
 #error "This implementation requires Apple ARM64."
 #endif
+#include <arm_neon.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -11,6 +12,211 @@ extern void lp16_sto3dsd_neon(size_t,size_t,const double*,const double*,double*)
 extern void lp16_sto3ds_neon(size_t,size_t,const double*,const double*,double*);
 extern void lp16_sto3dd_neon(size_t,size_t,const double*,const double*,double*);
 static const double pi8=0.039788735772973833942220940843128591;
+
+// Weighted stresslet in xx, xy, xz, yy, yz, zz order for two targets.
+static inline void stresslet(int j,const double *sx,const double *sn,const double *sw,
+                             float64x2x3_t t,float64x2_t h[6]) {
+    float64x2_t x=t.val[0]-sx[3*j],y=t.val[1]-sx[3*j+1],z=t.val[2]-sx[3*j+2];
+    const float64x2_t rr=x*x+y*y+z*z,one=vdupq_n_f64(1.0);
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.e-300));
+    const float64x2_t inv=vdivq_f64(one,vsqrtq_f64(vbslq_f64(keep,rr,one)));
+    x*=inv;
+    y*=inv;
+    z*=inv;
+    const float64x2_t dot=x*sn[3*j]+y*sn[3*j+1]+z*sn[3*j+2];
+    const float64x2_t w=vbslq_f64(keep,(6.0*pi8*sw[j])*(inv*inv)*dot,vdupq_n_f64(0.0));
+    h[0]=w*x*x;
+    h[1]=w*x*y;
+    h[2]=w*x*z;
+    h[3]=w*y*y;
+    h[4]=w*y*z;
+    h[5]=w*z*z;
+}
+
+static inline void stresslet_store(double *dst,const float64x2_t h[6],int both) {
+    for(int q=0;q<6;q+=2) {
+        vst1q_f64(dst+q,vzip1q_f64(h[q],h[q+1]));
+        if(both)vst1q_f64(dst+6+q,vzip2q_f64(h[q],h[q+1]));
+    }
+}
+
+void lp16_sto3ddlp_paired_matrix_r64(int64_t m,const double *tx,int64_t n,
+        const double *sx,const double *sn,const double *sw,const int *pair_a,const int *pair_b,
+        int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1,paired=j<nodd,b=paired?pair_b[j]-1:a;
+        double *even=k+6*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int both=i+1<m;
+            const float64x2x3_t t=both?vld3q_f64(tx+3*i):vld3q_dup_f64(tx+3*i);
+            float64x2_t f[6],g[6];
+            stresslet(a,sx,sn,sw,t,f);
+            if(paired) {
+                stresslet(b,sx,sn,sw,t,g);
+                for(int q=0;q<6;q++) {
+                    const float64x2_t diff=f[q]-g[q];
+                    f[q]+=g[q];
+                    g[q]=diff;
+                }
+                stresslet_store(even+6*m*neven+6*i,g,both);
+            }
+            stresslet_store(even+6*i,f,both);
+        }
+    }
+}
+
+// SLP traction uses the negative stresslet and one normal per target lane.
+static inline void traction_stresslet(int j,const double *sx,const double *sw,
+                                      float64x2x3_t t,float64x2x3_t tn,float64x2_t h[6]) {
+    float64x2_t x=t.val[0]-sx[3*j],y=t.val[1]-sx[3*j+1],z=t.val[2]-sx[3*j+2];
+    const float64x2_t rr=x*x+y*y+z*z,one=vdupq_n_f64(1.0);
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.e-300));
+    const float64x2_t inv=vdivq_f64(one,vsqrtq_f64(vbslq_f64(keep,rr,one)));
+    x*=inv;
+    y*=inv;
+    z*=inv;
+    const float64x2_t dot=x*tn.val[0]+y*tn.val[1]+z*tn.val[2];
+    const float64x2_t w=vbslq_f64(keep,(-6.0*pi8*sw[j])*(inv*inv)*dot,vdupq_n_f64(0.0));
+    h[0]=w*x*x;
+    h[1]=w*x*y;
+    h[2]=w*x*z;
+    h[3]=w*y*y;
+    h[4]=w*y*z;
+    h[5]=w*z*z;
+}
+
+void lp16_sto3dslpn_paired_matrix_r64(int64_t m,const double *tx,const double *tnx,
+        int64_t n,const double *sx,const double *sw,const int *pair_a,const int *pair_b,
+        int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1,paired=j<nodd,b=paired?pair_b[j]-1:a;
+        double *even=k+6*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int both=i+1<m;
+            const float64x2x3_t t=both?vld3q_f64(tx+3*i):vld3q_dup_f64(tx+3*i);
+            const float64x2x3_t tn=both?vld3q_f64(tnx+3*i):vld3q_dup_f64(tnx+3*i);
+            float64x2_t f[6],g[6];
+            traction_stresslet(a,sx,sw,t,tn,f);
+            if(paired) {
+                traction_stresslet(b,sx,sw,t,tn,g);
+                for(int q=0;q<6;q++) {
+                    const float64x2_t diff=f[q]-g[q];
+                    f[q]+=g[q];
+                    g[q]=diff;
+                }
+                stresslet_store(even+6*m*neven+6*i,g,both);
+            }
+            stresslet_store(even+6*i,f,both);
+        }
+    }
+}
+
+// DLP traction has distinct source and target normals. Store all three columns.
+static inline void dlp_traction(int j,const double *sx,const double *sn,const double *sw,
+                                float64x2x3_t t,float64x2x3_t a,float64x2_t h[9]) {
+    const double *n=sn+3*j;
+    float64x2_t d[3]={t.val[0]-sx[3*j],t.val[1]-sx[3*j+1],t.val[2]-sx[3*j+2]};
+    const float64x2_t rr=d[0]*d[0]+d[1]*d[1]+d[2]*d[2],one=vdupq_n_f64(1.0);
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.e-300));
+    const float64x2_t inv=vdivq_f64(one,vsqrtq_f64(vbslq_f64(keep,rr,one)));
+    for(int q=0;q<3;q++)d[q]*=inv;
+    const float64x2_t da=d[0]*a.val[0]+d[1]*a.val[1]+d[2]*a.val[2];
+    const float64x2_t dn=d[0]*n[0]+d[1]*n[1]+d[2]*n[2];
+    const float64x2_t an=a.val[0]*n[0]+a.val[1]*n[1]+a.val[2]*n[2];
+    const float64x2_t w=vbslq_f64(keep,(2.0*pi8*sw[j])*(inv*inv)*inv,vdupq_n_f64(0.0));
+    const float64x2_t diag=da*dn;
+    for(int col=0;col<3;col++) {
+        const float64x2_t b=(an-10.0*diag)*d[col]+dn*a.val[col],p=da*d[col];
+        for(int row=0;row<3;row++) {
+            float64x2_t v=d[row]*b+n[row]*p;
+            if(row==col)v+=diag;
+            h[3*col+row]=w*(2.0*a.val[row]*n[col]+3.0*v);
+        }
+    }
+}
+
+static inline void dlp_traction_store(double *dst,const float64x2_t h[9],int both) {
+    for(int q=0;q<8;q+=2) {
+        vst1q_f64(dst+q,vzip1q_f64(h[q],h[q+1]));
+        if(both)vst1q_f64(dst+9+q,vzip2q_f64(h[q],h[q+1]));
+    }
+    vst1q_lane_f64(dst+8,h[8],0);
+    if(both)vst1q_lane_f64(dst+17,h[8],1);
+}
+
+void lp16_sto3ddlpn_paired_matrix_r64(int64_t m,const double *tx,const double *tnx,
+        int64_t n,const double *sx,const double *sn,const double *sw,const int *pair_a,const int *pair_b,
+        int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1,paired=j<nodd,b=paired?pair_b[j]-1:a;
+        double *even=k+9*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int both=i+1<m;
+            const float64x2x3_t t=both?vld3q_f64(tx+3*i):vld3q_dup_f64(tx+3*i);
+            const float64x2x3_t tn=both?vld3q_f64(tnx+3*i):vld3q_dup_f64(tnx+3*i);
+            float64x2_t f[9],g[9];
+            dlp_traction(a,sx,sn,sw,t,tn,f);
+            if(paired) {
+                dlp_traction(b,sx,sn,sw,t,tn,g);
+                for(int q=0;q<9;q++) {
+                    const float64x2_t diff=f[q]-g[q];
+                    f[q]+=g[q];
+                    g[q]=diff;
+                }
+                dlp_traction_store(even+9*m*neven+9*i,g,both);
+            }
+            dlp_traction_store(even+9*i,f,both);
+        }
+    }
+}
+
+// The unit-viscosity Stokeslet uses the same six-entry layout as the stresslet.
+static inline void stokeslet(int j,const double *sx,const double *sw,
+                             float64x2x3_t t,float64x2_t h[6]) {
+    float64x2_t x=t.val[0]-sx[3*j],y=t.val[1]-sx[3*j+1],z=t.val[2]-sx[3*j+2];
+    const float64x2_t rr=x*x+y*y+z*z,one=vdupq_n_f64(1.0);
+    const uint64x2_t keep=vcgtq_f64(rr,vdupq_n_f64(1.e-300));
+    const float64x2_t inv=vdivq_f64(one,vsqrtq_f64(vbslq_f64(keep,rr,one)));
+    const float64x2_t w=vbslq_f64(keep,(pi8*sw[j])*inv,vdupq_n_f64(0.0));
+    x*=inv;
+    y*=inv;
+    z*=inv;
+    h[0]=w*(one+x*x);
+    h[1]=w*x*y;
+    h[2]=w*x*z;
+    h[3]=w*(one+y*y);
+    h[4]=w*y*z;
+    h[5]=w*(one+z*z);
+}
+
+void lp16_sto3dslp_paired_matrix_r64(int64_t m,const double *tx,int64_t n,
+        const double *sx,const double *sw,const int *pair_a,const int *pair_b,
+        int neven,int nodd,double *k) {
+    if(m<=0 || n<=0)return;
+    for(int j=0;j<neven;j++) {
+        const int a=pair_a[j]-1,paired=j<nodd,b=paired?pair_b[j]-1:a;
+        double *even=k+6*m*j;
+        for(int64_t i=0;i<m;i+=2) {
+            const int both=i+1<m;
+            const float64x2x3_t t=both?vld3q_f64(tx+3*i):vld3q_dup_f64(tx+3*i);
+            float64x2_t f[6],g[6];
+            stokeslet(a,sx,sw,t,f);
+            if(paired) {
+                stokeslet(b,sx,sw,t,g);
+                for(int q=0;q<6;q++) {
+                    const float64x2_t diff=f[q]-g[q];
+                    f[q]+=g[q];
+                    g[q]=diff;
+                }
+                stresslet_store(even+6*m*neven+6*i,g,both);
+            }
+            stresslet_store(even+6*i,f,both);
+        }
+    }
+}
 
 // True remainder sources/targets, using the same density-weighted coefficients.
 static void tail(size_t n,const double *tx,const double *g,double *v,

@@ -6,10 +6,48 @@ module lp16_sto3d_mod
   implicit none
   private
   public :: lp16_sto3dslp_direct_r64, lp16_sto3ddlp_direct_r64, lp16_sto3dsdlp_direct_r64
+  public :: lp16_sto3ddlp_paired_matrix_r64, lp16_sto3dslp_paired_matrix_r64
+  public :: lp16_sto3dslpn_paired_matrix_r64, lp16_sto3ddlpn_paired_matrix_r64
 
   public :: lp16_sto3dslpn_direct_r64, lp16_sto3ddlpn_direct_r64, lp16_sto3dsdlpn_direct_r64
 
   interface
+    subroutine lp16_sto3dslp_paired_matrix_r64(m,tx,n,sx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_sto3dslp_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t),value :: m,n
+      integer(c_int),value :: neven,nodd
+      real(c_double),intent(in) :: tx(3,m),sx(3,n),sw(n)
+      integer(c_int),intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double),intent(out) :: K(6*m*n)
+    end subroutine
+    subroutine lp16_sto3ddlp_paired_matrix_r64(m,tx,n,sx,snx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_sto3ddlp_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t),value :: m,n
+      integer(c_int),value :: neven,nodd
+      real(c_double),intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
+      integer(c_int),intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double),intent(out) :: K(6*m*n)
+    end subroutine
+    subroutine lp16_sto3dslpn_paired_matrix_r64(m,tx,tnx,n,sx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_sto3dslpn_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t),value :: m,n
+      integer(c_int),value :: neven,nodd
+      real(c_double),intent(in) :: tx(3,m),tnx(3,m),sx(3,n),sw(n)
+      integer(c_int),intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double),intent(out) :: K(6*m*n)
+    end subroutine
+    subroutine lp16_sto3ddlpn_paired_matrix_r64(m,tx,tnx,n,sx,snx,sw,pair_a,pair_b,neven,nodd,K) &
+        bind(C,name='lp16_sto3ddlpn_paired_matrix_r64')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t),value :: m,n
+      integer(c_int),value :: neven,nodd
+      real(c_double),intent(in) :: tx(3,m),tnx(3,m),sx(3,n),snx(3,n),sw(n)
+      integer(c_int),intent(in) :: pair_a(neven),pair_b(neven)
+      real(c_double),intent(out) :: K(9*m*n)
+    end subroutine
     function evaluate(m,tx,n,sx,snx,sw,sigma,us,ud) bind(C,name='lp16_sto3d_backend_r64') result(status)
       import :: c_int, c_int64_t, c_double, c_ptr
       integer(c_int64_t),value :: m,n
