@@ -44,6 +44,8 @@ kdtree_compile
 
 - rrq: $\mathcal{K}_{\mathrm{rrq}}=\lbrace\Delta u=0\rbrace\times\lbrace\mathcal{S},\mathcal{D}\rbrace\subsetneq\mathcal{K}$
 
+- rrq16: $\mathcal{K}_{\mathrm{rrq16}}=\lbrace\Delta u=0;\ (\Delta+k^2)u=0;\ \mu\Delta\mathbf{u}-\nabla p=0,\ \nabla \cdot\mathbf{u}=0\rbrace\times\lbrace\mathcal{S},\mathcal{D},\mathcal{S}',\mathcal{D}'\rbrace$
+
 - wish list: $\mathcal{K}\setminus\mathcal{K}_{\mathrm{rrq}}$ and complexification
 
 Development is ongoing and the wish-list kernels will certainly be implemented if they can be done, though no timeline is fixed given my limited bandwidth.
@@ -54,10 +56,10 @@ The underlying ideas are largely intuitive, but the implementation details can b
 
 ## To do list
 
-* (to do) solid angle fix
-* (to do) check examples on different systems, and update readme
-* (to do) minimal Helmholtz slp + dlp
-* (to do) minimal Stokes slp...
+- [x] solid angle fix
+- [x] Helmholtz16
+- [x] Stokes16..
+- [ ] rrq4 and rrq8
 * (to do) check, and move all line quadrature to LQ submodule, move all quaternion approximation and locloc related to QA
 * (to do) quaternion approximation on curved element (thm)
 * (to do) laplace slpn, dlpn, maybe (no legacy code available...) slpnn, dlpnn 
