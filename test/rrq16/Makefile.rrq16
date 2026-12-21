@@ -1,0 +1,129 @@
+# In test/rrq16, run make -f Makefile.rrq16 for one FP64 sphere on Apple Silicon.
+# Add helm3ddlp, helm3dslp, helm3dslpn or helm3ddlpn to test one Helmholtz operator, or helmholtz for all four.
+# Add sto3ddlp, sto3dslp, sto3dslpn or sto3ddlpn to test one Stokes operator, or stokes for all four.
+# Use make -f Makefile.rrq16 mex to build the MATLAB gateway and wrappers.
+THIS_MK := $(abspath $(firstword $(MAKEFILE_LIST)))
+ROOT := $(abspath $(dir $(THIS_MK))/../..)
+OUT := $(ROOT)/build/rrq16
+# Keep separate executables so changing GL never reuses a stale edge order.
+GL = 16
+ifeq ($(GL),16)
+BIN := lap3ddlp
+else ifeq ($(GL),24)
+BIN := lap3ddlp_gl24
+else
+$(error GL must be 16 or 24)
+endif
+
+FC = gfortran-16
+CC = clang
+OPENBLAS ?= /opt/homebrew/opt/openblas
+MATLAB ?= $(lastword $(sort $(wildcard /Applications/MATLAB_R*.app)))
+MWRAP ?= $(or $(shell command -v mwrap),$(firstword $(wildcard $(HOME)/git/mwrap/mwrap $(HOME)/mwrap/mwrap)),mwrap)
+MATLAB_DIR := $(ROOT)/matlab
+QA_SRC := external/QuatApproximation/src
+QA := $(QA_SRC)/quatapprox16
+LQ := external/LineQuaaadrature/src
+LP := src/layerpot16
+
+DEFS := -DQUATAPPROX16_APPLE_ARM64 -DLP16_APPLE_ARM64 -DROOTFINDER16_APPLE_NEON \
+        -DSSQMOMENTS16_APPLE_NEON -DSOLIDANGLE16_APPLE_NEON -DLINEPOT16_APPLE_SME \
+        -DLINEPOT16_EDGE_NEON -DRRQ_ENABLE_SME=0
+FFLAGS := -O3 -ffp-contract=off -fno-unsafe-math-optimizations -cpp
+CFLAGS := -O3 -mcpu=apple-m1 -ffp-contract=off -fno-fast-math
+
+# The original RRQ modules use 64-bit default integers. Only QuatApproximation
+# supplies the koorn_geom_mod with koorn_pols_batch_r64.
+REF_SRC := $(addprefix $(QA_SRC)/,quatapproximation_mod.f90 harmonic_mod.f90 koorn_geom_mod.f90 \
+    qkernel_mod.f90 omega_mod.f90 tensor_geom_mod.f90) \
+    $(addprefix $(LQ)/,linequaaadrature_mod.f90 adaptive_mod.f90 kernel_mod.f90 solidangle_mod.f90 \
+    lap3d_mod.f90 lap3d_simd_mod.f90) src/patch_refine_mod.f90 src/lap3d_close_mod.f90
+REF_DATA := $(QA_SRC)/koorn-uvs-dat.txt $(QA_SRC)/koorn-wts-dat.txt
+REF_DIR := $(OUT)/reference
+REF_LIB := $(REF_DIR)/libreference.a
+
+# RRQ16 uses the normal Fortran integer size.
+FORTRAN := src/patchgeom16/patchgeom16.f90 \
+    $(LQ)/rootfinder16/rootfinder16.f90 \
+    $(addprefix $(LQ)/ssqmoments16/,single_root_moments.f90 dual_root_moments.f90 gl_transform.f90) \
+    $(LQ)/linepot16/line3_weights.f90 $(LQ)/linepot16/lap3d_edge_weights.f90 \
+    $(LQ)/solidangle16/asvestas_solid_angle.f90 \
+    $(QA)/apple_arm64/qa16_arm.f90 $(QA)/quaternion_lu.f90 $(QA)/quaternion_gmres.f90 \
+    $(QA)/local_expansion_translation.f90 $(QA)/quaternion_density_fit.f90 $(QA)/quaternion_edge_integrands.f90 \
+    $(LP)/lp16_regions.f90 $(LP)/lap3d_layerpot.f90 $(LP)/vr16_reference.f90 $(LP)/lap3d_close.f90 \
+    $(LP)/helm3d_layerpot.f90 $(LP)/helm3d_close.f90 \
+    $(LP)/sto3d_layerpot.f90 $(LP)/sto3d_close.f90 src/rrq16_mod.f90
+CORE_LIB := $(OUT)/librrq16.a
+
+C_SRC := $(LQ)/lap3d_simd.c $(QA)/quaternion_gmres.c \
+    $(addprefix $(QA)/apple_arm64/,sme_gemm.c quaternion_lu.c solid_harmonics.c translation.c edge_integrand.c) \
+    $(addprefix $(LQ)/rootfinder16/apple_arm64/,initial_guesses.c refine_newton.c refine_batch.c) \
+    $(addprefix $(LQ)/ssqmoments16/apple_arm64/,moment_recurrence.c nearby_moments.c gl_transform.c) \
+    $(addprefix $(LQ)/linepot16/apple_arm64/,ssq.c line3_weights.c lap3d_edge_weights.c) \
+    $(LQ)/solidangle16/apple_arm64/asvestas.c $(LP)/apple_arm64/gemv136_sme.c $(LP)/apple_arm64/lap3d_layerpot.c \
+    $(LP)/apple_arm64/arm_math.c $(LP)/apple_arm64/helm3d_layerpot.c $(LP)/apple_arm64/sto3d_layerpot.c
+# The ARM wrappers still reference their assembly entry points with SME dispatch off.
+ASM_SRC := $(LQ)/linepot16/apple_arm64/line3_weights.S $(LP)/apple_arm64/gemv136_sme.S \
+           $(LP)/apple_arm64/lap3d_layerpot.S $(LP)/apple_arm64/helm3d_layerpot.S $(LP)/apple_arm64/sto3d_layerpot.S
+OBJ := $(addprefix $(OUT)/,$(addsuffix .o,$(C_SRC) $(ASM_SRC)))
+
+.DELETE_ON_ERROR:
+HELM := helm3ddlp helm3dslp helm3dslpn helm3ddlpn
+STOKES := sto3ddlp sto3dslp sto3dslpn sto3ddlpn
+.PHONY: check mex helmholtz $(HELM) stokes $(STOKES)
+check: $(OUT)/$(BIN)
+	@cd "$(OUT)" && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 ./$(BIN)
+
+helmholtz: $(HELM)
+
+$(HELM): $(OUT)/helm3d
+	@cd "$(OUT)" && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 ./helm3d $@
+
+stokes: $(STOKES)
+
+$(STOKES): $(OUT)/sto3d
+	@cd "$(OUT)" && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 ./sto3d $@
+
+$(REF_LIB): $(addprefix $(ROOT)/,$(REF_SRC) $(REF_DATA)) $(THIS_MK)
+	@mkdir -p $(@D)
+	@cd "$(@D)" && $(FC) $(FFLAGS) -fdefault-integer-8 -frecursive -DBIESOLVER_R64_ONLY \
+	    -I$(ROOT)/$(QA_SRC) -c $(addprefix $(ROOT)/,$(REF_SRC))
+	@cd "$(@D)" && $(AR) rcs "$@" $(notdir $(REF_SRC:.f90=.o))
+
+$(CORE_LIB): $(addprefix $(ROOT)/,$(FORTRAN)) $(REF_LIB) $(THIS_MK)
+	@cd "$(OUT)" && $(FC) $(FFLAGS) $(DEFS) -I$(REF_DIR) -c $(addprefix $(ROOT)/,$(FORTRAN))
+	@cd "$(OUT)" && $(AR) rcs "$@" $(notdir $(FORTRAN:.f90=.o))
+
+$(OUT)/$(BIN): $(ROOT)/test/rrq16/lap3ddlp.f90 $(CORE_LIB) $(OBJ)
+	@echo "Building $(BIN) with $(FC) (GL$(GL))"
+	@$(FC) $(FFLAGS) $(DEFS) -DRRQ_EDGE_ORDER=$(GL) -I$(OUT) -I$(REF_DIR) "$<" \
+	    $(CORE_LIB) $(REF_LIB) $(OBJ) "$$($(CC) --print-libgcc-file-name)" \
+	    -L$(OPENBLAS)/lib -lopenblas -o "$@"
+
+$(OUT)/helm3d $(OUT)/sto3d: $(OUT)/%: $(ROOT)/test/rrq16/%.f90 $(CORE_LIB) $(OBJ)
+	@echo "Building $(@F) with $(FC) (GL16)"
+	@$(FC) $(FFLAGS) $(DEFS) -I$(OUT) -I$(REF_DIR) "$<" \
+	    $(CORE_LIB) $(REF_LIB) $(OBJ) "$$($(CC) --print-libgcc-file-name)" \
+	    -L$(OPENBLAS)/lib -lopenblas -o "$@"
+
+mex: $(ROOT)/src/rrq16_mex.f90 $(MATLAB_DIR)/rrq16.mw $(CORE_LIB) $(OBJ)
+	@echo "Building rrq16_mex for $(MATLAB)"
+	@cd "$(MATLAB_DIR)" && "$(MWRAP)" -c99complex -mex rrq16_mex -mb rrq16.mw
+	@cd "$(MATLAB_DIR)" && "$(MWRAP)" -c99complex -mex rrq16_mex -c "$(OUT)/rrq16_mex.c" rrq16.mw
+	@$(CC) -O2 -DMATLAB_MEX_FILE -DMWF77_UNDERSCORE1 -I"$(MATLAB)/extern/include" \
+	    -c "$(OUT)/rrq16_mex.c" -o "$(OUT)/rrq16_gateway.o"
+	@$(FC) $(FFLAGS) -J$(OUT) -I$(OUT) -I$(REF_DIR) -c "$<" -o "$(OUT)/rrq16_mex.o"
+	@$(FC) -bundle -Wl,-undefined,dynamic_lookup "$(OUT)/rrq16_gateway.o" "$(OUT)/rrq16_mex.o" \
+	    $(CORE_LIB) $(REF_LIB) $(OBJ) "$$($(CC) --print-libgcc-file-name)" \
+	    -framework Accelerate -o "$(OUT)/rrq16_mex.mexmaca64"
+	@mv "$(OUT)/rrq16_mex.mexmaca64" "$(MATLAB_DIR)/"
+
+$(OUT)/%.c.o: $(ROOT)/%.c $(THIS_MK)
+	@mkdir -p $(@D)
+	@$(CC) $(CFLAGS) $(DEFS) -MMD -MP -c $< -o $@
+
+$(OUT)/%.S.o: $(ROOT)/%.S $(THIS_MK)
+	@mkdir -p $(@D)
+	@$(CC) -mcpu=apple-m4 -c $< -o $@
+
+-include $(OBJ:.o=.d)
