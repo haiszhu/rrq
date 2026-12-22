@@ -22,13 +22,15 @@ module lp16_lap3d_close_mod
   ! self evaluation applies the rows (lp16_helm3d_close_mod).
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use qa16_lap3d_mod, only: qa16_build_closepanel_precomp_r64, qa16_lap3ddlp_fit_r64, &
-       qa16_lap3ddlp_translate_r64, qa16_lap3ddlp_edge_integrand_r64, qa16_lap3dslp_translate_r64, &
-       qa16_lap3dslp_edge_integrand_r64, qa16_lap3ddlpn_translate_r64, qa16_lap3ddlpn_edge_integrand_r64, &
+       qa16_lap3ddlp_translate_r64, qa16_lap3ddlp_edge_integrand_r64, qa16_lap3dslp_translate_edge_integrand_r64, &
+       qa16_lap3ddlpn_translate_edge_integrand_r64, qa16_lap3dslpn_translate_edge_integrand_r64, &
+       qa16_lap3ddlpn_translate_r64, qa16_lap3ddlpn_edge_integrand_r64, &
        qa16_build_tc_chialpha_r64, qa16_omegasdlp_r64, qa16_lap3ddlp_build_matrix_r64
   use quaternion_lu_mod, only: quaternion_factor
   use quaternion_gmres_mod, only: quaternion_gmres_quadratic
   use lp16_vr16_reference_mod, only: lp16_vr16_reference_r64
   use linepot16_line_weights_mod, only: linepot16_build_ssq_weights_r64, linepot16_line3weights_uniform_refinement_r64
+  use linepot16_lap3d_edge_weights_mod, only: linepot16_lap3ddlpn_edge_weights_r64
   use solidangle16_mod, only: solidangle16_evaluate_solid_angle_integral_fast_r64
 #ifdef LP16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_gemm
@@ -39,6 +41,8 @@ module lp16_lap3d_close_mod
   public :: lp16_build_closepanel_precomp_r64, lp16_lap3ddlp_closepanel_r64
   public :: lp16_vr16_reference_r64
   public :: lp16_lap3dslp_closepanel_r64, lp16_lap3dslpn_closepanel_r64, lp16_lap3ddlpn_closepanel_r64
+  ! The Stokes evaluators take the same cubic remainder.
+  public :: cubic_swaps, swap_projection
 
   integer(int64), parameter :: nsource=136, ncoeff=153
   real(real64), parameter :: pi=acos(-1.0_real64)
@@ -497,7 +501,8 @@ contains
   ! each factor separately to keep the two small factors of r. Using w1 on
   ! M/R^3 leaves just sum (w3-w1) A/R^3 = Im(projection.F(z)).
   ! The transpose puts Im(projection*cardinal(k)) on each real field node.
-  subroutine swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,target,edge,cardinal,projection,correction)
+  subroutine swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,target,edge,cardinal,projection,correction, &
+                             root_r,root_t,root_moment)
     integer(int64), intent(in) :: n,m
     real(real64), intent(in) :: local_edge(3,3*n),local_deriv(3,3*n),txt(3,m),w1(n,3,m),w3(n,3,m)
     complex(real64), intent(in) :: troot(3,m)
@@ -505,6 +510,8 @@ contains
     integer(int64), intent(in) :: target,edge
     complex(real64), intent(out) :: cardinal(n),projection(3)
     complex(real64), optional, intent(in) :: correction(1,3,m)
+    ! r, dy and the factor of (r.dy)(r.F) at the root, for other numerators with two factors of r.
+    complex(real64), optional, intent(out) :: root_r(3),root_t(3),root_moment
     complex(real64) :: z,delta,scale,rz(3),tz(3),moment,hz
     real(real64) :: r(3),r2,q
     integer(int64) :: i,l
@@ -538,10 +545,14 @@ contains
       moment=correction(1,edge,target)/(hz*sqrt(hz))
     end if
     projection=rz*(sum(rz*tz)*moment/aimag(z))
+    if (present(root_r)) root_r=rz
+    if (present(root_t)) root_t=tz
+    if (present(root_moment)) root_moment=moment/aimag(z)
   end subroutine
 
   ! DLP and SLPn share the same transposed edge moments.
-  subroutine cubic_moments(n,m,local_edge,local_deriv,edge_basis,txt,troot,w1,w3,tgl,lambda,swap,omega,ialpha)
+  subroutine cubic_moments(n,m,local_edge,local_deriv,edge_basis,txt,troot,w1,w3,tgl,lambda,swap,omega,ialpha, &
+                           edge_values,ichi,correction)
     integer(int64), intent(in) :: n,m
     real(real64), intent(in) :: local_edge(3,3*n),local_deriv(3,3*n),edge_basis(3*n,6*(ncoeff-3))
     real(real64), intent(in) :: txt(3,m),w1(n,3,m),w3(n,3,m)
@@ -549,6 +560,9 @@ contains
     real(real64), intent(in) :: tgl(n),lambda(n),omega(m)
     logical, intent(in) :: swap(3,m)
     complex(real64), intent(out) :: ialpha(4,ncoeff,m)
+    real(real64), optional, intent(in) :: edge_values(3*n,2*(ncoeff-1))
+    complex(real64), optional, intent(out) :: ichi(4,ncoeff,m)
+    complex(real64), optional, intent(in) :: correction(1,3,m)
     real(real64), allocatable :: w3_swap(:,:),f0_weights(:,:,:)
     complex(real64) :: ell(n),proj(3)
     integer(int64) :: nbd,j,e,h
@@ -557,7 +571,7 @@ contains
     nbd=3*n
     if (.not.any(swap)) then
       call qa16_build_tc_chialpha_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           reshape(w1,[nbd,m]),reshape(w3,[nbd,m]),omega,ialpha)
+           reshape(w1,[nbd,m]),reshape(w3,[nbd,m]),omega,ialpha,edge_values=edge_values,ichi=ichi)
       return
     end if
     allocate(w3_swap(nbd,m),f0_weights(nbd,3,m))
@@ -567,14 +581,14 @@ contains
         h=(e-1)*n
         w3_swap(h+1:h+n,j)=merge(w1(:,e,j),w3(:,e,j),swap(e,j))
         if (.not.swap(e,j)) cycle
-        call swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,j,e,ell,proj)
+        call swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,j,e,ell,proj,correction)
         do c=1,3
           f0_weights(h+1:h+n,c,j)=aimag(ell*proj(c))
         end do
       end do
     end do
     call qa16_build_tc_chialpha_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-         reshape(w1,[nbd,m]),w3_swap,omega,ialpha,f0_weights=f0_weights)
+         reshape(w1,[nbd,m]),w3_swap,omega,ialpha,edge_values=edge_values,ichi=ichi,f0_weights=f0_weights)
   end subroutine
 
   ! After rrq-master's Lap3dSLP_closepanelslmssqv3: the SLP of the patch at m
@@ -583,7 +597,8 @@ contains
   ! D part of the identity. d's SLP moments (Ichi) and g's DLP moments (Ialpha)
   ! use the same line weights and solid angle,
   !   us = sum over d and g of (sum g1*w1 + sum g3*w3 + gas*Omega)/(4 pi alpha),
-  ! alpha the frame's scale. The arguments are those of
+  ! alpha the frame's scale. On an rfc = 4 pair both take the DLP's cubic
+  ! remainder, with d's value on the edge for the SLP moments' field. The arguments are those of
   ! lp16_lap3ddlp_closepanel_r64. Give sigma,
   ! the density at the VR nodes, or as for the rows (RRQ's As); with as, us is
   ! as*sigma, or as times density 1 without sigma.
@@ -609,16 +624,19 @@ contains
     real(real64), intent(in), optional :: sigma(nsource)
     integer(int64), intent(out), optional :: rfc(3,m)
     real(real64), intent(out), optional :: as(m,nsource)
-    integer(int64) :: n, nbd, levels(3,m), j, e, k
+    integer(int64) :: n, nbd, levels(3,m), j, e, k, h
     real(real64) :: omega(m), d(4,nsource), g(4,nsource), density(nsource,4), normal(3,nsource), s1, s3
     complex(real64), allocatable :: ialpha(:,:,:), ichi(:,:,:)
     real(real64), allocatable :: moments(:,:,:), chi(:,:,:), rows(:,:,:), fmt(:,:)
-    integer :: c, part
+    integer :: c
+    real(real64) :: lambda(nquad)
+    complex(real64) :: ell(nquad), proj(3)
+    logical :: swap(3,m)
     external :: dgemm
     real(real64) :: sxbd_end(3,2,3), rot(3,3), origin(3), alpha
     real(real64), allocatable :: w1(:,:,:), w3(:,:,:), w5(:,:,:), weff1(:,:,:), weff3(:,:,:), weff5(:,:,:)
-    real(real64), allocatable :: txt(:,:), g1(:,:), g3(:,:), gas(:)
-    complex(real64), allocatable :: troot(:,:), at(:,:,:)
+    real(real64), allocatable :: txt(:,:), g1(:,:), g3(:,:), gas(:), f0(:,:,:)
+    complex(real64), allocatable :: troot(:,:), at(:,:,:), correction(:,:,:)
     integer :: info
 
     if (m == 0) return
@@ -639,27 +657,32 @@ contains
     origin=frame(10:12)
     alpha=frame(13)
     if (.not.present(sigma) .and. .not.present(as)) error stop 'layerpot16: give sigma or as'
-    allocate(w1(n,3,m),w3(n,3,m),w5(n,3,m),weff1(n,3,m),weff3(n,3,m),weff5(n,3,m),troot(3,m))
+    allocate(w1(n,3,m),w3(n,3,m),w5(n,3,m),weff1(n,3,m),weff3(n,3,m),weff5(n,3,m),troot(3,m),correction(1,3,m))
     call linepot16_build_ssq_weights_r64(m,tx,n,3_int64,nq,sxbd(:,:n,:),tgl,legmat, &
-         transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3)
+         transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3,correction=correction)
     call linepot16_line3weights_uniform_refinement_r64(m,tx,n,3_int64,levels,nq,sxbd(:,:n,:), &
          sxbd,wparam,p,w1,w3,w5,weff1,weff3,weff5,max_power=3)
     omega=0
     call solidangle16_evaluate_solid_angle_integral_fast_r64(m,tx,n,3_int64,nq,sxbd, &
          sxbd_deriv,wparam,sxbd_end,qhat,tgl,wgl,legmat,transform_hi,transform_lo, &
-         levels,troot,omega)
+         levels,troot,omega,ssq_w1=w1)
     where (self) omega=omega+2*pi
     if (present(rfc)) rfc=levels
 
     normal=matmul(rot,snx)
     allocate(txt(3,m),g1(nbd,m),g3(nbd,m),gas(m),at(4,ncoeff,m))
     txt=alpha*matmul(rot,tx-spread(origin,2,m))
+    ! The swapped 1/R^3 edges take the 1/R weights and the remainder at the root
+    ! (swap_projection). r vanishes at a real root outside the edge, so the 1/R
+    ! weights alone suffice there.
+    call cubic_swaps(n,m,levels,troot,tgl,wgl,swap,lambda)
+    where (spread(levels==4.and..not.swap.and.abs(real(troot,real64)) > 1,1,n)) w3=w1
     if (present(as)) then
       ! us = (chi.d + alpha.g)/(4 pi alpha) with g = -md^-1 F d, F = fm on each
       ! component, and d = md^-1 [0; sigma*n]: two transposed solves.
       allocate(ialpha(4,ncoeff,m),ichi(4,ncoeff,m),moments(m,nsource,4),chi(m,nsource,4),rows(m,nsource,4))
-      call qa16_build_tc_chialpha_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           reshape(w1,[nbd,m]),reshape(w3,[nbd,m]),omega,ialpha,edge_values=edge_values,ichi=ichi)
+      call cubic_moments(n,m,local_edge,local_deriv,edge_basis,txt,troot,w1,w3,tgl,lambda,swap,omega,ialpha, &
+           edge_values=edge_values,ichi=ichi,correction=correction)
       call qa16_omegasdlp_r64(m,txt,ialpha,moments)
       call qa16_omegasdlp_r64(m,txt,ichi,chi,slp=.true.)
       call qa16_lap3ddlp_fit_r64(md,moments,rows,lu,pivots,transposed=.true.)
@@ -699,28 +722,25 @@ contains
       density(:,c)=-matmul(fm,d(c,:))
     end do
     call qa16_lap3ddlp_fit_r64(md,density,g,lu,pivots)
-    us=0
-    do part=1,2
-      if (part == 1) then
-        call qa16_lap3dslp_translate_r64(m,txt,d,at)
-        call qa16_lap3dslp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-             edge_values,at,g1,g3,gas)
-      else
-        call qa16_lap3ddlp_translate_r64(m,txt,g,at)
-        call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-             at,g1,g3,gas)
-      end if
-      do j=1,m
-        s1=0
-        s3=0
-        do e=1,3
-          do k=1,n
-            s1=s1+g1(k+(e-1)*n,j)*w1(k,e,j)
-            s3=s3+g3(k+(e-1)*n,j)*w3(k,e,j)
-          end do
+    ! Both fits' integrands and, on the swapped edges, their field on 1/R^3: the
+    ! gradient of g less the vector part of d's value.
+    if (any(swap)) allocate(f0(nbd,3,m))
+    call qa16_lap3dslp_translate_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis,edge_values, &
+         d,g,g1,g3,gas,at,f0)
+    do j=1,m
+      s1=0
+      s3=0
+      do e=1,3
+        h=(e-1)*n
+        do k=1,n
+          s1=s1+g1(h+k,j)*w1(k,e,j)
+          s3=s3+g3(h+k,j)*merge(w1(k,e,j),w3(k,e,j),swap(e,j))
         end do
-        us(j)=us(j)+(s1+s3+gas(j)*omega(j))
+        if (.not.swap(e,j)) cycle
+        call swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,j,e,ell,proj,correction)
+        s3=s3+aimag(sum(proj*matmul(ell,f0(h+1:h+n,:,j))))
       end do
+      us(j)=s1+s3+gas(j)*omega(j)
     end do
     us=us/(4*pi*alpha)
   end subroutine
@@ -840,15 +860,9 @@ contains
       density(:,c+1)=sigma*normal(c,:)
     end do
     call qa16_lap3ddlp_fit_r64(md,density,d,lu,pivots)
-    call qa16_lap3ddlp_translate_r64(m,txt,d,at)
-    if (any(swap)) then
-      allocate(field_0123(nbd,4,m))
-      call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           at,g1,g3,gas,f0=field_0123)
-    else
-      call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           at,g1,g3,gas)
-    end if
+    if (any(swap)) allocate(field_0123(nbd,4,m))
+    call qa16_lap3dslpn_translate_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis,d, &
+         g1,g3,gas,at,field_0123)
     ! Components i, j, k are 1:3 of g1(:,0:3,:).
     do j=1,m
       do c=1,3
@@ -889,7 +903,8 @@ contains
   ! integrand. With the sums in the close-panel frame, of scale alpha,
   !   gd = -(alpha R^T (sum g1*w1 + sum g3*w3 + sum g5*w5 + gas_xyz*Omega)
   !          + gas*grad Omega)/(4 pi).
-  ! Without sigma the density is 1 and gd = -grad Omega/(4 pi). On self targets
+  ! Without sigma the density is 1 and gd = -grad Omega/(4 pi), on the plain
+  ! 1/R^3 weights. On self targets
   ! the solid angle takes 2 pi as for the DLP, so gd is the mean of the two
   ! one-sided gradients: its normal part is the finite part of the
   ! hypersingular integral, continuous across the patch. The arguments are
@@ -897,17 +912,14 @@ contains
   ! (rrq-master's ADnx, ADny, ADnz); with adn, gd is the rows times sigma, or
   ! -grad Omega/(4 pi) without sigma.
   !
-  ! On an edge that takes the singularity swap (rfc 4) the 1/R^5 numerator
-  ! 3 r_c b.F = -3 (r x dy).W, W = r_c (r x F), is of size |r|^3 at the closest
-  ! point but |r|^2 at the far nodes, and the swap's interpolant carries the
-  ! far nodes' rounding back to the closest point, against 1/R^5. As in
-  ! linequad's test_numeratorcancel, the factor the kernel shares with the
-  ! numerator is divided out: with z the swap's root, W = A + |t-z|^2 B for the
-  ! linear remainder A(t) = Im(W(z) (t-conj z))/Im z, so B takes the 1/R^3
-  ! weights and only A the 1/R^5 ones,
-  !   sum g5*w5 = sum g5*w3 - 3 Im(r_c(z) V.K)/Im z,
-  !   V = r(z) x F(z),  K = sum (w5-w3) (t-conj z) (r x dy)/R^5,
-  ! with r(z) and F(z) from the barycentric interpolants of the edge nodes.
+  ! On an edge that takes the singularity swap (rfc 4) at a nonreal root z the
+  ! 1/R^3 and 1/R^5 numerators are of size |r|^2 and |r|^3 at the closest point
+  ! only, and the swap's interpolant carries the far nodes' rounding back to it.
+  ! As in RRQ16, linepot16_lap3ddlpn_edge_weights_r64 puts the 1/R weights on
+  ! the nodes of every power, grad Omega's included, and leaves the remainder of
+  ! each numerator at z, from r, dy, the field and H=R^2/|t-z|^2 interpolated to
+  ! z one by one. ssq_weights and ssq_linear weigh the edge nodes' field and
+  ! its linear part with those remainders.
   subroutine lp16_lap3ddlpn_closepanel_r64(m, tx, self, sx, snx, sw, r_vert, nquad, nq, sxbd, sxbd_deriv, &
        qhat, frame, md, if_lu, lu, pivots, fm, local_edge, local_deriv, edge_basis, edge_values, &
        tgl, wgl, legmat, transform_hi, transform_lo, wparam, p, gd, sigma, rfc, adn, sigma_x, extension)
@@ -933,19 +945,16 @@ contains
     real(real64), intent(inout), optional :: sigma_x(m)
     logical, intent(in), optional :: extension
     integer(int64) :: n, nbd, levels(3,m), i, j, e, k
-    real(real64) :: omega(m), gradomega(3,m), txt(3,m), a(4,nsource), local(3), r(3), dy(3), scaled
-    real(real64) :: lambda(nquad)
-    complex(real64) :: z, q, s0, rz(3), fz(3), v(3), kz(3)
-    complex(real64), allocatable :: ialpha(:,:,:,:)
-    real(real64), allocatable :: w5_swap(:,:), f0_weights(:,:,:,:), moments(:,:,:), rows(:,:,:)
-    real(real64), allocatable :: local_moments(:,:,:,:)
-    integer :: c, power
-    logical :: swap
+    real(real64) :: omega(m), txt(3,m), a(4,nsource), local(3), r(3), dy(3), lambda(nquad)
+    complex(real64), allocatable :: ialpha(:,:,:,:), troot(:,:), at(:,:,:), correction(:,:,:)
+    real(real64), allocatable :: moments(:,:,:), rows(:,:,:), local_moments(:,:,:,:)
+    integer :: c, info
+    logical :: swap(3,m)
     real(real64) :: sxbd_end(3,2,3), rot(3,3), origin(3), alpha
     real(real64), allocatable :: w1(:,:,:), w3(:,:,:), w5(:,:,:), weff1(:,:,:), weff3(:,:,:), weff5(:,:,:)
-    real(real64), allocatable :: g1(:,:,:), g3(:,:,:), g5(:,:,:), gas_xyz(:,:), f0(:,:,:)
-    complex(real64), allocatable :: troot(:,:), at(:,:,:,:)
-    integer :: info
+    real(real64), allocatable :: g1(:,:,:), g3(:,:,:), g5(:,:,:), gas_xyz(:,:)
+    real(real64), allocatable :: gradomega(:,:), ssq_weights(:,:,:,:), ssq_linear(:,:,:), ssq_sum(:,:)
+    integer(int64), allocatable :: ssq_id(:,:)
 
     if (m == 0) return
     n=nquad
@@ -976,8 +985,9 @@ contains
     ! patches of grad D[sigma - sigma_x(j)] is grad D[sigma] for any sigma_x(j)
     ! that every patch of target j takes, the far and mid sums included
     ! (lp16_lap3ddlpn_direct_r64's sigma_x); the density at the target, or
-    ! close to it off the surface, keeps the edge density small. The edge term
-    ! of an rfc = 4 pair runs on the edge's four level-2 panels.
+    ! close to it off the surface, keeps the edge density small. On an rfc = 4
+    ! pair C takes the cubic remainder of lp16_lap3dslpn_closepanel_r64, and the
+    ! edge term the 1/R weights at the nodes and its remainder at the root.
     !
     ! With extension true, sigma_x is not read but filled: the scalar part of
     ! sigma's fit, the patch's quaternion extension, at each target
@@ -1018,14 +1028,10 @@ contains
         real(real64), allocatable :: y(:,:,:), mom(:,:,:), gmom(:,:,:,:), gmat(:,:), zg(:,:), moments(:,:,:)
         real(real64), allocatable :: rows(:,:,:), ty(:,:), be(:,:), cw(:,:)
         complex(real64), allocatable :: ialpha3(:,:,:), ialpha4(:,:,:,:)
-        integer(int64) :: my, lo, hi, level, s, me, offset(3)
-        logical :: quarter(3)
-        integer(int64), allocatable :: je(:), lq(:,:)
-        complex(real64), allocatable :: tq(:,:)
-        real(real64), allocatable :: sq(:,:,:), sqall(:,:,:)
-        real(real64), allocatable :: wq1(:,:,:), wq3(:,:,:), wq5(:,:,:), wqf1(:,:,:), wqf3(:,:,:), wqf5(:,:,:)
+        complex(real64) :: ell(nquad), proj(3), rz(3), tz(3), root_moment
+        allocate(correction(1,3,m))
         call linepot16_build_ssq_weights_r64(m,tx,n,3_int64,nq,sxbd(:,:n,:),tgl,legmat, &
-             transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3)
+             transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3,correction=correction)
         call linepot16_line3weights_uniform_refinement_r64(m,tx,n,3_int64,levels,nq,sxbd(:,:n,:), &
              sxbd,wparam,p,w1,w3,w5,weff1,weff3,weff5,max_power=3)
         omega=0
@@ -1035,11 +1041,12 @@ contains
         where (self) omega=omega+2*pi
         if (present(rfc)) rfc=levels
         txt=alpha*matmul(rot,tx-spread(origin,2,m))
+        call cubic_swaps(n,m,levels,troot,tgl,wgl,swap,lambda)
 
         ! y=md^-T of the DLP's moments.
         allocate(ialpha3(4,ncoeff,m),mom(m,nsource,4),y(m,nsource,4))
-        call qa16_build_tc_chialpha_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-             reshape(w1,[nbd,m]),reshape(w3,[nbd,m]),omega,ialpha3)
+        call cubic_moments(n,m,local_edge,local_deriv,edge_basis,txt,troot,w1,w3,tgl,lambda,swap,omega,ialpha3, &
+             correction=correction)
         call qa16_omegasdlp_r64(m,txt,ialpha3,mom)
         call qa16_lap3ddlp_fit_r64(md,mom,y,lu,pivots,transposed=.true.)
         deallocate(ialpha3,mom)
@@ -1085,79 +1092,44 @@ contains
         deallocate(y)
 
         ! The edge term: -(1/(4 pi)) int (fit - sigma_x) r x dl/r^3, r=y-x, on
-        ! the edge nodes, and an rfc = 4 pair's on the edge's quarters.
-        quarter=[(any(levels(e,:)==4),e=1,3)]
-        my=nbd+4*n*count(quarter)
-        allocate(ty(3,my),be(4*my,4*nsource),cw(3*m,my))
-        lo=nbd
-        do e=1,3
-          ty(:,(e-1)*n+1:e*n)=sxbd(:,:n,e)
-          offset(e)=lo
-          if (.not.quarter(e)) cycle
-          ty(:,lo+1:lo+4*n)=sxbd(:,n+1:5*n,e)
-          lo=lo+4*n
-        end do
-        call qa16_lap3ddlp_build_matrix_r64(my,alpha*matmul(rot,ty-spread(origin,2,my)),be)
+        ! the edge nodes.
+        allocate(ty(3,nbd),be(4*nbd,4*nsource),cw(3*m,nbd))
+        ty=reshape(sxbd(:,:n,:),[3_int64,nbd])
+        call qa16_lap3ddlp_build_matrix_r64(nbd,alpha*matmul(rot,ty-spread(origin,2,nbd)),be)
 
         ! Neither the frame gradients at the VR nodes nor the values at the edge
-        ! nodes depend on the targets: one transposed solve of their 3*136+my
+        ! nodes depend on the targets: one transposed solve of their 3*136+nbd
         ! rows of coefficient weights gives their weights of the VR-node density.
-        allocate(moments(3*nsource+my,nsource,4),rows(3*nsource+my,nsource,4))
+        allocate(moments(3*nsource+nbd,nsource,4),rows(3*nsource+nbd,nsource,4))
         moments(:3*nsource,:,:)=reshape(gmat,[3*nsource,nsource,4_int64])
-        moments(3*nsource+1:,:,:)=reshape(be(:my,:),[my,nsource,4_int64])
+        moments(3*nsource+1:,:,:)=reshape(be(:nbd,:),[nbd,nsource,4_int64])
         deallocate(gmat)
         call qa16_lap3ddlp_fit_r64(md,moments,rows,lu,pivots,transposed=.true.)
         deallocate(moments)
-        cw=0
         do j=1,m
           do e=1,3
-            if (levels(e,j)==4) cycle
             do k=1,n
               r=sxbd(:,k,e)-tx(:,j)
               dy=sxbd_deriv(:,k,e)
-              g=-w3(k,e,j)/(4*pi*norm2(r)**3)
+              g=-merge(w1(k,e,j),w3(k,e,j),swap(e,j))/(4*pi*norm2(r)**3)
               cross=[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
               do c=1,3
                 cw((c-1)*m+j,(e-1)*n+k)=g*cross(c)
               end do
             end do
-          end do
-        end do
-        do e=1,3
-          if (.not.quarter(e)) cycle
-          je=pack([(j,j=1,m)],levels(e,:)==4)
-          me=size(je)
-          allocate(sq(3,n,4),sqall(3,sum(nq),4),lq(4,me),tq(4,me),wq1(n,4,me),wq3(n,4,me),wq5(n,4,me), &
-               wqf1(n,4,me),wqf3(n,4,me),wqf5(n,4,me))
-          do s=1,4
-            sq(:,:,s)=sxbd(:,s*n+1:(s+1)*n,e)
-            sqall(:,:n,s)=sq(:,:,s)
-            lo=nq(1)+1
-            do level=2,4
-              hi=lo+nq(level)-1
-              sqall(:,lo:hi,s)=matmul(sq(:,:,s),transpose(p(lo:hi,:)))
-              lo=hi+1
-            end do
-          end do
-          call linepot16_build_ssq_weights_r64(me,tx(:,je),n,4_int64,nq,sq,tgl,legmat, &
-               transform_hi,transform_lo,lq,tq,wq1,wq3,wq5,wqf1,wqf3,wqf5,max_power=3)
-          call linepot16_line3weights_uniform_refinement_r64(me,tx(:,je),n,4_int64,lq,nq,sq, &
-               sqall,wparam,p,wq1,wq3,wq5,wqf1,wqf3,wqf5,max_power=3)
-          do i=1,me
-            j=je(i)
-            do s=1,4
-              do k=1,n
-                r=sq(:,k,s)-tx(:,j)
-                dy=sxbd_deriv(:,s*n+k,e)
-                g=-wq3(k,s,i)/(16*pi*norm2(r)**3)
-                cross=[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
-                do c=1,3
-                  cw((c-1)*m+j,offset(e)+(s-1)*n+k)=g*cross(c)
-                end do
+            if (.not.swap(e,j)) cycle
+            ! r x dl at the root, in the frame's coordinates, weighs the edge
+            ! nodes' values by their cardinals.
+            call swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,j,e,ell,proj,correction, &
+                 root_r=rz,root_t=tz,root_moment=root_moment)
+            proj=root_moment*[rz(2)*tz(3)-rz(3)*tz(2),rz(3)*tz(1)-rz(1)*tz(3),rz(1)*tz(2)-rz(2)*tz(1)]
+            do k=1,n
+              cross=-alpha/(4*pi)*matmul(aimag(proj*ell(k)),rot)
+              do c=1,3
+                cw((c-1)*m+j,(e-1)*n+k)=cw((c-1)*m+j,(e-1)*n+k)+cross(c)
               end do
             end do
           end do
-          deallocate(sq,sqall,lq,tq,wq1,wq3,wq5,wqf1,wqf3,wqf5)
         end do
         block
           real(real64), allocatable :: rows_dn(:,:), rowst(:,:)
@@ -1167,13 +1139,13 @@ contains
             ! qa16_arm_gemm takes its right factor row-major: the rows' transpose.
             rowst=transpose(rows(:,:,1))
             call qa16_arm_gemm(3*m,nsource,3*nsource,zg,3*m,rowst,nsource,rows_dn,3*m,0)
-            call qa16_arm_gemm(3*m,nsource,my,cw,3*m,rowst(1,3*nsource+1),nsource,rows_dn,3*m,1)
+            call qa16_arm_gemm(3*m,nsource,nbd,cw,3*m,rowst(1,3*nsource+1),nsource,rows_dn,3*m,1)
           else
 #endif
             call dgemm('N','N',int(3*m,int32),int(nsource,int32),int(3*nsource,int32),1.0_real64,zg,int(3*m,int32), &
-                 rows(:,:,1),int(3*nsource+my,int32),0.0_real64,rows_dn,int(3*m,int32))
-            call dgemm('N','N',int(3*m,int32),int(nsource,int32),int(my,int32),1.0_real64,cw,int(3*m,int32), &
-                 rows(3*nsource+1,1,1),int(3*nsource+my,int32),1.0_real64,rows_dn,int(3*m,int32))
+                 rows(:,:,1),int(3*nsource+nbd,int32),0.0_real64,rows_dn,int(3*m,int32))
+            call dgemm('N','N',int(3*m,int32),int(nsource,int32),int(nbd,int32),1.0_real64,cw,int(3*m,int32), &
+                 rows(3*nsource+1,1,1),int(3*nsource+nbd,int32),1.0_real64,rows_dn,int(3*m,int32))
 #ifdef LP16_APPLE_ARM64
           end if
 #endif
@@ -1197,20 +1169,16 @@ contains
     if (present(sigma_x)) then
       if (.not.present(sigma)) error stop 'layerpot16: sigma_x needs sigma or adn'
       block
-        real(real64) :: grads(3,nsource), fe(3*nquad), fq(4*nquad,3), density(nsource,4)
-        real(real64) :: d(4,nsource), nk(3), g, s1, s3, line(3)
-        complex(real64), allocatable :: at_y(:,:,:,:), at(:,:,:)
+        real(real64) :: grads(3,nsource), fe(3*nquad), density(nsource,4), d(4,nsource), nk(3), g, s1, s3, line(3)
+        complex(real64), allocatable :: at_y(:,:,:,:)
         real(real64), allocatable :: ty(:,:), g_y(:,:), none1(:,:,:), none3(:,:,:), none5(:,:,:), nonef(:,:,:)
-        real(real64), allocatable :: g1(:,:,:), g3(:,:,:), gas(:,:), qline(:,:)
-        integer(int64) :: my, lo, hi, level, s, me, offset(3)
-        logical :: quarter(3)
-        integer(int64), allocatable :: je(:), lq(:,:)
-        complex(real64), allocatable :: tq(:,:)
-        real(real64), allocatable :: sq(:,:,:), sqall(:,:,:)
-        real(real64), allocatable :: wq1(:,:,:), wq3(:,:,:), wq5(:,:,:), wqf1(:,:,:), wqf3(:,:,:), wqf5(:,:,:)
+        real(real64), allocatable :: gas(:,:), field_0123(:,:,:)
+        complex(real64) :: ell(nquad), proj(3), fz(4), rz(3), tz(3), root_moment
+        integer(int64) :: my, h
         integer :: comp
+        allocate(correction(1,3,m))
         call linepot16_build_ssq_weights_r64(m,tx,n,3_int64,nq,sxbd(:,:n,:),tgl,legmat, &
-             transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3)
+             transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3,correction=correction)
         call linepot16_line3weights_uniform_refinement_r64(m,tx,n,3_int64,levels,nq,sxbd(:,:n,:), &
              sxbd,wparam,p,w1,w3,w5,weff1,weff3,weff5,max_power=3)
         omega=0
@@ -1221,20 +1189,12 @@ contains
         if (present(rfc)) rfc=levels
 
         ! sigma's fit: its surface gradient at the VR nodes and its value at the
-        ! edge nodes and at the level-2 nodes of the edges with an rfc = 4 pair.
-        quarter=[(any(levels(e,:)==4),e=1,3)]
-        my=nsource+nbd+4*n*count(quarter)
+        ! edge nodes.
+        my=nsource+nbd
         allocate(ty(3,my),at_y(4,ncoeff,0:3,my),g_y(0:3,my),none1(0,3,my),none3(0,3,my),none5(0,3,my), &
              nonef(0,3,my))
         ty(:,:nsource)=sx
-        lo=nsource+nbd
-        do e=1,3
-          ty(:,nsource+(e-1)*n+1:nsource+e*n)=sxbd(:,:n,e)
-          offset(e)=lo
-          if (.not.quarter(e)) cycle
-          ty(:,lo+1:lo+4*n)=sxbd(:,n+1:5*n,e)
-          lo=lo+4*n
-        end do
+        ty(:,nsource+1:)=reshape(sxbd(:,:n,:),[3_int64,nbd])
         ty=alpha*matmul(rot,ty-spread(origin,2,my))
         call qa16_lap3ddlp_fit_r64(md,sigma,a,lu,pivots)
         call qa16_lap3ddlpn_translate_r64(my,ty,a,at_y)
@@ -1245,21 +1205,22 @@ contains
           grads(:,k)=alpha*matmul(g_y(1:3,k),rot)
           grads(:,k)=grads(:,k)-dot_product(nk,grads(:,k))*nk
         end do
-        fe=g_y(0,nsource+1:nsource+nbd)
-        do e=1,3
-          if (quarter(e)) fq(:,e)=g_y(0,offset(e)+1:offset(e)+4*n)
-        end do
+        fe=g_y(0,nsource+1:)
         deallocate(at_y,g_y,none1,none3,none5,nonef,ty)
 
         ! -vec C[[0; grad_s sigma]]; components i, j, k are 1:3 of g1(:,0:3,:).
-        allocate(at(4,ncoeff,m),g1(nbd,0:3,m),g3(nbd,0:3,m),gas(0:3,m))
+        allocate(at(4,ncoeff,m),g1(nbd,0:3,m),g3(nbd,0:3,m),gas(0:3,m), &
+             field_0123(nbd,4,m))
         txt=alpha*matmul(rot,tx-spread(origin,2,m))
+        call cubic_swaps(n,m,levels,troot,tgl,wgl,swap,lambda)
         density(:,1)=0
         density(:,2:4)=transpose(matmul(rot,grads))
         call qa16_lap3ddlp_fit_r64(md,density,d,lu,pivots)
         call qa16_lap3ddlp_translate_r64(m,txt,d,at)
         call qa16_lap3ddlp_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-             at,g1,g3,gas)
+             at,g1,g3,gas,f0=field_0123)
+        ! The edges take (sigma - sigma_x) r x dl/r^3 (r here is y-x). A swapped
+        ! edge takes the 1/R weights at its nodes and both remainders at the root.
         do j=1,m
           do comp=1,3
             s1=0
@@ -1267,150 +1228,84 @@ contains
             do e=1,3
               do k=1,n
                 s1=s1+g1(k+(e-1)*n,comp,j)*w1(k,e,j)
-                s3=s3+g3(k+(e-1)*n,comp,j)*w3(k,e,j)
+                s3=s3+g3(k+(e-1)*n,comp,j)*merge(w1(k,e,j),w3(k,e,j),swap(e,j))
               end do
             end do
             local(comp)=s1+s3+gas(comp,j)*omega(j)
           end do
-          gd(:,j)=-matmul(local,rot)/(4*pi)
-        end do
-        deallocate(at,g1,g3,gas)
-
-        ! The edges' (sigma - sigma_x) r x dl/r^3 on the 1/R^3 weights (r here
-        ! is y-x); an rfc = 4 pair takes it on the edge's quarters, dtau = dt/4.
-        allocate(qline(3,m))
-        qline=0
-        do e=1,3
-          if (.not.quarter(e)) cycle
-          je=pack([(j,j=1,m)],levels(e,:)==4)
-          me=size(je)
-          allocate(sq(3,n,4),sqall(3,sum(nq),4),lq(4,me),tq(4,me),wq1(n,4,me),wq3(n,4,me),wq5(n,4,me), &
-               wqf1(n,4,me),wqf3(n,4,me),wqf5(n,4,me))
-          do s=1,4
-            sq(:,:,s)=sxbd(:,s*n+1:(s+1)*n,e)
-            sqall(:,:n,s)=sq(:,:,s)
-            lo=nq(1)+1
-            do level=2,4
-              hi=lo+nq(level)-1
-              sqall(:,lo:hi,s)=matmul(sq(:,:,s),transpose(p(lo:hi,:)))
-              lo=hi+1
-            end do
-          end do
-          call linepot16_build_ssq_weights_r64(me,tx(:,je),n,4_int64,nq,sq,tgl,legmat, &
-               transform_hi,transform_lo,lq,tq,wq1,wq3,wq5,wqf1,wqf3,wqf5,max_power=3)
-          call linepot16_line3weights_uniform_refinement_r64(me,tx(:,je),n,4_int64,lq,nq,sq, &
-               sqall,wparam,p,wq1,wq3,wq5,wqf1,wqf3,wqf5,max_power=3)
-          do i=1,me
-            j=je(i)
-            do s=1,4
-              do k=1,n
-                r=sq(:,k,s)-tx(:,j)
-                dy=sxbd_deriv(:,s*n+k,e)
-                g=(fq((s-1)*n+k,e)-sigma_x(j))*wq3(k,s,i)/(4*norm2(r)**3)
-                qline(:,j)=qline(:,j)+g*[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
-              end do
-            end do
-          end do
-          deallocate(sq,sqall,lq,tq,wq1,wq3,wq5,wqf1,wqf3,wqf5)
-        end do
-        do j=1,m
-          line=qline(:,j)
+          line=0
           do e=1,3
-            if (levels(e,j)==4) cycle
+            h=(e-1)*n
             do k=1,n
               r=sxbd(:,k,e)-tx(:,j)
               dy=sxbd_deriv(:,k,e)
-              g=(fe((e-1)*n+k)-sigma_x(j))*w3(k,e,j)/norm2(r)**3
+              g=(fe(h+k)-sigma_x(j))*merge(w1(k,e,j),w3(k,e,j),swap(e,j))/norm2(r)**3
               line=line+g*[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
             end do
+            if (.not.swap(e,j)) cycle
+            call swap_projection(n,m,local_edge,local_deriv,txt,troot,w1,w3,tgl,lambda,j,e,ell,proj,correction, &
+                 root_r=rz,root_t=tz,root_moment=root_moment)
+            fz=0
+            do k=1,n
+              fz=fz+ell(k)*field_0123(h+k,:,j)
+            end do
+            ! The three left quaternion products of the four independent fields,
+            ! and the edge term in the frame's coordinates.
+            local=local+aimag([proj(1)*fz(4)-proj(2)*fz(3)+proj(3)*fz(2), &
+                              proj(1)*fz(3)+proj(2)*fz(4)-proj(3)*fz(1), &
+                             -proj(1)*fz(2)+proj(2)*fz(1)+proj(3)*fz(4)]) &
+                 +alpha*aimag(root_moment*(sum(ell*fe(h+1:h+n))-sigma_x(j)) &
+                 *[rz(2)*tz(3)-rz(3)*tz(2),rz(3)*tz(1)-rz(1)*tz(3),rz(1)*tz(2)-rz(2)*tz(1)])
           end do
-          gd(:,j)=gd(:,j)-line/(4*pi)
+          gd(:,j)=-(matmul(local,rot)+line)/(4*pi)
         end do
       end block
       return
     end if
-    ! Density 1 takes only the solid angle's gradient, on the 1/R^3 weights.
-    power=merge(5,3,present(sigma) .or. present(adn))
-    call linepot16_build_ssq_weights_r64(m,tx,n,3_int64,nq,sxbd(:,:n,:),tgl,legmat, &
-         transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=power)
-    call linepot16_line3weights_uniform_refinement_r64(m,tx,n,3_int64,levels,nq,sxbd(:,:n,:), &
-         sxbd,wparam,p,w1,w3,w5,weff1,weff3,weff5,max_power=power)
-    do j=1,m
-      gradomega(:,j)=0
-      do e=1,3
-        do k=1,n
-          r=sxbd(:,k,e)-tx(:,j)
-          dy=sxbd_deriv(:,k,e)
-          scaled=w3(k,e,j)/norm2(r)**3
-          gradomega(1,j)=gradomega(1,j)+(r(2)*dy(3)-r(3)*dy(2))*scaled
-          gradomega(2,j)=gradomega(2,j)+(r(3)*dy(1)-r(1)*dy(3))*scaled
-          gradomega(3,j)=gradomega(3,j)+(r(1)*dy(2)-r(2)*dy(1))*scaled
-        end do
-      end do
-    end do
-    if (present(rfc)) rfc=levels
-    if (present(sigma) .or. present(adn)) then
-      omega=0
-      call solidangle16_evaluate_solid_angle_integral_fast_r64(m,tx,n,3_int64,nq,sxbd, &
-           sxbd_deriv,wparam,sxbd_end,qhat,tgl,wgl,legmat,transform_hi,transform_lo, &
-           levels,troot,omega)
-    end if
     if (.not.present(sigma) .and. .not.present(adn)) then
-      gd=-gradomega/(4*pi)
+      ! Density 1 takes only the solid angle's gradient, on the 1/R^3 weights.
+      call linepot16_build_ssq_weights_r64(m,tx,n,3_int64,nq,sxbd(:,:n,:),tgl,legmat, &
+           transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=3)
+      call linepot16_line3weights_uniform_refinement_r64(m,tx,n,3_int64,levels,nq,sxbd(:,:n,:), &
+           sxbd,wparam,p,w1,w3,w5,weff1,weff3,weff5,max_power=3)
+      if (present(rfc)) rfc=levels
+      do j=1,m
+        local=0
+        do e=1,3
+          do k=1,n
+            r=sxbd(:,k,e)-tx(:,j)
+            dy=sxbd_deriv(:,k,e)
+            local=local+[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]*(w3(k,e,j)/norm2(r)**3)
+          end do
+        end do
+        gd(:,j)=-local/(4*pi)
+      end do
       return
     end if
+    allocate(correction(2,3,m))
+    call linepot16_build_ssq_weights_r64(m,tx,n,3_int64,nq,sxbd(:,:n,:),tgl,legmat, &
+         transform_hi,transform_lo,levels,troot,w1,w3,w5,weff1,weff3,weff5,max_power=5,correction=correction)
+    call linepot16_line3weights_uniform_refinement_r64(m,tx,n,3_int64,levels,nq,sxbd(:,:n,:), &
+         sxbd,wparam,p,w1,w3,w5,weff1,weff3,weff5,max_power=5)
+    if (present(rfc)) rfc=levels
+    omega=0
+    call solidangle16_evaluate_solid_angle_integral_fast_r64(m,tx,n,3_int64,nq,sxbd, &
+         sxbd_deriv,wparam,sxbd_end,qhat,tgl,wgl,legmat,transform_hi,transform_lo, &
+         levels,troot,omega)
     where (self) omega=omega+2*pi
+    call cubic_swaps(n,m,levels,troot,tgl,wgl,swap,lambda)
+    call linepot16_lap3ddlpn_edge_weights_r64(m,tx,sxbd,sxbd_deriv,rot,alpha,tgl,lambda,swap,troot,correction, &
+         w1,w3,w5,gradomega,ssq_id,ssq_weights,ssq_linear,info)
+    if (info /= 0) error stop 'layerpot16: DLPn edge weights failed'
 
-    allocate(at(4,ncoeff,0:3,m),g1(nbd,3,m),g3(nbd,3,m),g5(nbd,3,m),gas_xyz(0:3,m),f0(nbd,3,m))
     txt=alpha*matmul(rot,tx-spread(origin,2,m))
-    ! Barycentric weights of the Gauss nodes.
-    do k=1,n
-      lambda(k)=1
-      do i=1,n
-        if (i /= k) lambda(k)=lambda(k)*(tgl(k)-tgl(i))
-      end do
-      lambda(k)=1/lambda(k)
-    end do
     if (present(adn)) then
-      ! On a swap edge g5 takes w3, and the remainder's term in F(z) weighs the
-      ! edge nodes' F: -3 Im(r_c(z) q_k/s0 (K x r(z)))/Im z at node k.
-      allocate(ialpha(4,ncoeff,0:3,m),w5_swap(nbd,m),f0_weights(nbd,3,3,m), &
-           moments(3*m,nsource,4),rows(3*m,nsource,4))
-      f0_weights=0
-      do j=1,m
-        do e=1,3
-          z=troot(e,j)
-          swap=levels(e,j) == 4 .and. aimag(z) /= 0
-          w5_swap((e-1)*n+1:e*n,j)=merge(w3(:,e,j),w5(:,e,j),swap)
-          if (.not.swap) cycle
-          s0=0
-          rz=0
-          kz=0
-          do k=1,n
-            i=k+(e-1)*n
-            r=local_edge(:,i)-txt(:,j)
-            dy=local_deriv(:,i)
-            q=lambda(k)/(z-tgl(k))
-            s0=s0+q
-            rz=rz+q*r
-            scaled=(w5(k,e,j)-w3(k,e,j))/norm2(r)**5
-            kz=kz+scaled*(tgl(k)-conjg(z))*[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
-          end do
-          rz=rz/s0
-          v=[kz(2)*rz(3)-kz(3)*rz(2),kz(3)*rz(1)-kz(1)*rz(3),kz(1)*rz(2)-kz(2)*rz(1)]
-          do k=1,n
-            q=lambda(k)/(z-tgl(k))/s0
-            do c=1,3
-              f0_weights(k+(e-1)*n,:,c,j)=-3*aimag(rz(c)*q*v)/aimag(z)
-            end do
-          end do
-        end do
-      end do
+      allocate(ialpha(4,ncoeff,0:3,m),moments(3*m,nsource,4),rows(3*m,nsource,4))
       ! The solid angle's gradient in the frame's coordinates; gd takes
       ! -alpha R^T/(4 pi) of the frame's components.
       call qa16_build_tc_chialpha_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-           reshape(w1,[nbd,m]),reshape(w3,[nbd,m]),w5_swap,omega,matmul(rot,gradomega)/alpha, &
-           ialpha,f0_weights)
+           reshape(w1,[nbd,m]),reshape(w3,[nbd,m]),reshape(w5,[nbd,m]),omega,matmul(rot,gradomega)/alpha, &
+           ialpha,ssq_id=ssq_id,ssq_weights=ssq_weights,ssq_linear=ssq_linear)
       ! Frame component c takes the moments of set 0's gradient part c and of
       ! set c, the DLP's moments; gd(c,:) rotates them back.
       allocate(local_moments(m,nsource,4,3))
@@ -1431,40 +1326,17 @@ contains
       end do
       return
     end if
+    allocate(at(4,ncoeff,m),g1(nbd,3,m),g3(nbd,3,m),g5(nbd,3,m),gas_xyz(0:3,m),ssq_sum(3,m))
     call qa16_lap3ddlp_fit_r64(md,sigma,a,lu,pivots)
-    call qa16_lap3ddlpn_translate_r64(m,txt,a,at)
-    call qa16_lap3ddlpn_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis, &
-         at,g1,g3,g5,gas_xyz,f0)
+    call qa16_lap3ddlpn_translate_edge_integrand_r64(m,txt,nbd,local_edge,local_deriv,edge_basis,a, &
+         g1,g3,g5,gas_xyz,at,ssq_id=ssq_id,ssq_weights=ssq_weights,ssq_linear=ssq_linear,ssq_sum=ssq_sum)
     do j=1,m
-      local=gas_xyz(1:3,j)*omega(j)
+      local=gas_xyz(1:3,j)*omega(j)+ssq_sum(:,j)
       do e=1,3
-        z=troot(e,j)
-        swap=levels(e,j) == 4 .and. aimag(z) /= 0
-        if (swap) then
-          s0=0
-          rz=0
-          fz=0
-          kz=0
-          do k=1,n
-            i=k+(e-1)*n
-            r=local_edge(:,i)-txt(:,j)
-            dy=local_deriv(:,i)
-            q=lambda(k)/(z-tgl(k))
-            s0=s0+q
-            rz=rz+q*r
-            fz=fz+q*f0(i,:,j)
-            scaled=(w5(k,e,j)-w3(k,e,j))/norm2(r)**5
-            kz=kz+scaled*(tgl(k)-conjg(z))*[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
-          end do
-          rz=rz/s0
-          fz=fz/s0
-          v=[rz(2)*fz(3)-rz(3)*fz(2),rz(3)*fz(1)-rz(1)*fz(3),rz(1)*fz(2)-rz(2)*fz(1)]
-          local=local-3*aimag(rz*sum(v*kz))/aimag(z)
-        end if
         do c=1,3
           do k=1,n
             i=k+(e-1)*n
-            local(c)=local(c)+g1(i,c,j)*w1(k,e,j)+g3(i,c,j)*w3(k,e,j)+g5(i,c,j)*merge(w3(k,e,j),w5(k,e,j),swap)
+            local(c)=local(c)+g1(i,c,j)*w1(k,e,j)+g3(i,c,j)*w3(k,e,j)+g5(i,c,j)*w5(k,e,j)
           end do
         end do
       end do

@@ -93,6 +93,17 @@ module lp16_lap3d_mod
       integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
       real(c_double), intent(out) :: K(3*m*n)
     end subroutine
+#elif defined(LP16_LINUX_X86)
+    function x86_avx2_enabled() bind(C,name='lp16_x86_avx2_enabled') result(enabled)
+      import :: c_int
+      integer(c_int) :: enabled
+    end function
+    subroutine dlpnn_avx2(m,tx,n,sx,snx,sw,sigma,hd) bind(C,name='lp16_lap3ddlpnn_avx2_r64')
+      import :: c_int64_t, c_double
+      integer(c_int64_t), value :: m,n
+      real(c_double), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(n)
+      real(c_double), intent(out) :: hd(6,m)
+    end subroutine
 #endif
   end interface
 contains
@@ -302,6 +313,11 @@ contains
 #ifdef LP16_APPLE_ARM64
     if (lp16_dlpnn_neon_enabled()/=0) then
       if (dlpnn_neon(m,tx,n,sx,snx,sw,sigma,hd)==0) return
+    end if
+#elif defined(LP16_LINUX_X86)
+    if (x86_avx2_enabled()/=0) then
+      call dlpnn_avx2(m,tx,n,sx,snx,sw,sigma,hd)
+      return
     end if
 #endif
     do i=1,m

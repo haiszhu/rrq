@@ -1,6 +1,7 @@
 
 #include "laplace_backend.h"
 #include "compensated_sum.h"
+#include <math.h>
 
 static void store_gradient(double *output, const compensated_sum *acc)
 {
@@ -93,4 +94,41 @@ int lp16_laplace_avx2(size_t m, const double *tx, size_t n, const double *sx, co
     if (!single) return evaluate(m, tx, n, sx, sn, q, single, double_layer, 0, 0, 1);
     if (!double_layer) return evaluate(m, tx, n, sx, sn, q, single, double_layer, 0, 1, 0);
     return evaluate(m, tx, n, sx, sn, q, single, double_layer, 0, 1, 1);
+}
+
+// Each lane accumulates one target in source order. Output is xx, xy, xz, yy, yz, zz.
+void lp16_lap3ddlpnn_avx2_r64(int64_t m, const double *tx, int64_t n, const double *sx,
+                              const double *sn, const double *sw, const double *sigma,
+                              double *restrict hd)
+{
+    const double factor = 3.0 / (4.0 * M_PI);
+    for (int64_t i = 0; i < m; i += 4) {
+        const int lanes = m-i < 4 ? (int)(m-i) : 4;
+        // Duplicate a valid target in unused lanes of the last vector.
+        __m256d t[3];
+        for (int a = 0; a < 3; ++a) {
+            const double *p = tx + 3*i+a;
+            t[a] = _mm256_setr_pd(p[0], p[lanes > 1 ? 3 : 0], p[lanes > 2 ? 6 : 0], p[lanes > 3 ? 9 : 0]);
+        }
+        compensated_sum h[6] = {0};
+        for (int64_t j = 0; j < n; ++j) {
+            __m256d x = t[0] - sx[3*j], y = t[1] - sx[3*j+1], z = t[2] - sx[3*j+2];
+            const __m256d inv = _mm256_div_pd(_mm256_set1_pd(1.0), _mm256_sqrt_pd(x*x + y*y + z*z));
+            const __m256d inv2 = inv*inv, w = (factor*sw[j]*sigma[j]) * (inv2*inv2);
+            x *= inv;
+            y *= inv;
+            z *= inv;
+            const double nx = sn[3*j], ny = sn[3*j+1], nz = sn[3*j+2];
+            const __m256d dot = x*nx + y*ny + z*nz;
+            compensated_add(&h[0], w * (dot*(5.0*x*x - 1.0) - x*nx - nx*x));
+            compensated_add(&h[3], w * (dot*(5.0*y*y - 1.0) - y*ny - ny*y));
+            compensated_add(&h[5], w * (dot*(5.0*z*z - 1.0) - z*nz - nz*z));
+            compensated_add(&h[1], w * (dot*(5.0*x*y)       - x*ny - nx*y));
+            compensated_add(&h[2], w * (dot*(5.0*x*z)       - x*nz - nx*z));
+            compensated_add(&h[4], w * (dot*(5.0*y*z)       - y*nz - ny*z));
+        }
+        for (int lane = 0; lane < lanes; ++lane) {
+            for (int q = 0; q < 6; ++q) hd[6*(i+lane)+q] = h[q].sum[lane];
+        }
+    }
 }
