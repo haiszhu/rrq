@@ -1,0 +1,67 @@
+@function [plan,ball,info] = rrq_create_r64(kernel,coef,zk,patches,targets,device)
+% RRQ_CREATE_R64  A plan for the local part (mid, near and self) of a whole mesh, by src/rrq.f90 without MPI.
+%   kernel, coef, zk   the layers to add up, one entry each. zk is for Helmholtz, else 0
+%   patches            sx, snx, sw, rts, rps, r_vert, sxbd, sxbd_deriv as for rrq16_apply_r64, the patch number last
+%   targets            tx(3,nt), patch(nt) with the patch each lies on or 0, and tnx(3,nt) for Stokes traction
+%   device             'cpu:1' runs serially, 'cpu:12' on 12 OpenMP threads, 'cuda:0' or 'metal:0' on GPU 0
+% The far sum covers patch p's targets with sum((tx-ball(1:3,p)).^2,1) >= ball(4,p), except those on the patch.
+% Free the plan with rrq_destroy. At most 32 exist at once. info is as in src/rrq_device.f90. Not asked for, it
+% becomes an error.
+if nargin < 6, device = 'cpu'; end
+nl = numel(kernel); coef = complex(coef); zk = complex(zk);
+[~,nv,np] = size(patches.sx); ne = size(patches.sxbd,2); nt = size(targets.tx,2);
+nodes = nv*np; corners = 3*np; edges = 3*ne*np;
+sx = patches.sx; snx = patches.snx; sw = patches.sw; rts = patches.rts; rps = patches.rps;
+r_vert = patches.r_vert; sxbd = patches.sxbd; sxbd_deriv = patches.sxbd_deriv;
+tx = targets.tx; patch = double(targets.patch); tnx = zeros(3,0);
+if isfield(targets,'tnx'), tnx = targets.tnx; end
+nn = size(tnx,2); device = double(char(device)); nd = numel(device);
+# FORTRAN rrq_create_r64(int[1] nl, int[nl] kernel, dcomplex[nl] coef, dcomplex[nl] zk, int[1] np, int[1] nv, int[1] ne, double[3,nodes] sx, double[3,nodes] snx, double[nodes] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nt, int[1] nn, double[3,nt] tx, double[3,nn] tnx, int[nt] patch, int[1] nd, int[nd] device, output int[1] id, output double[4,np] ball, output int64_t[1] npair, output int[1] info);
+if nargout < 3 && info ~= 0, error('rrq:info','rrq_create_r64: info = %d',info); end
+plan = struct('id',id,'np',np,'nv',nv,'nt',nt,'npair',npair,'nin',1,'nout',1,'helm',false);
+if info ~= 0, return; end
+nout = [1 3 1 3 6 1 1 3 3 3 3 3 3];
+plan.nin = 1+2*(kernel(1) >= 10); plan.nout = nout(kernel(1)); plan.helm = kernel(1) >= 6 && kernel(1) <= 9;
+end
+
+@function [pot,info] = rrq_apply_r64(plan,sigma)
+% RRQ_APPLY_R64  The local potential pot(nout,nt) of the density sigma(nin,nv,np). Both complex for Helmholtz.
+id = plan.id; nin = plan.nin; nout = plan.nout; nt = plan.nt; np = plan.np; nv = plan.nv; nodes = nv*np;
+sigma = reshape(sigma,nin,nodes);
+if plan.helm
+  sigma = complex(sigma);
+# FORTRAN rrq_helm_apply_r64(int[1] id, int[1] nin, int[1] nv, int[1] np, dcomplex[nin,nodes] sigma, int[1] nout, int[1] nt, output dcomplex[nout,nt] pot, output int[1] info);
+else
+  if ~isreal(sigma), error('rrq:density','Laplace and Stokes take a real sigma.'); end
+# FORTRAN rrq_apply_r64(int[1] id, int[1] nin, int[1] nv, int[1] np, double[nin,nodes] sigma, int[1] nout, int[1] nt, output double[nout,nt] pot, output int[1] info);
+end
+if nout == 1, pot = pot(:); end
+if nargout < 2 && info ~= 0, error('rrq:info','rrq_apply_r64: info = %d',info); end
+end
+
+@function [start,target,A,info] = rrq_matrix_r64(plan)
+% RRQ_MATRIX_R64  The local matrix, one block per patch in the vector A. CPU only. Block p is
+%   m = start(p+1)-start(p); c = plan.nout*plan.nin*plan.nv;
+%   Ap = reshape(A(c*(start(p)-1)+(1:c*m)),plan.nout*m,plan.nin*plan.nv);
+% Its rows belong to targets target(start(p):start(p+1)-1), its columns to patch p's density, components first.
+id = plan.id; np = plan.np; np1 = np+1; npair = plan.npair; n = npair*plan.nout*plan.nin*plan.nv;
+if plan.helm
+# FORTRAN rrq_helm_matrix_r64(int[1] id, int[1] np, int64_t[1] npair, int64_t[1] n, output int64_t[np1] start, output int[npair] target, output dcomplex[n] A, output int[1] info);
+else
+# FORTRAN rrq_matrix_r64(int[1] id, int[1] np, int64_t[1] npair, int64_t[1] n, output int64_t[np1] start, output int[npair] target, output double[n] A, output int[1] info);
+end
+if nargout < 4 && info ~= 0, error('rrq:info','rrq_matrix_r64: info = %d',info); end
+end
+
+@function info = rrq_store_matrix_r64(plan)
+% RRQ_STORE_MATRIX_R64  Keep the matrix in the plan. Every later rrq_apply_r64 multiplies by it. CPU only.
+id = plan.id;
+# FORTRAN rrq_store_matrix_r64(int[1] id, output int[1] info);
+if nargout < 1 && info ~= 0, error('rrq:info','rrq_store_matrix_r64: info = %d',info); end
+end
+
+@function rrq_destroy(plan)
+% RRQ_DESTROY  Free the plan. Freeing it twice does nothing.
+id = plan.id;
+# FORTRAN rrq_destroy(int[1] id);
+end

@@ -8,9 +8,11 @@ struct MappedSources {
     int patches,order;
     const int *nodes,*groups,*offsets,*types; // (4), (4), (B+1), (B)
     const double *sx,*snx,*sw;                // (3,136,P), (3,136,P), (136,P)
-    const double *vertices,*edge,*deriv;      // (3,3,P), twice (3,q,3,P)
+    const double *vertices,*edge,*deriv;      // (3,3,P), twice (3,q,3,P) or (3,order,3,P) with refine
     const double *mid_sx,*mid_snx,*mid_sw;    // (3,R,P), (3,R,P), (R,P)
     const double *leg;                        // (order,order)
+    const double *ball=nullptr;               // optional (4,P) center and squared local radius
+    const double *refine=nullptr;             // optional (q,order) for edges supplied at the base rule
 };
 // Shared interpolation and reference weights use L1,L2,L3,L4 order.
 // Derivatives are with respect to the reference triangle (du cross dv).
@@ -111,12 +113,22 @@ void expand(const MappedSources& a,const Upsampling& v,Layout layout,NodeView ba
 }
 
 struct SampledBoundary {
-    const double *vertices,*edge,*deriv;
-    int q;
+    const double *vertices,*edge,*deriv,*sx,*refine;
+    int rows;
     __device__ Vec vertex(int p,int j) const {return point(vertices,3*p+j);}
     __device__ EdgeSample sample(int p,int e,int i) const {
-        const size_t k=size_t(3*p+e)*q+i;
-        return {point(edge,k),point(deriv,k)};
+        const size_t k=size_t(3*p+e)*rows;
+        if(i<rows) return {point(edge,k+i),point(deriv,k+i)};
+        // As in the CPU fit, interpolate displacements from the first VR node.
+        // Tangents already use the full edge parameter, including on subpanels.
+        const Vec origin=point(sx,p*vr);
+        Vec x{},dx{};
+        for(int j=0;j<rows;++j) {
+            const double w=refine[j*(29*rows)+i];
+            x=plus(x,scale(w,diff(point(edge,k+j),origin)));
+            dx=plus(dx,scale(w,point(deriv,k+j)));
+        }
+        return {plus(origin,x),dx};
     }
 };
 static __global__ void check_nodes(NodeView base,NodeView mid,int rows,int* bad) {
@@ -195,15 +207,18 @@ template<class T> Geometry<T> build_sources(const MappedSources& a,const TargetP
     Array<Ball> balls(size_t(p)*nb);
     check_nodes<<<p,256>>>(base.view(),mid.view(),rows,bad.data());
     check(cudaGetLastError());
+    Array<double> local_balls(a.ball,a.ball?4ull*p:0);
     bounds<<<p,64>>>(layout,base.view(),mid.view(),offsets.data(),types.data(),
-                     balls.data(),src.data(),bad.data(),0,p);
+                     balls.data(),src.data(),bad.data(),0,p,local_balls.data());
     check(cudaGetLastError());
     target_bounds<<<(groups+127)/128,128>>>(g.targets_xyz.data(),t.count,dst.data(),bad.data());
     check(cudaGetLastError());
-    Array<double> vertices(a.vertices,9ull*p),edge(a.edge,9ull*p*29*n),
-                  deriv(a.deriv,9ull*p*29*n),leg(a.leg,n*n);
+    const int edge_rows=a.refine?n:29*n;
+    Array<double> vertices(a.vertices,9ull*p),edge(a.edge,9ull*p*edge_rows),
+                  deriv(a.deriv,9ull*p*edge_rows),leg(a.leg,n*n),
+                  refine(a.refine,a.refine?29*n*n:0);
     Targets targets{t.count,g.targets_xyz.data(),dst.data(),self.data()};
-    SampledBoundary boundary{vertices.data(),edge.data(),deriv.data(),29*n};
+    SampledBoundary boundary{vertices.data(),edge.data(),deriv.data(),base.x.data(),refine.data(),edge_rows};
     finish(g,layout,base.view(),mid.view(),src.data(),balls.data(),targets,boundary,leg.data(),bad,0);
     if(v && g.mid_ids.empty()) g.mid_interp.resize(0);
     return g;

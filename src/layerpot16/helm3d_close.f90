@@ -25,7 +25,6 @@ module lp16_helm3d_close_mod
   integer, parameter :: nseries=10
   real(real64), parameter :: pi=acos(-1.0_real64)
 
-#ifdef LP16_APPLE_ARM64
   public :: lp16_helm3dslpn_split_r64, lp16_helm3dslpn_split_apply_r64, lp16_helm3ddlpn_split_r64
   public :: lp16_helm3ddlpn_split_apply_r64
   public :: lp16_helm3ddlp_rmax_r64, lp16_helm3ddlp_split_apply_r64, lp16_helm3dslp_split_apply_r64
@@ -124,7 +123,6 @@ module lp16_helm3d_close_mod
       complex(c_double_complex), intent(out) :: ad(m,nsource)
     end subroutine
   end interface
-#endif
 
 contains
 
@@ -146,7 +144,7 @@ contains
     if (present(ad) .neqv. present(alapd)) error stop 'layerpot16: ad takes alapd'
     if (.not.present(as) .and. .not.present(ad)) error stop 'layerpot16: give as or ad'
 
-#ifdef LP16_APPLE_ARM64
+#if defined(LP16_APPLE_ARM64) || defined(LP16_LINUX_X86)
     if (present(as) .and. .not.present(ad)) then
       call lp16_helm3dslp_split_r64(m,tx,sx,sw,zk,alaps,as)
       return

@@ -1,0 +1,107 @@
+$#include "mtlrrq16.hpp"
+
+@ mtlrrq16_plan.m
+classdef mtlrrq16_plan < handle
+    % MTLRRQ16_PLAN  Local Laplace or Stokes on a fixed VR16 mesh, GL16, on the Apple GPU.
+    %   plan = mtlrrq16_plan(src, targ, rules, 'double');
+    %   plan = mtlrrq16_plan(src, targ, rules, 'single');
+    %   plan = mtlrrq16_plan(src, targ, rules, 'double', 'slp');
+    %   plan = mtlrrq16_plan(src, targ, rules, 'double', 'slpn');
+    %   plan = mtlrrq16_plan(src, targ, rules, 'double', 'dlpn');
+    %   plan = mtlrrq16_plan(src, targ, rules, 'double', 'stokes', mask);
+    %   u_local = plan.execute(sigma);
+    %   delete(plan);
+    % Stokes mask bits select SLP (1), DLP (2) and SLP traction (4).
+    % Supply unit normals targ.tnx for traction. Combine bits by addition.
+    % The arguments are those of currq16_plan. Metal has no double: 'double'
+    % runs in float pairs, about 48 bits, 'single' in FP32. Geometry is read
+    % once from CPU arrays, double for both.
+
+    properties (Access = private, Transient)
+        token = []
+        precision
+        densitySize
+        outputSize
+    end
+
+    methods
+        function obj = mtlrrq16_plan(src, targ, rules, precision, operator, mask)
+            if nargin < 4, precision = 'double'; end
+            if isequal(precision,'double') || isequal(precision,"double")
+                single = 0;
+            elseif isequal(precision,'single') || isequal(precision,"single")
+                single = 1;
+            else
+                error('rrq16:precision','Expected double or single.');
+            end
+            if nargin < 5, operator = 'dlp'; end
+            targets = size(targ.tx,2);
+            if isequal(operator,'stokes') || isequal(operator,"stokes")
+                if nargin < 6 || ~isnumeric(mask) || ~isreal(mask) || ...
+                        ~isscalar(mask) || issparse(mask) || ~ismember(mask,1:7)
+                    error('rrq16:operator','Expected a Stokes mask from 1 to 7.');
+                end
+                op = 0;
+                mask = double(mask);
+                obj.densitySize = size(src.sx);
+                obj.outputSize = [3 targets nnz(bitget(mask,1:3))];
+            else
+                if nargin == 6
+                    error('rrq16:operator','Only Stokes takes a mask.');
+                end
+                mask = 0;
+                if isequal(operator,'dlp') || isequal(operator,"dlp")
+                    op = 0;
+                elseif isequal(operator,'slp') || isequal(operator,"slp")
+                    op = 1;
+                elseif isequal(operator,'slpn') || isequal(operator,"slpn")
+                    op = 2;
+                elseif isequal(operator,'dlpn') || isequal(operator,"dlpn")
+                    op = 3;
+                else
+                    error('rrq16:operator','Expected dlp, slp, slpn, dlpn or stokes.');
+                end
+                obj.densitySize = [136 size(src.sx,3)];
+                obj.outputSize = [targets 1];
+                if op >= 2, obj.outputSize = [3 targets]; end
+            end
+            obj.precision = char(precision);
+            # double key = rrq_create(mxArray src, mxArray targ, mxArray rules, double single, double op, double mask);
+            obj.token = key;
+        end
+
+        function u = execute(obj, sigma)
+            % Laplace input 136-by-P gives N-by-1 potentials or 3-by-N gradients.
+            % Stokes input 3-by-136-by-P gives one 3-by-N page per selected bit,
+            % in SLP, DLP, SLPn order. All vectors use global Cartesian axes.
+            % Input and output are in the plan's precision.
+            if ~isscalar(obj) || isempty(obj.token)
+                error('rrq16:plan','Expected one live plan.');
+            end
+            if ~isa(sigma,obj.precision) || ~isreal(sigma) || issparse(sigma) || ...
+                    ~isequal(size(sigma),obj.densitySize)
+                error('rrq16:density','Expected a full real %s array of size %s.',obj.precision,mat2str(obj.densitySize));
+            end
+            key = obj.token;
+            % MWrap allocates a matrix. Restore the Stokes pages.
+            rows = obj.outputSize(1);
+            cols = prod(obj.outputSize(2:end));
+            if strcmp(obj.precision,'single')
+                # rrq_apply(double key, double rows, double cols, input float[] sigma, output float[rows,cols] u);
+            else
+                # rrq_apply(double key, double rows, double cols, input double[] sigma, output double[rows,cols] u);
+            end
+            if numel(obj.outputSize) == 3, u = reshape(u,obj.outputSize); end
+        end
+
+        function delete(obj)
+            for k = 1:numel(obj)
+                key = obj(k).token;
+                if ~isempty(key)
+                    # rrq_release(double key);
+                    obj(k).token = [];
+                end
+            end
+        end
+    end
+end

@@ -9,13 +9,10 @@ module lp16_helm3d_mod
 
   public :: lp16_helm3dslpn_direct_r64, lp16_helm3ddlpn_direct_r64, lp16_helm3dsdlpn_direct_r64
 
-#ifdef LP16_APPLE_ARM64
   public :: lp16_helm3ddlp_paired_matrix_r64, lp16_helm3dslp_paired_matrix_r64, lp16_helm3dslpn_paired_matrix_r64
   public :: lp16_helm3ddlpn_paired_matrix_r64
-#endif
 
   interface
-#ifdef LP16_APPLE_ARM64
     ! Each column stores real and imaginary parts in adjacent rows for real DGEMM.
     subroutine lp16_helm3dslp_paired_matrix_r64(m,tx,n,sx,sw,zk,pair_a,pair_b,neven,nodd,K) &
         bind(C,name='lp16_helm3dslp_paired_matrix_r64')
@@ -60,7 +57,6 @@ module lp16_helm3d_mod
       integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
       real(c_double), intent(out) :: K(6*m*n)
     end subroutine
-#endif
     function evaluate(m,tx,n,sx,snx,sw,zk,sigma,us,ud) bind(C,name='lp16_helm3d_backend_r64') result(status)
       import :: c_int, c_int64_t, c_double, c_double_complex, c_ptr
       integer(c_int64_t),value :: m,n

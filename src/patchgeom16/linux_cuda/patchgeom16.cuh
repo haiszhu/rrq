@@ -105,7 +105,8 @@ __global__ void map_nodes(const Chart* charts,int rows,const double* uv,const do
 
 template<class Nodes>
 __global__ void bounds(Layout layout,Nodes base,Nodes mid,
-        const int* offsets,const int* types,Ball* balls,Candidate* candidates,int* bad,int first,int count) {
+        const int* offsets,const int* types,Ball* balls,Candidate* candidates,int* bad,int first,int count,
+        const double* local_balls=nullptr) {
     const int p=blockIdx.x, nb=layout.ball[4];
     const int local=p-first;
     const bool active=local>=0 && local<count;
@@ -140,8 +141,16 @@ __global__ void bounds(Layout layout,Nodes base,Nodes mid,
             if(!finite3(c)||!isfinite(radius)) atomicExch(bad,1);
             return;
         }
-        for(int j=0;j<layout.node[1];++j) area+=mid[j].w;
-        double r2=(1.75*1.75)*area;
+        double r2;
+        if(local_balls) {
+            // The caller uses this same cutoff for the complementary far sum.
+            const double* b=local_balls+4ull*local;
+            c={b[0],b[1],b[2]};
+            r2=b[3];
+        } else {
+            for(int j=0;j<layout.node[1];++j) area+=mid[j].w;
+            r2=(1.75*1.75)*area;
+        }
         if(!finite3(c)||!finite3(unit(n))||!(r2>0)||!isfinite(r2)||!isfinite(radius)) atomicExch(bad,1);
         candidates[p]={{c,r2},sqrt(radius),unit(n)};
     }

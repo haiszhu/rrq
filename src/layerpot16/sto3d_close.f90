@@ -26,8 +26,11 @@ module lp16_sto3d_close_mod
   use linepot16_line_weights_mod, only: linepot16_build_ssq_weights_r64, linepot16_line3weights_uniform_refinement_r64
   use solidangle16_mod, only: solidangle16_evaluate_solid_angle_integral_fast_r64
 #ifdef LP16_APPLE_ARM64
+#define QA16_APPLY
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_gemm
 #else
+  use, intrinsic :: iso_c_binding, only: c_bool
+#define QA16_APPLY ,apply=.true._c_bool
   use qa16_x86_mod, only: qa16_x86_fit_trace3
 #endif
   implicit none
@@ -197,7 +200,7 @@ contains
         allocate(moments(nt,nsource,4),chi(nt,nsource,4),val(nt,ncols))
         call qa16_lap3dslp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv, &
              edge_basis,edge_values,w1(:,:,first:last),w3(:,:,first:last),omega(first:last),moments,chi, &
-             f0_weights(:,:,first:last))
+             f0_weights(:,:,first:last) QA16_APPLY)
         call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
              rhs,fit_size,0.0_real64,val,int(nt,int32))
         call dgemm('N','N',int(nt,int32),3,fit_size,1.0_real64,chi,int(nt,int32), &
@@ -571,7 +574,7 @@ contains
         allocate(moments(nt,nsource,4),val(nt,ncols))
         call qa16_lap3ddlp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv,edge_basis, &
              w1(:,:,first:last),w3(:,:,first:last),omega(first:last),moments, &
-             f0_weights(:,:,first:last))
+             f0_weights(:,:,first:last) QA16_APPLY)
         call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
              rhs,fit_size,0.0_real64,val,int(nt,int32))
         do i=1,nt
@@ -955,7 +958,7 @@ contains
         allocate(moments(nt,nsource,4),val(nt,ncols))
         call qa16_lap3ddlp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv,edge_basis, &
              w1(:,:,first:last),w3(:,:,first:last),omega(first:last),moments, &
-             f0_weights(:,:,first:last))
+             f0_weights(:,:,first:last) QA16_APPLY)
         call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
              rhs,fit_size,0.0_real64,val,int(nt,int32))
         do i=1,nt
@@ -1406,7 +1409,7 @@ contains
         allocate(moments(nt,nsource,4),val(nt,ncols))
         call qa16_lap3ddlp_edge_translate_r64(nt,txt(:,first:last),nbd,local_edge,local_deriv,edge_basis, &
              w1(:,:,first:last),w3_swap(:,:,first:last),omega(first:last),moments, &
-             f0_weights(:,:,first:last))
+             f0_weights(:,:,first:last) QA16_APPLY)
         call dgemm('N','N',int(nt,int32),ncols,fit_size,1.0_real64,moments,int(nt,int32), &
              rhs,fit_size,0.0_real64,val,int(nt,int32))
         do i=1,nt

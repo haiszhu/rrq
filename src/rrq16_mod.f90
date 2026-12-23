@@ -1,6 +1,12 @@
 module rrq16_mod
   use, intrinsic :: iso_fortran_env, only: int64, r64 => real64
   use, intrinsic :: iso_c_binding, only: c_int
+#ifdef RRQ16_LINUX_X86
+  use, intrinsic :: iso_c_binding, only: c_bool
+#define QA16_APPLY ,apply=.true._c_bool
+#else
+#define QA16_APPLY
+#endif
   use linepot16_lap3d_edge_weights_mod, only: &
        linepot16_lap3ddlpn_edge_weights_r64, linepot16_lap3ddlpnn_edge_weights_r64
   implicit none
@@ -24,7 +30,7 @@ module rrq16_mod
 
   type, public :: rrq16_reference
     real(r64) :: uv(2,nv), vr_w(nv)
-    integer(int64) :: mid(0:3), levels(0:3), offsets(15), types(14)
+    integer(int64) :: mid(0:4), levels(0:4), offsets(45), types(44)
     real(r64), allocatable :: mid_p(:,:), mid_w(:)
     integer(c_int) :: neven(0:2), nodd(0:2), pair_a(307,0:2), pair_b(307,0:2)
     real(r64), allocatable :: mid_p_even(:,:,:), mid_p_odd(:,:,:)
@@ -112,7 +118,10 @@ contains
 
     real(r64), allocatable :: tri(:,:,:), mid_uv(:,:), basis(:,:)
     real(r64) :: wt(n1), u01(gl), w01(gl), side, fac, z(2)
-    integer :: ncell, ntri, parent, q, ic, jc, ix(16), iy(16), count_cell(0:3,0:3)
+    integer :: ncell, ntri, parent, q, ic, jc, ix(64), iy(64), count_cell(0:7,0:7)
+    integer, parameter :: l4_keep(39)=[1,2,3,4,7,8,9,10,11,13,14,16,17,27,32,33,34,35,37,40, &
+         41,42,43,44,46,47,48,49,50,52,53,55,58,59,60,61,62,63,64]
+    real(r64) :: tri2(2,n1,4)
     integer(int64) :: row, region, nlevel
     integer :: lev, nn, offset, ii, jj, kpair, i1, i2, j1, j2, mirror(598)
     real(r64) :: xy(2,598), same, swapped
@@ -132,10 +141,10 @@ contains
     ref%koorn_u=u
     ref%koorn_v=v
 
-    ref%mid=[0,171,769,2989]
-    ref%levels=[0,1,4,14]
-    allocate(ref%mid_p(ref%mid(3),nv),ref%mid_w(ref%mid(3)), &
-             tri(2,n1,16),mid_uv(2,ref%mid(3)),stat=info)
+    ref%mid=[0,171,769,2989,9224]
+    ref%levels=[0,1,4,14,44]
+    allocate(ref%mid_p(ref%mid(4),nv),ref%mid_w(ref%mid(4)), &
+             tri(2,n1,64),mid_uv(2,ref%mid(4)),stat=info)
     if (info/=0) return
     call get_vioreanu_nodes(17_int64,n1,tri(:,:,1))
     call get_vioreanu_wts(17_int64,n1,wt)
@@ -146,7 +155,7 @@ contains
     row=0
     region=0
     ref%offsets(1)=0
-    do l=1,3
+    do l=1,4
       ncell=2**(l-1)
       side=1._r64/ncell
       if (l>1) then
@@ -162,6 +171,13 @@ contains
           end do
         end do
         tri(:,:,:ntri)=((tri(:,:,:ntri)-1)*0.5_r64+1)*0.5_r64
+      end if
+      if (l==2) tri2=tri(:,:,:4)
+      if (l==4) then
+        ntri=size(l4_keep)
+        do q=1,ntri
+          tri(:,:,q)=tri(:,:,l4_keep(q))
+        end do
       end if
       count_cell=0
       do q=1,ntri
@@ -194,6 +210,16 @@ contains
         ref%types(region)=0
         ref%offsets(region+1)=row
       end do
+      if (l==4) then
+        do q=1,4
+          mid_uv(:,row+1:row+n1)=(tri2(:,:,q)-0.5_r64)*0.625_r64+0.4375_r64
+          ref%mid_w(row+1:row+n1)=0.625_r64**2*0.25_r64*wt
+          row=row+n1
+          region=region+1
+          ref%types(region)=0
+          ref%offsets(region+1)=row
+        end do
+      end if
       if (row/=ref%mid(l).or.region/=ref%levels(l)) then
         info=-1
         return
@@ -451,14 +477,14 @@ contains
          lp16_sto3dslpn_closepanel_r64, lp16_sto3ddlpn_closepanel_r64
     use lp16_helm3d_mod, only: lp16_helm3ddlp_direct_r64, lp16_helm3dslp_direct_r64, &
          lp16_helm3dslpn_direct_r64, lp16_helm3ddlpn_direct_r64
-#ifndef RRQ16_REAL_APPLY_ONLY
     use lp16_helm3d_close_mod, only: lp16_helm3dsdlp_closepanel_r64, lp16_helm3ddlp_rmax_r64, &
          lp16_helm3ddlp_split_apply_r64, lp16_helm3dslp_split_apply_r64, &
          lp16_helm3dslpn_split_apply_r64, lp16_helm3dslpn_split_r64, &
          lp16_helm3ddlpn_split_apply_r64, lp16_helm3ddlpn_split_r64
+#if !defined(RRQ16_APPLY_ONLY) && !defined(RRQ16_LINUX_X86)
     use qa16_arm_mod, only: qa16_arm_sme_available
-    use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, qa16_lap3ddlpn_edge_translate_r64
 #endif
+    use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, qa16_lap3ddlpn_edge_translate_r64
     use qa16_lap3d_mod, only: qa16_lap3ddlp_build_matrix_r64, qa16_solid_harmonics_r64, &
          qa16_lap3ddlp_build_edge_gradients_r64, qa16_lap3ddlp_pack_edge_basis_r64, qa16_lap3ddlp_fit_r64, &
          qa16_lap3ddlp_translate_edge_integrand_r64, qa16_lap3dslp_translate_edge_integrand_r64, &
@@ -589,10 +615,6 @@ contains
     helm_slpn=ikernel==RRQ16_HELM3DSLPN
     helm=ikernel==RRQ16_HELM3DDLP.or.helm_slp.or.helm_slpn.or.helm_dlpn
     info=-3
-#ifdef RRQ16_REAL_APPLY_ONLY
-    if (helm) return
-    if (stokes) then
-#else
     if (helm) then
       if (nin/=1.or.nout/=merge(3,1,helm_slpn.or.helm_dlpn).or.present(sigma).or.present(pot)) return
       if (.not.present(zsigma).or..not.present(zpot).or..not.present(zpars)) return
@@ -600,11 +622,10 @@ contains
       zk=zpars(1)
       if (.not.ieee_is_finite(real(zk,r64)).or..not.ieee_is_finite(aimag(zk))) return
     else if (stokes) then
-#endif
       if (nin/=3.or.nout/=3.or..not.present(sigma).or..not.present(pot)) return
       if (present(zsigma).or.present(zpot)) return
       if (traction.and..not.present(tnx)) return
-#ifndef RRQ16_REAL_APPLY_ONLY
+#if !defined(RRQ16_APPLY_ONLY) && !defined(RRQ16_LINUX_X86)
       if (sto_slp.or.traction) then
         if (qa16_arm_sme_available()/=0) return
       end if
@@ -1367,8 +1388,11 @@ contains
         cycle panels
       end if
       if (helm) then
-#ifndef RRQ16_REAL_APPLY_ONLY
+#if defined(RRQ16_APPLY_ONLY) || defined(RRQ16_LINUX_X86)
+        use_qr=.true.
+#else
         use_qr=qa16_arm_sme_available()==0
+#endif
         if (use_qr) then
           allocate(close_tx(3,nclose),stat=info)
           if (info/=0) return
@@ -1484,7 +1508,6 @@ contains
             work%fit_map((i-1)*n+1:i*n,nfit+1:2*nfit)=transpose(fit(:,:,i))
           end do
         end if
-#endif
       else if (npanel>1) then
         if (slpn.or.slp) then
           single(1,:,:)=density
@@ -1616,7 +1639,6 @@ contains
       end if
       txt=alpha*matmul(rot,work%txbuf(:,:nclose)-spread(origin,2,nclose))
 
-#ifndef RRQ16_REAL_APPLY_ONLY
       if (helm) then
         nt=nclose
         nrow=merge(4,1,helm_dlpn)*int(nt)
@@ -1663,17 +1685,17 @@ contains
           call qa16_lap3ddlpn_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                work%edge_basis,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
                reshape(w5,[nbd,int(nt)]),omega,matmul(rot,gradomega)/alpha,moments(:3*nt,:,:), &
-               ssq_id=ssq_id,ssq_weights=ssq_weights,ssq_linear=ssq_linear,scalar_moments=moments(3*nt+1:,:,:))
+               ssq_id=ssq_id,ssq_weights=ssq_weights,ssq_linear=ssq_linear,scalar_moments=moments(3*nt+1:,:,:) QA16_APPLY)
           deallocate(gradomega,ssq_id,ssq_weights,ssq_linear)
         else if (helm_slp) then
           allocate(chi(nt,n,4),stat=info)
           if (info/=0) return
           call qa16_lap3dslp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                work%edge_basis,work%edge_values,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
-               omega,moments,chi,f0_weights)
+               omega,moments,chi,f0_weights QA16_APPLY)
         else
           call qa16_lap3ddlp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv,work%edge_basis, &
-               reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]),omega,moments,f0_weights)
+               reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]),omega,moments,f0_weights QA16_APPLY)
         end if
         if (allocated(f0_weights)) deallocate(f0_weights)
 
@@ -1849,7 +1871,6 @@ contains
         deallocate(rfc,troot,swap,w1,w3,w5,weff1,weff3,weff5,omega,txt,correction)
         cycle close_batches
       end if
-#endif
 
       if (need_f0.and..not.(dlpn.or.dlpnn)) then
         allocate(f0(nbd,merge(4,3,slpn),nclose),stat=info)
@@ -2018,17 +2039,23 @@ contains
                               nin, nout, ref, work, timeinfo, info, &
                               A, zA, rpars, zpars, tnx, &
                               r_vert, sxbd, sxbd_deriv)
-#ifndef RRQ16_REAL_APPLY_ONLY
+#ifndef RRQ16_APPLY_ONLY
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+#ifdef RRQ16_LINUX_X86
+    use qa16_x86_mod, only: pack_pair => qa16_x86_pack_pair, fit_trace3 => qa16_x86_fit_trace3, &
+         sto_slpn_traces => qa16_x86_sto_slpn_traces
+#else
+    use qa16_arm_mod, only: pack_pair => qa16_arm_pack_pair, fit_trace3 => qa16_arm_fit_trace3, &
+         sto_slpn_traces => qa16_arm_sto_slpn_traces, qa16_arm_sme_available
+#endif
     use lp16_sto3d_mod, only: lp16_sto3ddlp_paired_matrix_r64, lp16_sto3dslp_paired_matrix_r64, &
          lp16_sto3dslpn_paired_matrix_r64, lp16_sto3ddlpn_paired_matrix_r64
-    use qa16_arm_mod, only: qa16_arm_fit_trace3, qa16_arm_sto_slpn_traces, qa16_arm_sme_available, qa16_arm_pack_pair
+    use lp16_helm3d_mod, only: lp16_helm3ddlp_paired_matrix_r64, lp16_helm3dslp_paired_matrix_r64, &
+         lp16_helm3dslpn_paired_matrix_r64, lp16_helm3ddlpn_paired_matrix_r64
     use lp16_lap3d_mod, only: lp16_lap3ddlp_paired_matrix_r64, lp16_lap3dslpn_paired_matrix_r64, &
          lp16_lap3dslp_paired_matrix_r64, lp16_lap3ddlpn_paired_matrix_r64, &
          lp16_lap3ddlpnn_paired_matrix_r64
     use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64
-    use lp16_helm3d_mod, only: lp16_helm3ddlp_paired_matrix_r64, lp16_helm3dslp_paired_matrix_r64, &
-         lp16_helm3dslpn_paired_matrix_r64, lp16_helm3ddlpn_paired_matrix_r64
     use lp16_helm3d_close_mod, only: lp16_helm3dsdlp_closepanel_r64, lp16_helm3dslpn_split_r64, &
          lp16_helm3ddlpn_split_r64
     use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, &
@@ -2056,7 +2083,7 @@ contains
     real(r64), intent(in), optional :: tnx(3,m)
     real(r64), intent(in), optional :: r_vert(3,3), sxbd(:,:,:), sxbd_deriv(:,:,:)
 
-#ifdef RRQ16_REAL_APPLY_ONLY
+#ifdef RRQ16_APPLY_ONLY
     info=-3
 #else
     integer(int64), parameter :: batch=256, sto_slp_batch=120
@@ -2161,9 +2188,11 @@ contains
     else if (stokes) then
       if (nin/=3.or.nout/=3.or..not.present(A).or.present(zA)) return
       if (traction.and..not.present(tnx)) return
+#ifndef RRQ16_LINUX_X86
       if (sto_slp.or.traction) then
         if (qa16_arm_sme_available()/=0) return
       end if
+#endif
     else
       if (ikernel/=RRQ16_LAP3DDLP.and..not.slpn.and..not.slp.and..not.dlpn.and..not.dlpnn) return
       if (nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn).or..not.present(A).or.present(zA)) return
@@ -2837,7 +2866,7 @@ contains
           do b=1,min(3,n-idx+1)
             trace_a(:,:,b)=transpose(sto_map(:,:,ref%koorn_order(idx+b-1)))
           end do
-          call qa16_arm_fit_trace3(int(n+ntrace,int64),trace_x,trace_a,trace_grad,trace_val)
+          call fit_trace3(int(n+ntrace,int64),trace_x,trace_a,trace_grad,trace_val)
           do b=1,min(3,n-idx+1)
             col=idx+b-1
             sto_edge(:,col)=trace_val(:,b)
@@ -2855,7 +2884,7 @@ contains
             modal_fit(:,:,n+3*(col-1)+i)=transpose(sto_map(:,:,i*n+ref%koorn_order(col)))
           end do
         end do
-        info=qa16_arm_sto_slpn_traces(ntrace,trace_x,modal_fit,modal_grad,modal_val)
+        info=sto_slpn_traces(ntrace,trace_x,modal_fit,modal_grad,modal_val)
         if (info/=0) return
       end if
       if (traction) then
@@ -2872,7 +2901,7 @@ contains
                 trace_a(4,:,i)= rot(1,i)*fit(:,3)-rot(2,i)*fit(:,2)-rot(3,i)*fit(:,1)
               end do
             end associate
-            call qa16_arm_fit_trace3(int(n+ntrace,int64),trace_x,trace_a,trace_grad,trace_val)
+            call fit_trace3(int(n+ntrace,int64),trace_x,trace_a,trace_grad,trace_val)
             do e=1,3
               do k=1,g
                 h=(e-1)*g+k
@@ -3023,17 +3052,17 @@ contains
         ql(1:n,1:n,1:4)=>work%md(:,2*n+1:3*n)
         qr(1:n,1:n,1:4)=>work%md(:,3*n+1:4*n)
         associate(left=>work%fit_rhs,right=>work%lu)
-          call qa16_arm_pack_pair(n,n,n,n,left(:,:,4),left(:,:,3),ql(:,:,4),ql(:,:,1))
-          call qa16_arm_pack_pair(n,n,n,n,left(:,:,1),left(:,:,2),ql(:,:,2),ql(:,:,3))
-          call qa16_arm_pack_pair(n,n,n,n,right(:,:,3),right(:,:,4),qr(:,:,3),qr(:,:,1))
-          call qa16_arm_pack_pair(n,n,n,n,right(:,:,1),right(:,:,2),qr(:,:,2),qr(:,:,4))
+          call pack_pair(n,n,n,n,left(:,:,4),left(:,:,3),ql(:,:,4),ql(:,:,1))
+          call pack_pair(n,n,n,n,left(:,:,1),left(:,:,2),ql(:,:,2),ql(:,:,3))
+          call pack_pair(n,n,n,n,right(:,:,3),right(:,:,4),qr(:,:,3),qr(:,:,1))
+          call pack_pair(n,n,n,n,right(:,:,1),right(:,:,2),qr(:,:,2),qr(:,:,4))
           do i=1,4
             call dgemm('T','N',n,n,n,1._r64,ql(:,:,i),n,qr(:,:,i),n,0._r64,qp(:,:,i),n)
           end do
-          call qa16_arm_pack_pair(n,n,n,n,left(:,:,2),left(:,:,4),ql(:,:,1),ql(:,:,2))
-          call qa16_arm_pack_pair(n,n,n,n,left(:,:,1),left(:,:,3),ql(:,:,3),ql(:,:,4))
-          call qa16_arm_pack_pair(n,n,n,n,right(:,:,2),right(:,:,3),qr(:,:,1),qr(:,:,2))
-          call qa16_arm_pack_pair(n,n,n,n,right(:,:,1),right(:,:,4),qr(:,:,4),qr(:,:,3))
+          call pack_pair(n,n,n,n,left(:,:,2),left(:,:,4),ql(:,:,1),ql(:,:,2))
+          call pack_pair(n,n,n,n,left(:,:,1),left(:,:,3),ql(:,:,3),ql(:,:,4))
+          call pack_pair(n,n,n,n,right(:,:,2),right(:,:,3),qr(:,:,1),qr(:,:,2))
+          call pack_pair(n,n,n,n,right(:,:,1),right(:,:,4),qr(:,:,4),qr(:,:,3))
           do i=1,4
             call dgemm('T','N',n,n,n,0.5_r64,ql(:,:,i),n,qr(:,:,i),n,0._r64,qp(:,:,i+4),n)
           end do

@@ -41,7 +41,7 @@ int stokes_avx2(size_t m, const double *tx, const double *tn, size_t n,
     if (!in_range(tx, 3*m) || !in_range(sx, 3*n) || !in_range(sw, n) ||
         !in_range(sigma, 3*n) || (sigma_x && !in_range(sigma_x, 3*m))) return 0;
 
-    enum { block = 384 };  // At most 30 KiB of packed sources in L1.
+    enum { block = 320 };  // At most 25 KiB of packed sources in L1.
     _Alignas(32) double x[3][block], normal[3][block], q[3][block], w[block];
     const double scale = (double)lp16_inv_4pi * (tn ? 1 : 0.5);
     if (us) memset(us, 0, 3*m*sizeof(double));
@@ -61,52 +61,64 @@ int stokes_avx2(size_t m, const double *tx, const double *tn, size_t n,
             }
         }
 
-        for (size_t t = 0; t < m; ++t) {
-            vec target[3], nt[3] = {0}, s[3] = {0}, d[3] = {0};
-            for (int a = 0; a < 3; ++a) {
-                target[a] = _mm256_set1_pd(tx[3*t+a]);
-                if (tn) nt[a] = _mm256_set1_pd(tn[3*t+a]);
+        // Two targets share the four-source vectors. DLPn already fills the
+        // FMA pipelines, so use hardware sqrt for both of its targets.
+        enum { tile = 2 };
+        for (size_t t = 0; t < m; t += tile) {
+            vec target[tile][3], nt[tile][3] = {0}, s[tile][3] = {0}, d[tile][3] = {0};
+            size_t idx[tile];
+            for (int h = 0; h < tile; ++h) {
+                idx[h] = t+h < m ? t+h : t;
+                for (int a = 0; a < 3; ++a) {
+                    target[h][a] = _mm256_set1_pd(tx[3*idx[h]+a]);
+                    if (tn) nt[h][a] = _mm256_set1_pd(tn[3*idx[h]+a]);
+                }
             }
             for (size_t j = 0; j < count; j += 4) {
-                vec r[3], f[3], ns[3] = {0};
-                for (int a = 0; a < 3; ++a) {
-                    r[a] = target[a] - _mm256_load_pd(x[a]+j);
-                    f[a] = _mm256_load_pd(q[a]+j);
-                    if (ud) ns[a] = _mm256_load_pd(normal[a]+j);
-                    if (sigma_x) f[a] = (f[a] - sigma_x[3*t+a])*_mm256_load_pd(w+j);
-                }
-                vec inv = _mm256_set1_pd(1) / _mm256_sqrt_pd(dot(r, r));
-                vec inv2 = inv*inv;
-                if (!tn || us) {
-                    vec radial = dot(r, f)*inv*inv2;
-                    if (!tn && us) {
-                        for (int a = 0; a < 3; ++a)
-                            s[a] = _mm256_fmadd_pd(r[a], radial, _mm256_fmadd_pd(f[a], inv, s[a]));
-                    }
-                    // DLP and SLPn use opposite signs and different normals.
-                    if (tn || ud) {
-                        vec b = (tn ? -3.0 : 6.0)*radial*(dot(r, tn ? nt : ns)*inv2);
-                        vec *sum = tn ? s : d;
-                        for (int a = 0; a < 3; ++a) sum[a] = _mm256_fmadd_pd(r[a], b, sum[a]);
-                    }
-                }
-                if (tn && ud) {
-                    // DLPn uses the unit direction and four vector coefficients.
-                    for (int a = 0; a < 3; ++a) r[a] *= inv;
-                    vec rt = dot(r, nt), rn = dot(r, ns), rf = dot(r, f);
-                    vec cn = 3.0*rt*rf, cf = 3.0*rt*rn, ct = 2.0*dot(ns, f);
-                    vec cr = 3.0*_mm256_fmadd_pd(rn, dot(nt, f), dot(nt, ns)*rf) - 10.0*rn*cn;
+                #pragma GCC unroll 2
+                for (int h = 0; h < tile; ++h) {
+                    vec r[3], f[3], ns[3] = {0};
                     for (int a = 0; a < 3; ++a) {
-                        vec v = _mm256_fmadd_pd(r[a], cr, nt[a]*ct);
-                        v = _mm256_fmadd_pd(ns[a], cn, v);
-                        v = _mm256_fmadd_pd(f[a], cf, v);
-                        d[a] = _mm256_fmadd_pd(v, inv*inv2, d[a]);
+                        r[a] = target[h][a] - _mm256_load_pd(x[a]+j);
+                        f[a] = _mm256_load_pd(q[a]+j);
+                        if (ud) ns[a] = _mm256_load_pd(normal[a]+j);
+                        if (sigma_x) f[a] = (f[a] - sigma_x[3*idx[h]+a])*_mm256_load_pd(w+j);
+                    }
+                    vec inv = lp16_inverse_distance(dot(r, r), h && !(tn && ud));
+                    vec inv2 = inv*inv;
+                    if (!tn || us) {
+                        vec radial = dot(r, f)*inv*inv2;
+                        if (!tn && us) {
+                            for (int a = 0; a < 3; ++a)
+                                s[h][a] = _mm256_fmadd_pd(r[a], radial, _mm256_fmadd_pd(f[a], inv, s[h][a]));
+                        }
+                        // DLP and SLPn use opposite signs and different normals.
+                        if (tn || ud) {
+                            vec b = (tn ? -3.0 : 6.0)*radial*(dot(r, tn ? nt[h] : ns)*inv2);
+                            vec *sum = tn ? s[h] : d[h];
+                            for (int a = 0; a < 3; ++a) sum[a] = _mm256_fmadd_pd(r[a], b, sum[a]);
+                        }
+                    }
+                    if (tn && ud) {
+                        // Fold the unit-direction factors into the coefficients.
+                        vec rt = dot(r, nt[h]), rn = dot(r, ns), rf = dot(r, f);
+                        vec scale_n = 3.0*rt*inv2;
+                        vec cn = scale_n*rf, cf = scale_n*rn, ct = 2.0*dot(ns, f);
+                        vec cr = inv2*(3.0*_mm256_fmadd_pd(rn, dot(nt[h], f), dot(nt[h], ns)*rf) - 10.0*rn*cn);
+                        for (int a = 0; a < 3; ++a) {
+                            vec v = _mm256_fmadd_pd(r[a], cr, nt[h][a]*ct);
+                            v = _mm256_fmadd_pd(ns[a], cn, v);
+                            v = _mm256_fmadd_pd(f[a], cf, v);
+                            d[h][a] = _mm256_fmadd_pd(v, inv*inv2, d[h][a]);
+                        }
                     }
                 }
             }
-            for (int a = 0; a < 3; ++a) {
-                if (us) us[3*t+a] += sum4(s[a]);
-                if (ud) ud[3*t+a] += sum4(d[a]);
+            for (int h = 0; h < tile && t+h < m; ++h) {
+                for (int a = 0; a < 3; ++a) {
+                    if (us) us[3*(t+h)+a] += sum4(s[h][a]);
+                    if (ud) ud[3*(t+h)+a] += sum4(d[h][a]);
+                }
             }
         }
     }
@@ -118,7 +130,11 @@ int lp16_sto3d_backend_r64(int64_t m, const double *tx, int64_t n, const double 
                           double *us, double *ud)
 {
     if (!lp16_valid_counts(m, n, 3 * sizeof(double))) return 2;
-    if (stokes_avx2(m, tx, NULL, n, sx, sn, sw, sigma, NULL, us, ud)) return 0;
+    if (!ud) {
+        if (stokes_avx2(m, tx, NULL, n, sx, sn, sw, sigma, NULL, us, NULL)) return 0;
+    } else if (!us) {
+        if (stokes_avx2(m, tx, NULL, n, sx, sn, sw, sigma, NULL, NULL, ud)) return 0;
+    } else if (stokes_avx2(m, tx, NULL, n, sx, sn, sw, sigma, NULL, us, ud)) return 0;
 
     for (size_t t = 0; t < (size_t)m; ++t) {
         long double single[3] = {0}, double_layer[3] = {0};
@@ -151,7 +167,11 @@ int lp16_sto3dn_backend_r64(int64_t m, const double *tx, const double *tn, int64
                            const double *sigma, const double *sigma_x, double *us, double *ud)
 {
     if (!lp16_valid_counts(m, n, 3 * sizeof(double))) return 2;
-    if (stokes_avx2(m, tx, tn, n, sx, sn, sw, sigma, sigma_x, us, ud)) return 0;
+    if (!ud) {
+        if (stokes_avx2(m, tx, tn, n, sx, sn, sw, sigma, sigma_x, us, NULL)) return 0;
+    } else if (!us) {
+        if (stokes_avx2(m, tx, tn, n, sx, sn, sw, sigma, sigma_x, NULL, ud)) return 0;
+    } else if (stokes_avx2(m, tx, tn, n, sx, sn, sw, sigma, sigma_x, us, ud)) return 0;
 
     for (size_t t = 0; t < (size_t)m; ++t) {
         const double *target_normal = tn + 3*t;
@@ -198,4 +218,113 @@ int lp16_sto3dn_backend_r64(int64_t m, const double *tx, const double *tn, int64
         }
     }
     return 0;
+}
+
+// Six symmetric entries in xx, xy, xz, yy, yz, zz order, or all nine
+// column-major entries for DLP traction with independent normals.
+enum stokes_layer { SLP, DLP, SLPN, DLPN };
+
+static inline __attribute__((always_inline))
+void matrix_weight(enum stokes_layer op, const vec t[3], const vec a[3], int j,
+                   const double *sx, const double *sn, const double *sw, vec h[9])
+{
+    const vec one = _mm256_set1_pd(1);
+    vec d[3];
+    for (int k = 0; k < 3; ++k) d[k] = t[k]-sx[3*j+k];
+    const vec rr = dot(d,d), keep = _mm256_cmp_pd(rr,_mm256_set1_pd(1e-300),_CMP_GT_OQ);
+    const vec inv = _mm256_and_pd(keep,one/_mm256_sqrt_pd(_mm256_blendv_pd(one,rr,keep)));
+    for (int k = 0; k < 3; ++k) d[k] *= inv;
+    const double w = (double)lp16_inv_4pi*sw[j];
+    if (op == DLPN) {
+        const double *n = sn+3*j;
+        const vec da = dot(d,a), dn = d[0]*n[0]+d[1]*n[1]+d[2]*n[2];
+        const vec an = a[0]*n[0]+a[1]*n[1]+a[2]*n[2], diag = da*dn;
+        const vec scale = w*(inv*inv)*inv;
+        for (int col = 0; col < 3; ++col) {
+            const vec b = (an-10.0*diag)*d[col]+dn*a[col], p = da*d[col];
+            for (int row = 0; row < 3; ++row) {
+                vec v = d[row]*b+n[row]*p;
+                if (row == col) v += diag;
+                h[3*col+row] = scale*(2.0*a[row]*n[col]+3.0*v);
+            }
+        }
+        return;
+    }
+    vec scale = (0.5*w)*inv;
+    if (op == DLP) {
+        const double *n = sn+3*j;
+        scale = (3.0*w)*(inv*inv)*(d[0]*n[0]+d[1]*n[1]+d[2]*n[2]);
+    }
+    if (op == SLPN) scale = (-3.0*w)*(inv*inv)*dot(d,a);
+    int q = 0;
+    for (int row = 0; row < 3; ++row)
+        for (int col = row; col < 3; ++col)
+            h[q++] = scale*(d[row]*d[col]+(op == SLP && row == col ? 1.0 : 0.0));
+}
+
+static inline __attribute__((always_inline))
+void paired_matrix(enum stokes_layer op, int64_t m, const double *tx, const double *tn, int64_t n,
+                   const double *sx, const double *sn, const double *sw, const int *pair_a, const int *pair_b,
+                   int neven, int nodd, double *k)
+{
+    if (m <= 0 || n <= 0) return;
+    const int width = op == DLPN ? 9 : 6;
+    for (int j = 0; j < neven; ++j) {
+        double *even = k+width*m*j;
+        for (int64_t i = 0; i < m; i += 4) {
+            const int live = m-i < 4 ? (int)(m-i) : 4;
+            vec t[3], a[3] = {0}, f[9], g[9];
+            for (int c = 0; c < 3; ++c) {
+                const double *p = tx+3*i+c;
+                t[c] = _mm256_setr_pd(p[0],p[live>1 ? 3 : 0],p[live>2 ? 6 : 0],p[live>3 ? 9 : 0]);
+                if (tn) {
+                    p = tn+3*i+c;
+                    a[c] = _mm256_setr_pd(p[0],p[live>1 ? 3 : 0],p[live>2 ? 6 : 0],p[live>3 ? 9 : 0]);
+                }
+            }
+            matrix_weight(op,t,a,pair_a[j]-1,sx,sn,sw,f);
+            if (j < nodd) {
+                matrix_weight(op,t,a,pair_b[j]-1,sx,sn,sw,g);
+                for (int c = 0; c < width; ++c) {
+                    const vec diff = f[c]-g[c];
+                    f[c] += g[c];
+                    g[c] = diff;
+                }
+            }
+            for (int l = 0; l < live; ++l)
+                for (int c = 0; c < width; ++c) {
+                    const int64_t row = width*(i+l)+c;
+                    even[row] = f[c][l];
+                    if (j < nodd) even[width*m*neven+row] = g[c][l];
+                }
+        }
+    }
+}
+
+void lp16_sto3dslp_paired_matrix_r64(int64_t m, const double *tx, int64_t n,
+        const double *sx, const double *sw, const int *pair_a, const int *pair_b,
+        int neven, int nodd, double *k)
+{
+    paired_matrix(SLP,m,tx,NULL,n,sx,NULL,sw,pair_a,pair_b,neven,nodd,k);
+}
+
+void lp16_sto3ddlp_paired_matrix_r64(int64_t m, const double *tx, int64_t n,
+        const double *sx, const double *sn, const double *sw, const int *pair_a, const int *pair_b,
+        int neven, int nodd, double *k)
+{
+    paired_matrix(DLP,m,tx,NULL,n,sx,sn,sw,pair_a,pair_b,neven,nodd,k);
+}
+
+void lp16_sto3dslpn_paired_matrix_r64(int64_t m, const double *tx, const double *tn, int64_t n,
+        const double *sx, const double *sw, const int *pair_a, const int *pair_b,
+        int neven, int nodd, double *k)
+{
+    paired_matrix(SLPN,m,tx,tn,n,sx,NULL,sw,pair_a,pair_b,neven,nodd,k);
+}
+
+void lp16_sto3ddlpn_paired_matrix_r64(int64_t m, const double *tx, const double *tn, int64_t n,
+        const double *sx, const double *sn, const double *sw, const int *pair_a, const int *pair_b,
+        int neven, int nodd, double *k)
+{
+    paired_matrix(DLPN,m,tx,tn,n,sx,sn,sw,pair_a,pair_b,neven,nodd,k);
 }

@@ -11,9 +11,9 @@ module lp16_lap3d_mod
   public :: lp16_lap3ddlpnn_direct_r64
 
   public :: lp16_lap3d_rule_r64
-#ifdef LP16_APPLE_ARM64
   public :: lp16_lap3ddlp_paired_matrix_r64, lp16_lap3dslp_paired_matrix_r64, lp16_lap3dslpn_paired_matrix_r64
   public :: lp16_lap3ddlpn_paired_matrix_r64, lp16_lap3ddlpnn_paired_matrix_r64
+#ifdef LP16_APPLE_ARM64
   public :: lp16_dlpnn_neon_enabled
 #endif
 
@@ -44,6 +44,7 @@ module lp16_lap3d_mod
       real(c_double), intent(out) :: hd(6,m)
       integer(c_int) :: status
     end function
+#endif
     ! One-based source indices. The first nodd pairs give sums and differences,
     ! followed by neven-nodd singletons. K has neven+nodd=n columns, sums first.
     subroutine lp16_lap3ddlp_paired_matrix_r64(m,tx,n,sx,snx,sw,pair_a,pair_b,neven,nodd,K) &
@@ -93,7 +94,7 @@ module lp16_lap3d_mod
       integer(c_int), intent(in) :: pair_a(neven),pair_b(neven)
       real(c_double), intent(out) :: K(3*m*n)
     end subroutine
-#elif defined(LP16_LINUX_X86)
+#ifdef LP16_LINUX_X86
     function x86_avx2_enabled() bind(C,name='lp16_x86_avx2_enabled') result(enabled)
       import :: c_int
       integer(c_int) :: enabled

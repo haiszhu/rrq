@@ -1,0 +1,104 @@
+$#include "currq16.hpp"
+
+@ currq16_plan.m
+classdef currq16_plan < handle
+    % CURRQ16_PLAN  Local Laplace or Stokes on a fixed VR16 mesh, GL16, FP64.
+    %   plan = currq16_plan(src, targ, rules, 'double');
+    %   plan = currq16_plan(src, targ, rules, 'double', 'slp');
+    %   plan = currq16_plan(src, targ, rules, 'double', 'slpn');
+    %   plan = currq16_plan(src, targ, rules, 'double', 'dlpn');
+    %   plan = currq16_plan(src, targ, rules, 'double', 'stokes', mask);
+    %   u_local = plan.execute(gpuArray(sigma));
+    %   delete(plan);
+    % Stokes mask bits select SLP (1), DLP (2), SLP traction (4) and DLP traction (8).
+    % Supply unit normals targ.tnx for traction. Combine bits by addition.
+    % Keep this handle on its creation device and delete it before GPU reset.
+    % Geometry is read once from CPU arrays.
+
+    properties (Access = private, Transient)
+        token = []
+        hasDn = false
+        densitySize
+        outputSize
+    end
+
+    methods
+        function obj = currq16_plan(src, targ, rules, precision, operator, mask)
+            if nargin < 4, precision = 'double'; end
+            if ~isequal(precision,'double') && ~isequal(precision,"double")
+                error('rrq16:precision','This gateway supports double precision only.');
+            end
+            if nargin < 5, operator = 'dlp'; end
+            targets = size(targ.tx,2);
+            if isequal(operator,'stokes') || isequal(operator,"stokes")
+                if nargin < 6 || ~isnumeric(mask) || isa(mask,'gpuArray') || ~isreal(mask) || ...
+                        ~isscalar(mask) || issparse(mask) || ~ismember(mask,1:15)
+                    error('rrq16:operator','Expected a Stokes mask from 1 to 15.');
+                end
+                op = 0;
+                mask = double(mask);
+                obj.hasDn = bitand(mask,8) ~= 0;
+                obj.densitySize = size(src.sx);
+                obj.outputSize = [3 targets nnz(bitget(mask,1:4))];
+            else
+                if nargin == 6
+                    error('rrq16:operator','Only Stokes takes a mask.');
+                end
+                mask = 0;
+                if isequal(operator,'dlp') || isequal(operator,"dlp")
+                    op = 0;
+                elseif isequal(operator,'slp') || isequal(operator,"slp")
+                    op = 1;
+                elseif isequal(operator,'slpn') || isequal(operator,"slpn")
+                    op = 2;
+                elseif isequal(operator,'dlpn') || isequal(operator,"dlpn")
+                    op = 3;
+                else
+                    error('rrq16:operator','Expected dlp, slp, slpn, dlpn or stokes.');
+                end
+                obj.densitySize = [136 size(src.sx,3)];
+                obj.outputSize = [targets 1];
+                if op >= 2, obj.outputSize = [3 targets]; end
+            end
+            # double key = rrq_create(mxArray src, mxArray targ, mxArray rules, double op, double mask);
+            obj.token = key;
+        end
+
+        function u = execute(obj, sigma, sigma_x)
+            % Laplace input 136-by-P gives N-by-1 potentials or 3-by-N gradients.
+            % Stokes input 3-by-136-by-P gives one 3-by-N page per selected bit,
+            % in SLP, DLP, SLPn, DLPn order. Optional 3-by-N sigma_x shifts DLPn only.
+            if ~isscalar(obj) || isempty(obj.token)
+                error('rrq16:plan','Expected one live plan.');
+            end
+            if ~isa(sigma,'gpuArray') || ~strcmp(classUnderlying(sigma),'double') || ...
+                    ~isreal(sigma) || issparse(sigma) || ~isequal(size(sigma),obj.densitySize)
+                error('rrq16:density','Expected a full real double gpuArray of size %s.',mat2str(obj.densitySize));
+            end
+            key = obj.token;
+            % MWrap allocates a matrix. Restore the Stokes pages on device.
+            rows = obj.outputSize(1);
+            cols = prod(obj.outputSize(2:end));
+            if nargin == 3
+                if ~obj.hasDn || ~isa(sigma_x,'gpuArray') || ~strcmp(classUnderlying(sigma_x),'double') || ...
+                        ~isreal(sigma_x) || issparse(sigma_x) || ~isequal(size(sigma_x),[3 obj.outputSize(2)])
+                    error('rrq16:density','Target density requires DLP traction and a real 3-by-N double gpuArray.');
+                end
+                # rrq_apply_shifted(double key, double rows, double cols, gpu input double[] sigma, gpu input double[] sigma_x, gpu output double[rows,cols] u);
+            else
+                # rrq_apply(double key, double rows, double cols, gpu input double[] sigma, gpu output double[rows,cols] u);
+            end
+            if numel(obj.outputSize) == 3, u = reshape(u,obj.outputSize); end
+        end
+
+        function delete(obj)
+            for k = 1:numel(obj)
+                key = obj(k).token;
+                if ~isempty(key)
+                    # rrq_release(double key);
+                    obj(k).token = [];
+                end
+            end
+        end
+    end
+end
