@@ -2,6 +2,10 @@
 
 tools for high‑order quaternionic product quadratures that resolve singular and nearly singular 3D Laplace layer potentials. The implementation follows Ref. 1 and Ref. 2.
 
+The fundamental core of rrq is approximation, line integration, and eventually combine them to get layerpot. The algorithm is now formulated into smaller and verifiable pieces by myself, and fine tuned together with LLMs for Laplace kernels and order 16 nodes.
+
+rrq-pro aims to support all kernels of Laplace, Stokes, Helmholtz, and order 4, 8, 16 nodes.
+
 ## Layout
 - `src/` and `matlab/`: maintained Fortran RRQ implementation and MATLAB MEX gateway.
 - `utils/`: maintained MATLAB quadrature helpers.
