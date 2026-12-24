@@ -13,3 +13,7 @@ _rrq16_metal_source_r32:
 _rrq16_stokes_source:
     .incbin "rrq16_stokes.metal"
     .byte 0
+    .globl _rrq16_helmholtz_source
+_rrq16_helmholtz_source:
+    .incbin "rrq16_helmholtz.metal"
+    .byte 0

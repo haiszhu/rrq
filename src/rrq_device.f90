@@ -67,7 +67,7 @@ module rrq_device
   ! -100 and below: the kernel's or GPU plan's own code
 contains
   ! The tables on the reference triangle: nodes, weights, interpolation, edge rules. Built once per run and shared by
-  ! all plans. Only order 16 for now. Orders 4 and 8 will be chosen here, by the nodes per patch.
+  ! all plans.
   subroutine rrq_reference(device,info)
     character(*), intent(in) :: device
     integer, intent(out) :: info

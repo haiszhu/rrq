@@ -1,5 +1,5 @@
-// The close stage of the Stokes single layer, double layer and single layer's
-// traction, after src/linux_cuda/rrq16_stokes.cu and the two contractions of
+// The close stage of the Stokes single layer, double layer and their
+// tractions, the double layer's in pairs only, after src/linux_cuda/rrq16_stokes.cu and the two contractions of
 // rrq16_close.cu that its apply calls. As the CUDA templates serve both
 // precisions, this one source does: the host compiles it after
 // rrq16_close.metal with PAIRS defined, where a value is a float pair, or
@@ -180,7 +180,7 @@ static inline Vec along(int c, Real s)
 // What a kernel is called with, the host's struct call.
 struct Call {
     int count;             // its nodes, pairs or samples
-    int mode;              // a component, or the bit of S (1), D (2) or Sn (4)
+    int mode;              // a component, or the bit of S (1), D (2), Sn (4) or Dn (8)
     int order;             // the GL order
     int flag;              // contract_scalar: the SLP's scale. insert_component: project
     Stored two_pi, scale;  // 2 pi and 1/(4 pi)
@@ -218,8 +218,8 @@ kernel void centered_density(const device Stored *sx [[buffer(0)]], const device
 // One set of translation coefficients a pair, weights(4,pairs): the first
 // three multiply the Cartesian components' fits and the last the centred
 // fit. xc is the packed target tx(3,pairs). Sn (mode 4) takes the target's
-// normal a from tnx(3,targets) and ids(pairs): (a, -a.xc). S and D take
-// (-xc, 1).
+// normal a from tnx(3,targets) and ids(pairs): (a, -a.xc), and Dn (mode 8)
+// (a, -2 a.xc). S and D take (-xc, 1).
 kernel void combination(const device Stored *tx [[buffer(0)]], const device Stored *tnx [[buffer(1)]],
                         const device int *ids [[buffer(2)]], device Stored *weights [[buffer(3)]],
                         constant Call &call [[buffer(4)]], uint j [[thread_position_in_grid]])
@@ -227,10 +227,10 @@ kernel void combination(const device Stored *tx [[buffer(0)]], const device Stor
     if (j >= uint(call.count)) return;
     const Vec xc = load3(tx + 3 * j);
     device Stored *w = weights + 4 * j;
-    if (call.mode == 4) {
+    if (call.mode >= 4) {
         const Vec a = load3(tnx + 3 * uint(ids[j]));
         put(w, a);
-        store(w + 3, -dot(a, xc));
+        store(w + 3, real(call.mode == 8 ? -2.0f : -1.0f) * dot(a, xc));
     } else {
         put(w, Vec{-xc.x, -xc.y, -xc.z});
         store(w + 3, real(1));
@@ -272,7 +272,9 @@ kernel void traction_coefficients(const device Stored *frame [[buffer(0)]], cons
 // the density's components. Sn (mode 4) takes G_i and W[f] of
 // lp16_sto3dslpn_closepanel_r64, the curvature included: df is then the
 // traction traces' and dn0..dn2 the surface gradients of the normal's
-// components.
+// components. Dn (mode 8) takes the same with W[g] for the density g of
+// dlpn_density: sigma and df are then g's, and F0..F2 those of the density
+// itself, which its columns subtract.
 kernel void surface_rhs(const device Stored *frame [[buffer(0)]], const device Stored *sx [[buffer(1)]],
                         const device Stored *snx [[buffer(2)]], const device Stored *sigma [[buffer(3)]],
                         const device Stored *df0 [[buffer(4)]], const device Stored *df1 [[buffer(5)]],
@@ -280,11 +282,13 @@ kernel void surface_rhs(const device Stored *frame [[buffer(0)]], const device S
                         const device Stored *dn1 [[buffer(8)]], const device Stored *dn2 [[buffer(9)]],
                         device Stored *rhs0 [[buffer(10)]], device Stored *rhs1 [[buffer(11)]],
                         device Stored *rhs2 [[buffer(12)]], device Stored *rhs3 [[buffer(13)]],
-                        constant Call &call [[buffer(14)]], uint i [[thread_position_in_grid]])
+                        constant Call &call [[buffer(14)]], const device Stored *F0 [[buffer(15)]],
+                        const device Stored *F1 [[buffer(16)]], const device Stored *F2 [[buffer(17)]],
+                        uint i [[thread_position_in_grid]])
 {
     if (i >= uint(call.count)) return;
     const device Stored *R = frame + 13 * (i / 136);
-    const bool traction = call.mode == 4;
+    const bool traction = call.mode >= 4, twice = call.mode == 8;
     const Vec g[3] = {load3(df0 + 3 * i), load3(df1 + 3 * i), load3(df2 + 3 * i)};
     const Vec n = load3(snx + 3 * i), f = load3(sigma + 3 * i), x = load3(sx + 3 * i);
     const Real nc[3] = {n.x, n.y, n.z}, fc[3] = {f.x, f.y, f.z}, xc[3] = {x.x, x.y, x.z};
@@ -299,13 +303,37 @@ kernel void surface_rhs(const device Stored *frame [[buffer(0)]], const device S
     }
     for (int c = 0; c < 3; ++c) {
         Vec col = g[c];
-        if (traction)
+        if (twice)
+            col = (2.0f * xc[c]) * v + (fc[c] - real(4) * nc[c] * sk) * n + along(c, 2.0f * sk) -
+                  load3((c == 0 ? F0 : c == 1 ? F1 : F2) + 3 * i);
+        else if (traction)
             col = xc[c] * v + (fc[c] - real(2) * nc[c] * sk) * n + along(c, sk);
         else
             v = v + xc[c] * g[c];
         put((c == 0 ? rhs0 : c == 1 ? rhs1 : rhs2) + 3 * i, rotate(R, col));
     }
     put(rhs3 + 3 * i, rotate(R, v));
+}
+
+// The first densities of the double layer's traction, as dlpn_density of
+// rrq16_stokes.cu: from the surface gradients F_c of the density's components,
+// g = sum_c n_c F_c - (div F) n in the caller's axes, and the three
+// right-hand sides g_c n - F_c in the patch frame.
+kernel void dlpn_density(const device Stored *frame [[buffer(0)]], const device Stored *snx [[buffer(1)]],
+                         const device Stored *df0 [[buffer(2)]], const device Stored *df1 [[buffer(3)]],
+                         const device Stored *df2 [[buffer(4)]], device Stored *g [[buffer(5)]],
+                         device Stored *rhs0 [[buffer(6)]], device Stored *rhs1 [[buffer(7)]],
+                         device Stored *rhs2 [[buffer(8)]], constant Call &call [[buffer(9)]],
+                         uint i [[thread_position_in_grid]])
+{
+    if (i >= uint(call.count)) return;
+    const device Stored *R = frame + 13 * (i / 136);
+    const Vec n = load3(snx + 3 * i), F[3] = {load3(df0 + 3 * i), load3(df1 + 3 * i), load3(df2 + 3 * i)};
+    const Vec v = n.x * F[0] + n.y * F[1] + n.z * F[2] - (F[0].x + F[1].y + F[2].z) * n;
+    put(g + 3 * i, v);
+    put(rhs0 + 3 * i, rotate(R, v.x * n - F[0]));
+    put(rhs1 + 3 * i, rotate(R, v.y * n - F[1]));
+    put(rhs2 + 3 * i, rotate(R, v.z * n - F[2]));
 }
 
 // Component mode of out(3,pairs): a scalar Laplace result v(pairs), or with
@@ -706,3 +734,145 @@ kernel void finish_close(const device int *offsets [[buffer(0)]], const device S
         put(out + 3 * j, total - scale * Vec{line[0].value, line[1].value, line[2].value});
     }
 }
+
+#ifdef PAIRS
+static inline Three<Complex> cross(thread const Complex *a, thread const Complex *b)
+{
+    return Three<Complex>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+// The last step of Dn, the double layer's traction: out += volume + line/(4 pi),
+// volume(3,pairs) the combined sum and line the edge term of
+// lp16_sto3ddlpn_closepanel_r64 over the three edges. With r a sample less
+// the target, dy its tangent, f, n and g the traces of the density, of the
+// unit normal and of dlpn_density's g there, a the target's normal,
+// q = dy x f and c = r x dy,
+//   ((r.a) q + (a.q) r - (a.c) f - (a.f) c - 2 (r.a)(((n x g).dy) r - (n.g) c)) w3/|r|^3
+//     - 6 (r.a)(f.c) r w5/|r|^5.
+// A swapped edge takes w1 for both weights and adds the remainders of both
+// powers at the root, each factor interpolated on its own.
+// The fifth power's sum cancels, so r and dy are three floats there: edge and
+// tx of the swaps, and deriv with deriv_low(3,rows,patches), the tangents in
+// the caller's axes.
+static void finish_dlpn(uint n, const device int *offsets, const device Stored *volume, device Stored *out,
+                        const device Stored *tangent, const device float *tangent_low, const device Stored *ef0,
+                        const device Stored *ef1, const device Stored *ef2, const device Stored *en0,
+                        const device Stored *en1, const device Stored *en2, const device Stored *eg0,
+                        const device Stored *eg1, const device Stored *eg2, const device Stored *tnx,
+                        const device int *ids, const device Stored *w5, Swaps s, uint patch, uint lane)
+{
+    const device Stored *frame = s.frames + 13 * patch;
+    const device Stored *ef[3] = {ef0, ef1, ef2}, *en[3] = {en0, en1, en2}, *eg[3] = {eg0, eg1, eg2};
+    // The arguments' scale is -1/(4 pi).
+    const Pair alpha = load(frame + 12), scale = -Pair{s.arguments->scale.x, s.arguments->scale.y};
+    const Complex none = Complex{Pair{0, 0}, Pair{0, 0}};
+    for (uint j = uint(offsets[patch]) + lane; j < uint(offsets[patch + 1]); j += THREADS) {
+        const Vec a = load3(tnx + 3 * uint(ids[j]));
+        const Pair ac[3] = {a.x, a.y, a.z};
+        Vec line = Vec{Pair{0, 0}, Pair{0, 0}, Pair{0, 0}};
+        Triple t[3];
+        for (uint c = 0; c < 3; ++c) t[c] = wide(load(s.tx + 3 * j + c), s.tx_low[3 * j + c]);
+        for (uint e = 0; e < 3; ++e) {
+            const uint first = (3 * patch + e) * 5 * n, h = n * (3 * j + e), row = 3 * (3 * patch + e),
+                       node = 3 * n * (3 * patch + e);
+            const bool swap = swapped(s, j, e);
+            for (uint k = 0; k < n; ++k) {
+                Triple b[3], d[3];
+                for (uint c = 0; c < 3; ++c) {
+                    const uint i = n * (row + c) + k;
+                    b[c] = wide(load(s.edge + i), s.edge_low[i]) - t[c];
+                    d[c] = wide(load(tangent + node + 3 * k + c), tangent_low[node + 3 * k + c]);
+                }
+                const Three<Pair> product =
+                    cross(Three<Triple>{b[0], b[1], b[2]}, Three<Triple>{d[0], d[1], d[2]});
+                const uint i = first + k;
+                const Vec r = Vec{narrow(b[0]), narrow(b[1]), narrow(b[2])},
+                          dy = Vec{narrow(d[0]), narrow(d[1]), narrow(d[2])}, c = Vec{product.x, product.y, product.z},
+                          f = Vec{load(ef0 + i), load(ef1 + i), load(ef2 + i)},
+                          normal = Vec{load(en0 + i), load(en1 + i), load(en2 + i)},
+                          g = Vec{load(eg0 + i), load(eg1 + i), load(eg2 + i)}, q = cross(dy, f);
+                const Pair inv = reciprocal(root(dot(r, r))), ra = dot(r, a), w = load(s.w1 + h + k);
+                const Pair third = (((swap ? w : load(s.w3 + h + k)) * inv) * inv) * inv,
+                           fifth = ((((swap ? w : load(w5 + h + k)) * inv) * inv) * inv) * inv * inv;
+                const Vec numerator = ra * q + dot(a, q) * r - dot(a, c) * f - dot(a, f) * c -
+                                      (2.0f * ra) * (dot(cross(normal, g), dy) * r - dot(normal, g) * c);
+                line = line + third * numerator - ((6.0f * ra) * dot(f, c) * fifth) * r;
+            }
+            if (!swap) continue;
+            // In the caller's axes times alpha, r over y = Im z. Of the third
+            // power's terms those with f have one factor r and the g ones
+            // two, over alpha^3, and the fifth's three over alpha^5: f takes
+            // an alpha.
+            const device float2 *z = s.roots + 2 * (3 * j + e);
+            const Fifth at = fifth_projection(true, int(n), patch, j, e, float4(z[0], z[1]), s.w1, s.w3, w5, s.deriv,
+                                              frame, s.line, s.edge, s.edge_low, s.coeff, s.coeff_low, s.tx, s.tx_low,
+                                              *s.arguments);
+            Complex r[3], rp[3], dy[3], dp[3], f[3], fp[3], normal[3], g[3];
+            for (uint c = 0; c < 3; ++c) {
+                const Vec axis = load3(frame + 3 * c);
+                r[c] = axis.x * at.r[0] + axis.y * at.r[1] + axis.z * at.r[2];
+                rp[c] = axis.x * at.rp[0] + axis.y * at.rp[1] + axis.z * at.rp[2];
+                dy[c] = axis.x * at.p.dy[0] + axis.y * at.p.dy[1] + axis.z * at.p.dy[2];
+                dp[c] = axis.x * at.dp[0] + axis.y * at.dp[1] + axis.z * at.dp[2];
+                f[c] = fp[c] = normal[c] = g[c] = none;
+                const Pair base = load(ef[c] + first + at.anchor);
+                for (uint k = 0; k < n; ++k) {
+                    const Complex cardinal = at.p.cardinal[k];
+                    const Pair sample = load(ef[c] + first + k);
+                    f[c] = f[c] + sample * cardinal;
+                    fp[c] = fp[c] + (sample - base) * at.slopes[k];
+                    normal[c] = normal[c] + load(en[c] + first + k) * cardinal;
+                    g[c] = g[c] + load(eg[c] + first + k) * cardinal;
+                }
+                f[c] = alpha * f[c];
+                fp[c] = alpha * fp[c];
+            }
+            const Three<Complex> cz = cross(r, dy), qz = cross(dy, f), first_cp = cross(rp, dy), second_cp = cross(r, dp),
+                                 ng = cross(normal, g);
+            const Complex c[3] = {cz.x, cz.y, cz.z}, q[3] = {qz.x, qz.y, qz.z},
+                          cp[3] = {first_cp.x + at.y * second_cp.x, first_cp.y + at.y * second_cp.y,
+                                   first_cp.z + at.y * second_cp.z},
+                          b[3] = {ng.x, ng.y, ng.z};
+            Complex ra = none, rpa = none, aq = none, ac_z = none, af = none;
+            for (uint k = 0; k < 3; ++k) {
+                ra = ra + ac[k] * r[k];
+                rpa = rpa + ac[k] * rp[k];
+                aq = aq + ac[k] * q[k];
+                ac_z = ac_z + ac[k] * c[k];
+                af = af + ac[k] * f[k];
+            }
+            const Complex fc = dot(f, c), fcp = at.y * dot(fp, c) + dot(f, cp), along_r = dot(b, dy),
+                          along_c = dot(normal, g);
+            Pair more[3];
+            for (uint k = 0; k < 3; ++k) {
+                const Complex one = ra * q[k] + aq * r[k] - ac_z * f[k] - af * c[k],
+                              two = at.y * (ra * (along_r * r[k] - along_c * c[k])),
+                              value = ra * fc * r[k], slope = (rpa * fc + ra * fcp) * r[k] + ra * fc * rp[k];
+                // value5 and slope5 have the fifth power's 3.
+                more[k] = (at.moment * (one - 2.0f * two) - 2.0f * (at.value5 * value + at.slope5 * slope)).y;
+            }
+            line = line + Vec{more[0], more[1], more[2]};
+        }
+        put(out + 3 * j, load3(out + 3 * j) + load3(volume + 3 * j) + scale * line);
+    }
+}
+
+#define FINISH_DLPN_KERNEL(name, order)                                                                      \
+    kernel void name(const device int *offsets [[buffer(0)]], const device Stored *volume [[buffer(1)]],     \
+                     device Stored *out [[buffer(2)]], const device Stored *tangent [[buffer(3)]],           \
+                     const device float *tangent_low [[buffer(4)]], const device Stored *ef0 [[buffer(5)]],  \
+                     const device Stored *ef1 [[buffer(6)]], const device Stored *ef2 [[buffer(7)]],         \
+                     const device Stored *en0 [[buffer(8)]], const device Stored *en1 [[buffer(9)]],         \
+                     const device Stored *en2 [[buffer(10)]], const device Stored *eg0 [[buffer(11)]],       \
+                     const device Stored *eg1 [[buffer(12)]], const device Stored *eg2 [[buffer(13)]],       \
+                     const device Stored *tnx [[buffer(14)]], const device int *ids [[buffer(15)]],          \
+                     SWAP_BUFFERS, const device Stored *w5 [[buffer(30)]],                                   \
+                     uint patch [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) \
+    {                                                                                                        \
+        finish_dlpn(order, offsets, volume, out, tangent, tangent_low, ef0, ef1, ef2, en0, en1, en2, eg0,    \
+                    eg1, eg2, tnx, ids, w5, SWAPS, patch, lane);                                             \
+    }
+
+FINISH_DLPN_KERNEL(finish16_dlpn, 16)
+FINISH_DLPN_KERNEL(finish24_dlpn, 24)
+#endif

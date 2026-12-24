@@ -13,11 +13,12 @@ cudaError_t summarize(int count, const int *info, const int *levels, int *summar
 
 // Project the cubic remainder of the nonreal level-4 edges into
 // cubic(3,order,slots) and set their w3 to one. A Stokes plan also supplies
-// root(16,slots) for its extra edge term. Other plans pass null.
+// root(16,slots) for its extra edge term. Other plans pass null. With dn, for
+// the DLP traction, moments holds K3 and K5 and root has 32 rows.
 template<class T>
 cudaError_t prepare_swaps(int patches,int order,const int *offsets,int *slot,const T *roots,
     const T *gl,const T *wgl,const T *moments,const T *edge,const T *ds,
-    const T *tx,const T *frame,const T *w1,T *w3,T *cubic,T *jac,int *status,T *root);
+    const T *tx,const T *frame,const T *w1,T *w3,T *cubic,T *jac,int *status,T *root,bool dn=false);
 
 // Device arrays. offsets indexes close pairs by patch, start indexes pair
 // indices by destination. A non-null result holds the gathered mid potential.

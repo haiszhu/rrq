@@ -1,6 +1,7 @@
 #include "rrq16_cuda.hpp"
 #include "rrq16_close.hpp"
 #include "rrq16_stokes.hpp"
+#include "rrq16_helmholtz.hpp"
 #include <cmath>
 #include "../layerpot16/linux_cuda/lp16_cuda.h"
 #include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/qa16_cuda.h"
@@ -128,7 +129,7 @@ template<class T,class Batch> void validate(const Batch& b)
 template<class T> struct Plan<T>::Impl {
     const int device, patches, targets, n;
     const size_t mid_count, close_count;
-    const bool gather_enabled, slp, slpn, dlpn;
+    const bool gather_enabled, slp, slpn, dlpn, helm;
     const int mask;
     const size_t components;
     const size_t density_size;
@@ -155,6 +156,17 @@ template<class T> struct Plan<T>::Impl {
     Buffer<int> mid_ids, close_ids;
     Buffer<T> source, close_tx, tnx, target_density;
     detail::Stokes<T> stokes;
+    Buffer<T> source_weight;
+    std::array<int,4> mid_nodes{};
+    detail::Helmholtz helmholtz;
+
+    // FP64 only. The other precision never creates a Helmholtz plan.
+    detail::HelmholtzClose helmholtz_view() {
+        if constexpr(std::is_same_v<T,double>)
+            return {patches,n,int(close_count),offsets,source,normal,source_weight,close_tx,self,pivots,info,swap_slot,
+                    frame,grad,lu,fm,edge,deriv,harmonics,local_tx,w1,w3,w5,omega,cubic,jacobian};
+        else return {};
+    }
 
     detail::StokesClose<T> stokes_view() {
         return {patches,n,targets,int(close_count),mask,offsets,start,pair,self,close_ids,pivots,info,
@@ -163,14 +175,20 @@ template<class T> struct Plan<T>::Impl {
     }
 
     template<class Batch> explicit Impl(Batch& b, Output output, Operator op,
-                                        int bits=0,const double *normals=nullptr)
+                                        int bits=0,const double *normals=nullptr,const Helmholtz *layer=nullptr)
         : device(current_device()), patches(b.patches), targets(b.targets), n(b.order),
           mid_count(b.mid_ids.size()), close_count(b.close_ids.size()), gather_enabled(output==Output::gathered),
-          slp(op==Operator::slp), slpn(op==Operator::slpn), dlpn(op==Operator::dlpn),
+          slp(op==Operator::slp), slpn(op==Operator::slpn), dlpn(op==Operator::dlpn), helm(layer),
           mask(bits), components(mask ? 3*size_t(bool(mask&1)+bool(mask&2)+bool(mask&4)+bool(mask&8)) :
-                                 slpn || dlpn ? 3 : 1),density_size((mask?3:1)*vr*patches)
+                                 (slpn || dlpn ? 3 : 1)*(helm ? 2 : 1)),density_size((mask ? 3 : helm ? 2 : 1)*vr*patches)
     {
         validate<T>(b);
+        if (helm) {
+            if (op==Operator::stokes || !gather_enabled || !std::is_same_v<Batch,DeviceBatch<double>>)
+                throw std::invalid_argument("Helmholtz needs an FP64 plan with gathered output");
+            if (!std::isfinite(layer->zk[0]) || !std::isfinite(layer->zk[1])) throw std::invalid_argument("invalid wavenumber");
+            helmholtz.op=op; helmholtz.k[0]=layer->zk[0]; helmholtz.k[1]=layer->zk[1];
+        }
         if ((op==Operator::stokes)!=(mask!=0) || mask<0 || mask>(std::is_same_v<T,double> ? 15 : 7) ||
             (mask && (!gather_enabled || !std::is_same_v<Batch,DeviceBatch<T>>)))
             throw std::invalid_argument("invalid Stokes plan");
@@ -188,7 +206,7 @@ template<class T> struct Plan<T>::Impl {
         }
         if constexpr (std::is_same_v<Batch,DeviceBatch<T>>)
             detail::prepare_routes(b,gather_enabled);
-        if (!b.close_ids.empty()) setup_close(b);
+        if (!b.close_ids.empty()) setup_close(b,layer);
         if (!b.mid_ids.empty()) setup_mid(b);
         sigma.allocate(density_size);
         if (gather_enabled) potential.allocate(components*targets);
@@ -202,6 +220,16 @@ template<class T> struct Plan<T>::Impl {
         if constexpr (std::is_same_v<Batch,DeviceBatch<T>>) {
             regions.upload(b.regions);
             mid_index = std::move(b.mid_index);
+            if (helm) {
+                mid_nodes = b.mid_nodes;
+                helmholtz.setup(b.mid_sw.size(),b.mid_ids.size());
+                mid_sx.upload(b.mid_sx);
+                mid_snx.upload(b.mid_snx);
+                mid_sw.upload(b.mid_sw);
+                mid_interp.upload(b.mid_interp);
+                mid_tx.upload(b.mid_tx);
+                return;
+            }
             check(lp16_cuda_mid_create_device(&plan, patches, b.mid_nodes.data(), regions,
                       gather_enabled ? targets : 0, mid_index.offsets.data(), mid_index.pair.data()),
                   "bind mid device descriptors");
@@ -251,7 +279,7 @@ template<class T> struct Plan<T>::Impl {
         const bool needs_slp=slp || (mask&1);
         const bool fixed8=mask && std::is_same_v<T,float>;
         frame.allocate(13ull*patches);
-        if (slp || slpn || mask) {
+        if (slp || slpn || mask || helm) {
             if (b.snx.size()!=3*vr*patches) throw std::invalid_argument("missing VR normals");
             normal.upload(b.snx);
             if (needs_slp) fm.allocate(vr*(fixed8 ? size_t(QA16_QR8_MODES) : vr)*patches);
@@ -289,7 +317,8 @@ template<class T> struct Plan<T>::Impl {
             status("patch LU", patches, info, summary);
         }
         check(map(patches, offsets, frame, tx, local_tx, nullptr), "map close targets");
-        if(mask) source=std::move(sx);
+        if(mask || helm) source=std::move(sx);
+        if(helm) source_weight=std::move(sw);
     }
 
     template<class Batch> void setup_weights(Batch& b, const T *tx, int *summary)
@@ -321,11 +350,11 @@ template<class T> struct Plan<T>::Impl {
         // real roots and uniform refinement, except that a Stokes plan takes
         // w1 at a real root beyond the ends. Use the existing status pass
         // to assign one compact geometry slot per level-4 edge.
-        // Stokes Dn only reads the parent w5 on regular edges. Its swapped
-        // fifth-power correction belongs to the four quarters below.
-        Buffer<T> correction((dlpn ? 12ull:6ull)*m);
+        // The DLP and its traction also take the fifth power's remainder.
+        const bool traction=mask&8, fifth=dlpn || traction;
+        Buffer<T> correction((fifth ? 12ull:6ull)*m);
         if constexpr (std::is_same_v<T,double>)
-            check(ssq16_cuda_remainder_r64(patches,n,offsets,levels,roots,gl,hi,lo,w1,w3,dlpn ? static_cast<T*>(w5) : nullptr,
+            check(ssq16_cuda_remainder_r64(patches,n,offsets,levels,roots,gl,hi,lo,w1,w3,fifth ? static_cast<T*>(w5) : nullptr,
                                            correction,codes,nullptr),"SSQ remainder");
         else
             check(ssq16_cuda_remainder_r32(patches,n,offsets,levels,roots,gl,leg,w1,w3,w5,
@@ -342,20 +371,18 @@ template<class T> struct Plan<T>::Impl {
             check(sa16_cuda_angle_r32(patches, n, offsets, tx, sxbd, dsxbd, wparam, ends, gauge, gl,
                                       wgl, leg, levels, roots, omega, codes, nullptr), "solid angles");
         status("solid angle pair", m, codes, summary);
-        if(mask&14) {
-            fallbacks+=stokes.quarters(mask&8,patches,n,m,offsets,levels,tx,sxbd,dsxbd,gl,leg,interp,wparam,hi,lo);
-        }
+        if(mask&14) stokes.edges(patches,n,sxbd,dsxbd,gl);
         if (count) {
             cubic.allocate(count*3*n);
-            if (mask) swap_root.allocate(count*16);
+            if (mask) swap_root.allocate(count*(traction ? 32:16));
             if (dlpn) jacobian.allocate(count*(9*n+12));
             check(detail::prepare_swaps<T>(patches,n,offsets,swap_slot,roots,gl,wgl,correction,
-                    sxbd,dsxbd,tx,frame,w1,w3,cubic,jacobian,codes,swap_root),"prepare SSQ geometry");
+                    sxbd,dsxbd,tx,frame,w1,w3,cubic,jacobian,codes,swap_root,traction),"prepare SSQ geometry");
             status("SSQ geometry",3*m,codes,summary);
         }
     }
 
-    template<class Batch> void setup_close(Batch& b)
+    template<class Batch> void setup_close(Batch& b,const Helmholtz *layer)
     {
         const int m = int(close_count);
         offsets.upload(b.offsets);
@@ -395,6 +422,16 @@ template<class T> struct Plan<T>::Impl {
             gas.allocate(4ull*capacity);
             values.allocate(components*m);
             stokes.setup(stokes_view());
+            return;
+        }
+
+        if(helm) {
+            // The rows replace the fit, the translation and the edge rules.
+            close_tx=std::move(tx);
+            helmholtz.setup(helmholtz_view(),layer->values,layer->coefficients);
+            for(auto *p:{&frame,&grad,&lu,&fm,&edge,&deriv,&harmonics,&local_tx,&w1,&w3,&w5,&omega,&cubic,&jacobian})
+                *p=Buffer<T>();
+            for(auto *p:{&self,&pivots,&info,&swap_slot}) *p=Buffer<int>();
             return;
         }
 
@@ -440,6 +477,11 @@ template<class T> struct Plan<T>::Impl {
     void evaluate(const T *density, T *out, cudaStream_t stream, const T *sigma_x=nullptr)
     {
         if(mask) return evaluate_stokes(density,out,stream,sigma_x);
+        if constexpr(std::is_same_v<T,double>) if(helm) {
+            helmholtz.apply(helmholtz_view(),{patches,{mid_nodes[0],mid_nodes[1],mid_nodes[2],mid_nodes[3]},regions,mid_sx,mid_snx,mid_sw,mid_interp,mid_tx},
+                {targets,mid_index.offsets.data(),mid_index.pair.data(),start,pair},density,out,stream);
+            return;
+        }
         if (mid) {
             constexpr auto single_layer = select_precision<T>(lp16_cuda_lap3dslp_mid_r64,lp16_cuda_lap3dslp_mid_r32);
             constexpr auto double_layer = select_precision<T>(lp16_cuda_lap3ddlp_mid_r64,lp16_cuda_lap3ddlp_mid_r32);
@@ -520,10 +562,11 @@ template<class T> struct Plan<T>::Impl {
 template<class T> Plan<T>::Plan(const Packed<T>& b, Operator op)
     : impl_(std::make_unique<Impl>(b,Output::gathered,op)) {}
 
-template<class T> Plan<T>::Plan(pg16::Geometry<T>&& geometry, const rrq16_geometry& rules, Output output, Operator op,int mask,const double *tnx)
+template<class T> Plan<T>::Plan(pg16::Geometry<T>&& geometry, const rrq16_geometry& rules, Output output, Operator op,int mask,
+                                   const double *tnx,const Helmholtz *layer)
 {
     auto batch = attach(std::move(geometry),rules);
-    impl_ = std::make_unique<Impl>(batch,output,op,mask,tnx);
+    impl_ = std::make_unique<Impl>(batch,output,op,mask,tnx,layer);
 }
 
 template<class T> Plan<T>::~Plan()

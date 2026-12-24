@@ -131,13 +131,14 @@ int lp16_metal_lap3ddlpn_mid_r32(const lp16_metal_mid_plan *plan, id<MTLBuffer> 
                                  id<MTLCommandBuffer> commands);
 
 /* Stokes, as lp16_cuda_stokes_mid_r64 and _r32. The mask selects the single
- * layer's velocity (1), the double layer's velocity (2) and the single
- * layer's traction (4). density(3,136,patches) and the scratch q(3,rows) are
- * vectors in global axes, and out(3,pairs,fields) holds the mask's fields in
- * bit order, in global axes. pairs is the plan's pair count. Bit 2 reads the
- * sources' unit normals snx. Bit 4 reads the pair's target, ids(pairs) as the
- * plan was given them, in an int buffer, and tnx(3,targets), the targets'
- * unit normals in global axes. FP32 takes sx, snx and tx in the patches'
+ * layer's velocity (1), the double layer's velocity (2), the single layer's
+ * traction (4) and, for _r64 only, the double layer's traction (8).
+ * density(3,136,patches) and the scratch q(3,rows) are vectors in global axes,
+ * and out(3,pairs,fields) holds the mask's fields in bit order, in global
+ * axes. pairs is the plan's pair count. Bits 2 and 8 read the sources' unit
+ * normals snx. Bits 4 and 8 read the pair's target, ids(pairs) as the plan was
+ * given them, in an int buffer, and tnx(3,targets), the targets' unit normals
+ * in global axes. FP32 takes sx, snx and tx in the patches'
  * packing frames and uses axes(3,3,patches) as the Laplace gradients do; the
  * pair call ignores axes, which may be nil. Buffers a mask does not use may
  * be nil. The kernels of a mask are compiled at its first call. */
@@ -159,6 +160,22 @@ int lp16_metal_stokes_gather_r64(const lp16_metal_mid_plan *plan, int mask, id<M
 
 int lp16_metal_stokes_gather_r32(const lp16_metal_mid_plan *plan, int mask, id<MTLBuffer> values,
                                  id<MTLBuffer> result, id<MTLCommandBuffer> commands);
+
+/* Helmholtz in float pairs, kernel e^(ikr)/(4 pi r) with complex k, for one of
+ * the four layers. The geometry is the Laplace pair calls'; the DLP and DLPn
+ * read the sources' unit normals snx, which may be nil for the other two.
+ * density(2,136,patches) holds real and imaginary parts, q(2,rows) is its
+ * scratch, and values(2,pairs), or values(2,3,pairs) for the two gradients,
+ * are in global axes. The gather overwrites result(2,targets) or
+ * result(2,3,targets). The kernels of a layer are compiled at its first call. */
+enum { LP16_HELMHOLTZ_DLP = 0, LP16_HELMHOLTZ_SLP = 1, LP16_HELMHOLTZ_SLPN = 2, LP16_HELMHOLTZ_DLPN = 3 };
+int lp16_metal_helmholtz_mid_r64(const lp16_metal_mid_plan *plan, int layer, const double k[2], id<MTLBuffer> sx,
+                                 id<MTLBuffer> snx, id<MTLBuffer> sw, id<MTLBuffer> interp, id<MTLBuffer> tx,
+                                 id<MTLBuffer> density, id<MTLBuffer> q, id<MTLBuffer> values,
+                                 id<MTLCommandBuffer> commands);
+
+int lp16_metal_helmholtz_gather_r64(const lp16_metal_mid_plan *plan, int layer, id<MTLBuffer> values,
+                                    id<MTLBuffer> result, id<MTLCommandBuffer> commands);
 
 #ifdef __cplusplus
 }

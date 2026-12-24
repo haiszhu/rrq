@@ -14,7 +14,7 @@ constexpr int vr=136;
 struct Node { Vec x,n; double w; };
 struct Ball { Vec c; double r2; };
 struct Candidate { Ball b; double target_radius; Vec gauge; };
-struct Layout { int node[5],ball[5]; };
+struct Layout { int node[5],ball[5],levels=4; };     // a target that no used level takes is close
 // One scan advances all three sparse arrays together. The mesh bounds
 // constrain each input to int32, but the batch sums can be much larger.
 struct Totals {
@@ -159,7 +159,7 @@ __global__ void bounds(Layout layout,Nodes base,Nodes mid,
 // Return -1 for far, 0..3 for mid or 4 for near. Self is appended separately.
 __device__ inline int classify(Vec x,const Candidate& src,const Ball* balls,Layout layout) {
     if(square(diff(x,src.b.c))>=src.b.r2) return -1;
-    for(int l=0;l<4;++l) {
+    for(int l=0;l<layout.levels;++l) {
         int k=layout.ball[l];
         for(;k<layout.ball[l+1];++k)
             if(square(diff(x,balls[k].c))<balls[k].r2) break;

@@ -90,12 +90,17 @@ __device__ void products(const T *v,const T *f,T *out)
 // the ordinary line weights intact. One block owns the three patch edges.
 // A Stokes plan also keeps root(16,slots): the root z, r(z), dy(z) and
 // Im(z)^-1 K3 H(z)^-3/2, with which rrq16_stokes.cu takes its extra edge term.
-template<class T,int n,bool fifth>
+// The DLP traction (dn) needs K5 there too and keeps root(32,slots), with r',
+// (r x dy)' and the two factors of its fifth power. A real root keeps its
+// direct w3 in that space, and its slot becomes -2-slot.
+template<class T,int n,bool fifth,bool dn>
 __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
     const T *gl,const T *wgl,const T *moments,const T *edge,const T *ds,
     const T *tx,const T *frame,const T *w1,T *w3,T *cubic,T *jac,int *status,T *root)
 {
     using C=thrust::complex<T>;
+    constexpr bool slopes=fifth || dn;
+    constexpr int root_size=dn ? 32:16;
     const size_t p=blockIdx.x;
     __shared__ T lambda[n];
     const unsigned i=threadIdx.x;
@@ -108,6 +113,10 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
         const T a=roots[2*q];
         if(beta==0) {
             slot[q]=-1;
+            if constexpr(dn) {
+                slot[q]=-2-id;
+                for(int k=0;k<n;++k) root[size_t(id)*root_size+k]=w3[q*n+k];
+            }
             // r vanishes at a real root beyond the ends, so the two factors
             // of r in the Stokes numerators leave 1/R.
             if(root && fabs(a)>1)
@@ -119,7 +128,7 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
         const T *y=edge+first, *d=ds+first, *x=tx+3*(q/3);
         T *tw=cubic+size_t(id)*3*n;
         T *df=fifth ? jac+size_t(id)*(9*n+12) : nullptr;
-        const T *raw=moments+(fifth ? 4:2)*q;
+        const T *raw=moments+(slopes ? 4:2)*q;
         const C k3(raw[0],raw[1]);
         C sum{},rz[3]{},dz[3]{},H{},slope{},d_anchor{};
         int anchor=0;
@@ -130,7 +139,7 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
         for(int k=0;k<n;++k) {
             const C iz=T(1)/C(a-gl[k],beta), v=lambda[k]*iz;
             sum+=v;
-            if constexpr(fifth) {
+            if constexpr(slopes) {
                 slope+=v*iz;
                 if(thrust::norm(v)>largest) { largest=thrust::norm(v); anchor=k; }
             }
@@ -171,7 +180,7 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
         }
         const C c3=k3/(H*thrust::sqrt(H));
         if(root) {
-            T *v=root+16*size_t(id);
+            T *v=root+root_size*size_t(id);
             v[0]=a; v[1]=beta;
             #pragma unroll
             for(int c=0;c<3;++c) {
@@ -180,10 +189,9 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
             }
             v[14]=c3.real()/beta; v[15]=c3.imag()/beta;
         }
-        C P[3][3],Q[3][3];
-        if constexpr(fifth) {
+        C P[3][3],Q[3][3],rp[3]{},dp[3]{},hp{};
+        if constexpr(slopes) {
             slope*=scale;
-            C rp[3]{},dp[3]{},hp{};
             T rr0=0;
             #pragma unroll
             for(int c=0;c<3;++c) {
@@ -209,6 +217,25 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
                 }
                 hp+=de*(rr*thrust::norm(iz)-h0);
             }
+        }
+        if constexpr(dn) {
+            // -6 (r.a)(f.(r x dy)) r / R^5. Its factor at the root, and that of
+            // the derivative of the numerator, whose H part is in the first.
+            const C eta=k3/C(0,2*beta), k5(raw[2],raw[3]);
+            const C f5=T(-6)/(beta*H*H*thrust::sqrt(H));
+            const C value=f5*(k5-eta.imag()/beta-T(2.5)*eta*hp/H), change=f5*eta;
+            T *v=root+root_size*size_t(id)+16;
+            #pragma unroll
+            for(int c=0;c<3;++c) {
+                const int u=(c+1)%3,w=(c+2)%3;
+                const C dh=rp[u]*dz[w]-rp[w]*dz[u]+rz[u]*dp[w]-rz[w]*dp[u];
+                v[2*c]=rp[c].real(); v[1+2*c]=rp[c].imag();
+                v[6+2*c]=dh.real(); v[7+2*c]=dh.imag();
+            }
+            v[12]=value.real(); v[13]=value.imag();
+            v[14]=change.real(); v[15]=change.imag();
+        }
+        if constexpr(fifth) {
             const C eta=k3/C(0,2*beta), k5(raw[2],raw[3]);
             const C f5=T(3)/(H*H*thrust::sqrt(H));
             C h[3],dh[3],b[3],db[3];
@@ -510,18 +537,19 @@ cudaError_t summarize(int count, const int *info, const int *levels, int *summar
 template<class T>
 cudaError_t prepare_swaps(int patches,int order,const int *offsets,int *slot,const T *roots,
     const T *gl,const T *wgl,const T *moments,const T *edge,const T *ds,
-    const T *tx,const T *frame,const T *w1,T *w3,T *cubic,T *jac,int *status,T *root)
+    const T *tx,const T *frame,const T *w1,T *w3,T *cubic,T *jac,int *status,T *root,bool dn)
 {
-    if (order!=16 && order!=24) return cudaErrorInvalidValue;
-    auto kernel=order==16 ? (jac ? project_swaps<T,16,true>:project_swaps<T,16,false>)
-                          : (jac ? project_swaps<T,24,true>:project_swaps<T,24,false>);
+    if ((order!=16 && order!=24) || (dn && (jac || !root))) return cudaErrorInvalidValue;
+    auto kernel=order==16 ? (jac ? project_swaps<T,16,true,false>:project_swaps<T,16,false,false>)
+                          : (jac ? project_swaps<T,24,true,false>:project_swaps<T,24,false,false>);
+    if(dn) kernel=order==16 ? project_swaps<T,16,false,true>:project_swaps<T,24,false,true>;
     kernel<<<patches,threads>>>(offsets,slot,roots,gl,wgl,moments,edge,ds,tx,frame,w1,w3,cubic,jac,status,root);
     return cudaGetLastError();
 }
 template cudaError_t prepare_swaps<double>(int,int,const int*,int*,const double*,const double*,const double*,
-    const double*,const double*,const double*,const double*,const double*,const double*,double*,double*,double*,int*,double*);
+    const double*,const double*,const double*,const double*,const double*,const double*,double*,double*,double*,int*,double*,bool);
 template cudaError_t prepare_swaps<float>(int,int,const int*,int*,const float*,const float*,const float*,
-    const float*,const float*,const float*,const float*,const float*,const float*,float*,float*,float*,int*,float*);
+    const float*,const float*,const float*,const float*,const float*,const float*,float*,float*,float*,int*,float*,bool);
 
 template<class T>
 cudaError_t add_close(int patches, int order, int targets, const int *offsets,

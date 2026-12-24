@@ -10,7 +10,7 @@ module rrq_cuda
   type, public :: rrq_cuda_plan
     private
     type(rrq_layer), allocatable :: layers(:)
-    type(c_ptr), allocatable :: plan(:)                      ! one per Laplace layer, or one for all Stokes layers
+    type(c_ptr), allocatable :: plan(:)                      ! one per Laplace or Helmholtz layer, or one for all Stokes layers
     integer, allocatable :: field(:)                         ! where a Stokes layer is in that plan's result
   end type
   interface
@@ -19,12 +19,15 @@ module rrq_cuda
       integer(c_int), value :: device
     end function
   end interface
-  ! No Laplace DLPnn or Helmholtz.
-  integer, parameter :: kernels(8)=[RRQ16_LAP3DDLP,RRQ16_LAP3DSLP,RRQ16_LAP3DSLPN,RRQ16_LAP3DDLPN, &
+  ! All but Laplace DLPnn.
+  integer, parameter :: kernels(12)=[RRQ16_LAP3DDLP,RRQ16_LAP3DSLP,RRQ16_LAP3DSLPN,RRQ16_LAP3DDLPN, &
+      RRQ16_HELM3DDLP,RRQ16_HELM3DSLP,RRQ16_HELM3DSLPN,RRQ16_HELM3DDLPN, &
       RRQ16_STO3DDLP,RRQ16_STO3DSLP,RRQ16_STO3DSLPN,RRQ16_STO3DDLPN]
   ! The sum of these chooses the layers of a Stokes plan.
   integer(c_int), parameter :: stokes(RRQ16_STO3DDLP:RRQ16_STO3DDLPN)= &
       [RRQ16_STOKES_DLP,RRQ16_STOKES_SLP,RRQ16_STOKES_SLPN,RRQ16_STOKES_DLPN]
+  integer(c_int), parameter :: helmholtz(RRQ16_HELM3DDLP:RRQ16_HELM3DDLPN)= &
+      [RRQ16_HELMHOLTZ_DLP,RRQ16_HELMHOLTZ_SLP,RRQ16_HELMHOLTZ_SLPN,RRQ16_HELMHOLTZ_DLPN]
 contains
   subroutine rrq_cuda_create_r64(d,number,layers,rank_data,info)
     type(rrq_cuda_plan), intent(inout) :: d
@@ -68,6 +71,9 @@ contains
         case(RRQ16_LAP3DSLP); info=rrq16_cuda_create_vr_slp_r64(d%plan(l),a,b)
         case(RRQ16_LAP3DSLPN); info=rrq16_cuda_create_vr_slpn_r64(d%plan(l),a,b)
         case(RRQ16_LAP3DDLPN); info=rrq16_cuda_create_vr_dlpn_r64(d%plan(l),a,b)
+        case(RRQ16_HELM3DDLP:RRQ16_HELM3DDLPN)
+          info=rrq16_cuda_create_vr_helmholtz_r64(d%plan(l),a,b,helmholtz(layers(l)%kernel),layers(l)%zk, &
+              ref16%koorn_v,ref16%koorn_u)
         end select
         if(info/=0)exit
       end do
@@ -81,14 +87,22 @@ contains
     real(r64), intent(in), contiguous :: sigma(:,:,:)        ! (nin,nv,np)
     real(r64), intent(out), contiguous :: pot(:,:)           ! (nout,nt)
     integer, intent(out) :: info
-    real(r64), allocatable :: pot1(:,:,:)                    ! one Laplace layer, or all Stokes layers
-    integer :: l,t
+    real(r64), allocatable :: pot1(:,:,:)                    ! one Laplace or Helmholtz layer, or all Stokes layers
+    complex(r64) :: z
+    integer :: i,l,t
     info=0; pot=0; allocate(pot1(size(pot,1),rank_data%nt,maxval(d%field)))
     do l=1,size(d%layers)
       if(l<=size(d%plan))info=rrq16_cuda_apply_r64(d%plan(l),sigma,pot1)
       if(info/=0)then; info=-100-abs(info); return; end if
-      !$omp parallel do
-      do t=1,rank_data%nt; pot(:,t)=pot(:,t)+d%layers(l)%coef%re*pot1(:,t,d%field(l)); end do
+      if(rrq_helm(d%layers(l)%kernel))then                    ! complex numbers in pairs of reals
+        !$omp parallel do private(i,z)
+        do t=1,rank_data%nt; do i=1,size(pot,1),2
+          z=d%layers(l)%coef*cmplx(pot1(i,t,1),pot1(i+1,t,1),r64); pot(i:i+1,t)=pot(i:i+1,t)+[z%re,z%im]
+        end do; end do
+      else
+        !$omp parallel do
+        do t=1,rank_data%nt; pot(:,t)=pot(:,t)+d%layers(l)%coef%re*pot1(:,t,d%field(l)); end do
+      end if
     end do
   end subroutine
 

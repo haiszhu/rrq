@@ -21,6 +21,10 @@
 #ifndef LP16_METAL_MID_S64
 #define LP16_METAL_MID_S64 128, 16, 1
 #endif
+// Helmholtz direct: as LP16_METAL_MID_R64.
+#ifndef LP16_METAL_MID_H64
+#define LP16_METAL_MID_H64 128, 16, 1
+#endif
 // Interpolation: threads in a threadgroup, patches in it, rows per thread.
 #ifndef LP16_METAL_MID_P32
 #define LP16_METAL_MID_P32 256, 8, 2
@@ -44,9 +48,9 @@ typedef struct {
     id<MTLComputePipelineState> interpolate32, direct32, direct32_slp, direct32_slpn, direct32_dlpn, gather32,
         gather32_slpn;
     id<MTLComputePipelineState> interpolate, direct, direct_slp, direct_slpn, direct_dlpn, gather, gather_slpn;
-    // The Stokes kernels, by name, each built when first asked for.
+    // The Stokes and Helmholtz kernels, by name, each built when first asked for.
     id<MTLLibrary> library;
-    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *stokes;
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *named;
 }
 @end
 
@@ -59,12 +63,14 @@ int lp16_metal_mid_create(lp16_metal_mid_plan **plan, id<MTLDevice> device, int 
     static const int r32[] = {LP16_METAL_MID_R32}, r64[] = {LP16_METAL_MID_R64};
     static const int p32[] = {LP16_METAL_MID_P32}, p64[] = {LP16_METAL_MID_P64};
     static const int s32[] = {LP16_METAL_MID_S32}, s64[] = {LP16_METAL_MID_S64};
+    static const int h64[] = {LP16_METAL_MID_H64};
     if (!plan) return 1;
     *plan = NULL;
     if (!device || patches < 0 || targets < 0 || !nodes || (patches && !counts)) return 1;
     // Teams lie inside a 32-thread SIMD-group and split a staged tile evenly.
     if (r32[0] % 32 || 32 % r32[1] || r32[0] % (r32[1] * r32[3]) || r64[0] % 32 || 32 % r64[1]) return 2;
     if (s32[0] % 32 || 32 % s32[1] || s32[0] % (s32[1] * s32[3]) || s64[0] % 32 || 32 % s64[1]) return 2;
+    if (h64[0] % 32 || 32 % h64[1]) return 2;
     long rows = 0, pairs = 0, matrix = 0;
     for (int l = 0; l < levels; ++l) {
         if (nodes[l] <= 0) return 1;
@@ -125,7 +131,8 @@ int lp16_metal_mid_create(lp16_metal_mid_plan **plan, id<MTLDevice> device, int 
         @"THREADS64": @(r64[0]), @"LANES64": @(r64[1]), @"TARGETS64": @(r64[2]),
         @"PATCHES32": @(p32[1]), @"ROWS32": @(p32[2]), @"PATCHES64": @(p64[1]), @"ROWS64": @(p64[2]),
         @"STHREADS32": @(s32[0]), @"SLANES32": @(s32[1]), @"STARGETS32": @(s32[2]), @"SGROUP32": @(s32[3]),
-        @"STHREADS64": @(s64[0]), @"SLANES64": @(s64[1]), @"STARGETS64": @(s64[2])};
+        @"STHREADS64": @(s64[0]), @"SLANES64": @(s64[1]), @"STARGETS64": @(s64[2]),
+        @"HTHREADS64": @(h64[0]), @"HLANES64": @(h64[1]), @"HTARGETS64": @(h64[2])};
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:@(lp16_metal_mid_source) options:options error:&error];
     if (!library) {
@@ -148,7 +155,7 @@ int lp16_metal_mid_create(lp16_metal_mid_plan **plan, id<MTLDevice> device, int 
         }
     }
     m->library = library;
-    m->stokes = [NSMutableDictionary new];
+    m->named = [NSMutableDictionary new];
     *plan = (lp16_metal_mid_plan *)(__bridge_retained void *)m;
     return 0;
 }
@@ -350,9 +357,9 @@ int lp16_metal_mid_gather_r32(const lp16_metal_mid_plan *plan, id<MTLBuffer> val
                   commands);
 }
 
-static id<MTLComputePipelineState> stokes_state(LP16MetalMidPlan *m, NSString *name, int threads)
+static id<MTLComputePipelineState> named_state(LP16MetalMidPlan *m, NSString *name, int threads)
 {
-    id<MTLComputePipelineState> state = m->stokes[name];
+    id<MTLComputePipelineState> state = m->named[name];
     if (state) return state;
     NSError *error = nil;
     state = [m->library.device newComputePipelineStateWithFunction:[m->library newFunctionWithName:name]
@@ -361,7 +368,7 @@ static id<MTLComputePipelineState> stokes_state(LP16MetalMidPlan *m, NSString *n
         NSLog(@"lap3d_mid.metal %@: %@", name, error ? error.localizedDescription : @"threadgroup too large");
         return nil;
     }
-    m->stokes[name] = state;
+    m->named[name] = state;
     return state;
 }
 
@@ -374,26 +381,27 @@ static int stokes_mid(const lp16_metal_mid_plan *plan, bool single, int mask, in
 {
     static const int p32[] = {LP16_METAL_MID_P32}, p64[] = {LP16_METAL_MID_P64};
     static const int s32[] = {LP16_METAL_MID_S32}, s64[] = {LP16_METAL_MID_S64};
-    if (!plan || mask < 1 || mask > 7 || pairs < 0) return 1;
+    // The double layer's traction (8) is in pairs only.
+    if (!plan || mask < 1 || mask > (single ? 7 : 15) || pairs < 0) return 1;
     if (!pairs) return 0;
     LP16MetalMidPlan *m = (__bridge LP16MetalMidPlan *)(void *)plan;
     if (pairs != m->pairs) return 1;
     const size_t scalar = sizeof(float) * (single ? 1 : 2);
     const size_t rows = (size_t)m->rows * scalar, count = (size_t)pairs * scalar;
-    const size_t fields = (mask & 1) + (mask >> 1 & 1) + (mask >> 2 & 1);
-    if (!commands || sx.length < 3 * rows || ((mask & 2) && snx.length < 3 * rows) ||
+    const size_t fields = (mask & 1) + (mask >> 1 & 1) + (mask >> 2 & 1) + (mask >> 3 & 1);
+    if (!commands || sx.length < 3 * rows || ((mask & 10) && snx.length < 3 * rows) ||
         (single && axes.length < 9 * (size_t)m->patches * sizeof(float)) || sw.length < rows ||
         interp.length < (size_t)m->matrix * scalar || tx.length < 3 * count ||
-        ((mask & 4) && (ids.length < (size_t)pairs * sizeof(int) ||
-                        tnx.length < 3 * scalar * (m->targets ? (size_t)m->targets : 1))) ||
+        ((mask & 12) && (ids.length < (size_t)pairs * sizeof(int) ||
+                         tnx.length < 3 * scalar * (m->targets ? (size_t)m->targets : 1))) ||
         density.length < 3 * (size_t)m->patches * vr * scalar || q.length < 3 * rows ||
         out.length < 3 * fields * count)
         return 1;
     const int *tile = single ? p32 : p64, threads = single ? s32[0] : s64[0];
     id<MTLComputePipelineState> interpolate =
-        stokes_state(m, single ? @"interpolate32_stokes" : @"interpolate_stokes", tile[0]);
+        named_state(m, single ? @"interpolate32_stokes" : @"interpolate_stokes", tile[0]);
     id<MTLComputePipelineState> direct =
-        stokes_state(m, [NSString stringWithFormat:@"%@_%d", single ? @"stokes32" : @"stokes", mask], threads);
+        named_state(m, [NSString stringWithFormat:@"%@_%d", single ? @"stokes32" : @"stokes", mask], threads);
     if (!interpolate || !direct) return 2;
     id<MTLComputeCommandEncoder> pass = [commands computeCommandEncoder];
     [pass setComputePipelineState:interpolate];
@@ -407,13 +415,13 @@ static int stokes_mid(const lp16_metal_mid_plan *plan, bool single, int mask, in
          threadsPerThreadgroup:MTLSizeMake(tile[0], 1, 1)];
     [pass setComputePipelineState:direct];
     [pass setBuffer:sx offset:0 atIndex:1];
-    [pass setBuffer:(mask & 2) ? snx : m->regions offset:0 atIndex:2];
+    [pass setBuffer:(mask & 10) ? snx : m->regions offset:0 atIndex:2];
     [pass setBuffer:tx offset:0 atIndex:3];
     [pass setBuffer:q offset:0 atIndex:4];
     [pass setBuffer:out offset:0 atIndex:5];
     if (single) [pass setBuffer:axes offset:0 atIndex:6];
-    [pass setBuffer:(mask & 4) ? ids : m->regions offset:0 atIndex:7];
-    [pass setBuffer:(mask & 4) ? tnx : m->regions offset:0 atIndex:8];
+    [pass setBuffer:(mask & 12) ? ids : m->regions offset:0 atIndex:7];
+    [pass setBuffer:(mask & 12) ? tnx : m->regions offset:0 atIndex:8];
     const uint32_t total = (uint32_t)pairs;
     [pass setBytes:&total length:sizeof total atIndex:9];
     [pass dispatchThreadgroups:MTLSizeMake(m->patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -442,9 +450,9 @@ static int stokes_gather(const lp16_metal_mid_plan *plan, size_t scalar, id<MTLC
                          id<MTLBuffer> values, id<MTLBuffer> result, id<MTLCommandBuffer> commands)
 {
     LP16MetalMidPlan *m = (__bridge LP16MetalMidPlan *)(void *)plan;
-    if (mask < 1 || mask > 7) return 1;
+    if (mask < 1 || mask > (scalar == sizeof(float) ? 7 : 15)) return 1;
     if (!m->targets) return 0;
-    const size_t fields = (mask & 1) + (mask >> 1 & 1) + (mask >> 2 & 1);
+    const size_t fields = (mask & 1) + (mask >> 1 & 1) + (mask >> 2 & 1) + (mask >> 3 & 1);
     const size_t from = 3 * (size_t)m->pairs * scalar, to = 3 * (size_t)m->targets * scalar;
     if (!commands || result.length < fields * to || values.length < fields * from || values == result) return 1;
     id<MTLComputeCommandEncoder> pass = [commands computeCommandEncoder];
@@ -475,6 +483,60 @@ int lp16_metal_stokes_gather_r32(const lp16_metal_mid_plan *plan, int mask, id<M
     if (!plan) return 1;
     return stokes_gather(plan, sizeof(float), ((__bridge LP16MetalMidPlan *)(void *)plan)->gather32_slpn, mask,
                          values, result, commands);
+}
+
+int lp16_metal_helmholtz_mid_r64(const lp16_metal_mid_plan *plan, int layer, const double k[2], id<MTLBuffer> sx,
+                                 id<MTLBuffer> snx, id<MTLBuffer> sw, id<MTLBuffer> interp, id<MTLBuffer> tx,
+                                 id<MTLBuffer> density, id<MTLBuffer> q, id<MTLBuffer> values,
+                                 id<MTLCommandBuffer> commands)
+{
+    static const int tile[] = {LP16_METAL_MID_P64}, h64[] = {LP16_METAL_MID_H64};
+    static NSString *const name[] = {@"helmholtz_dlp", @"helmholtz_slp", @"helmholtz_slpn", @"helmholtz_dlpn"};
+    if (!plan || layer < 0 || layer > 3 || !k) return 1;
+    LP16MetalMidPlan *m = (__bridge LP16MetalMidPlan *)(void *)plan;
+    if (!m->pairs) return 0;
+    const bool normals = layer == LP16_HELMHOLTZ_DLP || layer == LP16_HELMHOLTZ_DLPN;
+    const size_t scalar = 2 * sizeof(float), rows = (size_t)m->rows * scalar, pairs = (size_t)m->pairs * scalar;
+    if (!commands || sx.length < 3 * rows || (normals && snx.length < 3 * rows) || sw.length < rows ||
+        interp.length < (size_t)m->matrix * scalar || tx.length < 3 * pairs ||
+        density.length < 2 * (size_t)m->patches * vr * scalar || q.length < 2 * rows ||
+        values.length < (layer >= LP16_HELMHOLTZ_SLPN ? 6 : 2) * pairs)
+        return 1;
+    id<MTLComputePipelineState> interpolate = named_state(m, @"interpolate_helmholtz", tile[0]),
+                                direct = named_state(m, name[layer], h64[0]);
+    if (!interpolate || !direct) return 2;
+    const float re = (float)k[0], im = (float)k[1], wave[] = {re, (float)(k[0] - re), im, (float)(k[1] - im)};
+    id<MTLComputeCommandEncoder> pass = [commands computeCommandEncoder];
+    [pass setComputePipelineState:interpolate];
+    [pass setBuffer:m->regions offset:0 atIndex:0];
+    [pass setBuffer:m->base offset:0 atIndex:1];
+    [pass setBuffer:interp offset:0 atIndex:2];
+    [pass setBuffer:sw offset:0 atIndex:3];
+    [pass setBuffer:density offset:0 atIndex:4];
+    [pass setBuffer:q offset:0 atIndex:5];
+    [pass dispatchThreadgroups:MTLSizeMake((m->patches + tile[1] - 1) / tile[1], levels, 2)
+         threadsPerThreadgroup:MTLSizeMake(tile[0], 1, 1)];
+    [pass setComputePipelineState:direct];
+    [pass setBuffer:sx offset:0 atIndex:1];
+    [pass setBuffer:normals ? snx : m->regions offset:0 atIndex:2];
+    [pass setBuffer:tx offset:0 atIndex:3];
+    [pass setBuffer:q offset:0 atIndex:4];
+    [pass setBuffer:values offset:0 atIndex:5];
+    [pass setBytes:wave length:sizeof wave atIndex:6];
+    [pass dispatchThreadgroups:MTLSizeMake(m->patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(h64[0], 1, 1)];
+    [pass endEncoding];
+    return 0;
+}
+
+int lp16_metal_helmholtz_gather_r64(const lp16_metal_mid_plan *plan, int layer, id<MTLBuffer> values,
+                                    id<MTLBuffer> result, id<MTLCommandBuffer> commands)
+{
+    if (!plan || layer < 0 || layer > 3) return 1;
+    const bool gradient = layer >= LP16_HELMHOLTZ_SLPN;
+    id<MTLComputePipelineState> state =
+        named_state((__bridge LP16MetalMidPlan *)(void *)plan,
+                    gradient ? @"gather_helmholtz_gradient" : @"gather_helmholtz", 1);
+    return state ? gather(plan, (gradient ? 6 : 2) * 2 * sizeof(float), state, values, result, commands) : 2;
 }
 
 int lp16_metal_mid_pack_patch_r64(int rows, int pairs, const double *sx, const double *snx,

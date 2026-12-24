@@ -6,8 +6,9 @@
 ! Zero on success, positive when the plan's creation fails (its diagnostic
 ! is set), negative when patchgeom16 rejects the geometry. single selects the
 ! FP32 plan and slp the layer: 0 the DLP, 1 the SLP, 2 SLPn, 3 DLPn and 4
-! Stokes, which takes the targets' normals tnx and its mask of fields.
-integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,tnx,mask) result(info) bind(C)
+! Stokes, which takes the targets' normals tnx and its mask of fields. wave,
+! if not null, is what makes one of the first four Helmholtz's.
+integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,tnx,mask,wave) result(info) bind(C)
   use iso_fortran_env, only: int64
   use iso_c_binding
   use patchgeom16
@@ -15,7 +16,7 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
   implicit none
   type(c_ptr), intent(out) :: plan
   type(rrq16_metal_sources), intent(in) :: a
-  type(c_ptr), value :: du,dv,mid_weights,tnx
+  type(c_ptr), value :: du,dv,mid_weights,tnx,wave
   type(rrq16_metal_targets), intent(in) :: b
   integer(c_int), value :: single,slp,mask
 
@@ -36,11 +37,11 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
   integer(int64) :: rows
   integer :: npatch,ntarget,level,patch,k,i,z
   interface
-    integer(c_int) function rrq16_create_packed(plan,geometry,single,slp,tnx,mask) bind(C)
+    integer(c_int) function rrq16_create_packed(plan,geometry,single,slp,tnx,mask,wave) bind(C)
       import
       type(c_ptr), intent(out) :: plan
       type(rrq16_geometry), intent(in) :: geometry
-      type(c_ptr), value :: tnx
+      type(c_ptr), value :: tnx,wave
       integer(c_int), value :: single,slp,mask
     end function
   end interface
@@ -103,6 +104,9 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
     call pg16_bounds_r64(mid_sx(:,:,patch),mid_sw(:,patch),offsets,types,centers(:,:,patch),radii2(:,patch),k)
     if(k/=0)goto 1
   end do
+  ! The Stokes and Helmholtz DLPn take L1 and L2 only, as on the CPU: beside a coarse patch's corner the L3 and L4 sums
+  ! are less accurate than the close evaluation. No target is outside these balls, so theirs are near.
+  if(iand(mask,int(RRQ16_STOKES_DLPN,c_int))/=0.or.(c_associated(wave).and.slp==RRQ16_HELMHOLTZ_DLPN))radii2(levels(3)+1:,:)=huge(radii2)
   ! Groups of 136 consecutive targets:
   ! a group outside a source's candidate sphere is skipped whole.
   allocate(balls(4,ntarget/136+min(1,mod(ntarget,136))))
@@ -165,6 +169,6 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
   geometry%wgl=a%wgl
   geometry%leg=a%leg
 
-  info=rrq16_create_packed(plan,geometry,single,slp,tnx,mask)
+  info=rrq16_create_packed(plan,geometry,single,slp,tnx,mask,wave)
 1 if(c_associated(du))deallocate(mid_sx,mid_snx,mid_sw)
 end function

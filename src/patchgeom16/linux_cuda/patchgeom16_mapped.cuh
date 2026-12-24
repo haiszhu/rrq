@@ -13,6 +13,7 @@ struct MappedSources {
     const double *leg;                        // (order,order)
     const double *ball=nullptr;               // optional (4,P) center and squared local radius
     const double *refine=nullptr;             // optional (q,order) for edges supplied at the base rule
+    int levels=4;                             // use only the first levels. Supply all four rules
 };
 // Shared interpolation and reference weights use L1,L2,L3,L4 order.
 // Derivatives are with respect to the reference triangle (du cross dv).
@@ -163,7 +164,9 @@ inline Layout mapped_layout(const MappedSources& a,const Upsampling* v) {
         require(!a.mid_sx && !a.mid_snx && !a.mid_sw,"ambiguous mid geometry");
     } else require(a.mid_sx && a.mid_snx && a.mid_sw,"missing mapped surface");
     require(a.vertices && a.edge && a.deriv && a.leg,"missing sampled boundary or Legendre rule");
+    require(a.levels>0 && a.levels<=4,"invalid number of mid levels");
     Layout layout{};
+    layout.levels=a.levels;
     for(int l=0;l<4;++l) {
         require(a.nodes[l]>0 && a.nodes[l]<=INT_MAX/vr-layout.node[l] &&
                 a.groups[l]>0 && a.groups[l]<=a.nodes[l],"invalid mid level sizes");

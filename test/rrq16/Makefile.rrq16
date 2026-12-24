@@ -30,7 +30,7 @@ LP := src/layerpot16
 
 DEFS := -DQUATAPPROX16_APPLE_ARM64 -DLP16_APPLE_ARM64 -DROOTFINDER16_APPLE_NEON \
         -DSSQMOMENTS16_APPLE_NEON -DSOLIDANGLE16_APPLE_NEON -DLINEPOT16_APPLE_SME \
-        -DLINEPOT16_EDGE_NEON -DRRQ_ENABLE_SME=0
+        -DRRQ_ENABLE_SME=0
 FFLAGS := -O3 -ffp-contract=off -fno-unsafe-math-optimizations -cpp -frecursive
 CFLAGS := -O3 -mcpu=apple-m1 -ffp-contract=off -fno-fast-math
 
@@ -57,11 +57,11 @@ FORTRAN := src/patchgeom16/patchgeom16.f90 \
     $(LP)/sto3d_layerpot.f90 $(LP)/sto3d_close.f90 src/rrq16_mod.f90
 CORE_LIB := $(OUT)/librrq16.a
 
-C_SRC := $(LQ)/lap3d_simd.c $(QA)/quaternion_gmres.c \
+C_SRC := $(LQ)/lap3d_simd.c $(QA)/quaternion_gmres.c $(QA)/line_edges.c \
     $(addprefix $(QA)/apple_arm64/,sme_gemm.c quaternion_lu.c solid_harmonics.c translation.c edge_integrand.c) \
     $(addprefix $(LQ)/rootfinder16/apple_arm64/,initial_guesses.c refine_newton.c refine_batch.c) \
     $(addprefix $(LQ)/ssqmoments16/apple_arm64/,moment_recurrence.c nearby_moments.c gl_transform.c) \
-    $(addprefix $(LQ)/linepot16/apple_arm64/,ssq.c line3_weights.c lap3d_edge_weights.c) \
+    $(LQ)/linepot16/line_nodal.c $(addprefix $(LQ)/linepot16/apple_arm64/,ssq.c line3_weights.c) \
     $(LQ)/solidangle16/apple_arm64/asvestas.c $(LP)/apple_arm64/gemv136_sme.c $(LP)/apple_arm64/lap3d_layerpot.c \
     $(LP)/apple_arm64/arm_math.c $(LP)/apple_arm64/helm3d_layerpot.c $(LP)/apple_arm64/sto3d_layerpot.c
 # The ARM wrappers still reference their assembly entry points with SME dispatch off.
@@ -119,6 +119,8 @@ mex: $(ROOT)/src/rrq16_mex.f90 $(MATLAB_DIR)/rrq16.mw $(CORE_LIB) $(OBJ)
 	    $(CORE_LIB) $(REF_LIB) $(OBJ) \
 	    $(MEX_LIBS) -o "$(OUT)/rrq16_mex.mexmaca64"
 	@mv "$(OUT)/rrq16_mex.mexmaca64" "$(MATLAB_DIR)/"
+
+$(OUT)/$(LQ)/linepot16/line_nodal.c.o: CFLAGS += -fno-math-errno
 
 $(OUT)/%.c.o: $(ROOT)/%.c $(THIS_MK)
 	@mkdir -p $(@D)

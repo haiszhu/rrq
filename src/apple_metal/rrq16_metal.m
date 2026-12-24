@@ -19,11 +19,19 @@
 // power of the line and swap weights, and SLPn's three components and gathers.
 //
 // The Stokes plan, after src/linux_cuda/rrq16_stokes.cu, has a mask of fields:
-// the single layer's velocity S (1), the double layer's velocity D (2) and
-// the single layer's traction Sn (4). Its density is a vector, its result
+// the single layer's velocity S (1), the double layer's velocity D (2), the
+// single layer's traction Sn (4) and, in pairs only, the double layer's
+// traction Dn (8), whose edge term takes DLPn's fifth power. Its density is a vector, its result
 // three components a target and field, and its close stage Laplace fits and
 // projections of the density's components and their combinations, summed by
 // the plain contractions of rrq16_stokes.metal in both precisions.
+//
+// A Helmholtz plan is one of the first four layers with a complex wave number,
+// in pairs only. Its close kernel is the Laplace one times a phase of the
+// target and the source node, so setup forms each close pair's row of the
+// matrix (rrq16_helmholtz.metal) and frees what the rows are made from. A
+// density runs the mid evaluation, the rows and the gathers. Its density and
+// result are real and imaginary parts.
 #import <Metal/Metal.h>
 #import "rrq16_metal.h"
 #import "../layerpot16/apple_metal/lp16_metal.h"
@@ -32,6 +40,7 @@
 #import "../../external/LineQuaaadrature/src/rootfinder16/apple_metal/rf16_metal.h"
 #import "../../external/LineQuaaadrature/src/solidangle16/apple_metal/sa16_metal.h"
 #import "../../external/LineQuaaadrature/src/ssqmoments16/apple_metal/ssq16_metal.h"
+#include <complex.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -47,7 +56,13 @@
 #define RRQ16_METAL_CLOSE_R32 128
 #endif
 
-extern const char rrq16_metal_source[], rrq16_metal_source_r32[], rrq16_stokes_source[];
+// The most close pairs whose rows a Helmholtz plan forms at a time, unless one
+// patch has more, and the most patches.
+#ifndef RRQ16_METAL_WINDOW
+#define RRQ16_METAL_WINDOW 16384, 256
+#endif
+
+extern const char rrq16_metal_source[], rrq16_metal_source_r32[], rrq16_stokes_source[], rrq16_helmholtz_source[];
 
 // The layer of a plan, after Operator of src/linux_cuda/rrq16_cuda.hpp.
 enum { dlp, slp, slpn, dlpn, stokes };
@@ -57,6 +72,17 @@ enum { dlp, slp, slpn, dlpn, stokes };
 struct call {
     int count, mode, order, flag;
     float constants[4];
+};
+
+// What a setup kernel of rrq16_helmholtz.metal is called with: its struct Rows.
+struct rows {
+    int first, base;
+};
+
+// What makes a scalar layer Helmholtz's: the wave number and the Koornwinder
+// polynomials' values at the VR nodes with their inverse.
+struct helmholtz {
+    const double *k, *koorn_v, *koorn_u;
 };
 
 static _Thread_local char message[256];
@@ -114,7 +140,7 @@ const char *rrq16_metal_last_error(void)
     struct call call;
     id<MTLComputePipelineState> memcpy2d, component, centered_density, combination, rotate_density,
         traction_coefficients, surface_rhs, insert_component, normalize_trace, contract_scalar, contract_vector,
-        contract_joint, finish_close;
+        contract_joint, finish_close, dlpn_density, finish_dlpn;
     qa16_metal_fused_plan *vector, *scalar;
     id<MTLBuffer> sx, tnx, ids, mid_ids;      // the packed VR nodes, the target normals and each pair's target
     id<MTLBuffer> h;                          // the SLP setup's harmonics cut to the 256 columns of the other two
@@ -125,6 +151,15 @@ const char *rrq16_metal_last_error(void)
     id<MTLBuffer> fields, linear;             // the vector projection: (4,rows,m) and (4,m), four sets when joint
     id<MTLBuffer> boundary, boundary_low, tangent; // (3,5n,3,P): each edge's base panel and four level-2 panels
     id<MTLBuffer> df[3], ef[3], dn[3], en[3]; // traces of a density's and of the normal's components
+    id<MTLBuffer> g, dg[3], eg[3];            // Dn: its density g(3,136,P) and that density's traces
+    // Helmholtz: the wave number, the kernels of rrq16_helmholtz.metal, the
+    // VR nodes' weights (its nodes are in sx) and the close pairs' complex
+    // rows(136,1 or 3,m).
+    bool helmholtz;
+    double wave[2];
+    const double *koorn_v, *koorn_u; // the caller's, during setup
+    id<MTLComputePipelineState> edge_weights, phase_rows;
+    id<MTLBuffer> node_sw, rows;
 }
 @end
 
@@ -200,6 +235,7 @@ static int compile(RRQ16MetalPlan *p)
     NSError *error = nil;
     NSString *source = @(p->single ? rrq16_metal_source_r32 : rrq16_metal_source);
     if (p->layer == stokes) source = [source stringByAppendingString:@(rrq16_stokes_source)];
+    if (p->helmholtz) source = [source stringByAppendingString:@(rrq16_helmholtz_source)];
     id<MTLLibrary> library = [p->device newLibraryWithSource:source options:options error:&error];
     if (!library) {
         snprintf(message, sizeof message, "close kernels: %s", error.localizedDescription.UTF8String);
@@ -222,9 +258,34 @@ static int compile(RRQ16MetalPlan *p)
             if (!*kernels[i] || (int)(*kernels[i]).maxTotalThreadsPerThreadgroup < (threads > 256 ? threads : 256))
                 return fail("the device cannot run the Stokes kernels");
         }
+        if (!(p->mask & 8)) return 0;
+        p->dlpn_density = [p->device newComputePipelineStateWithFunction:[library newFunctionWithName:@"dlpn_density"]
+                                                                   error:&error];
+        NSString *last = [NSString stringWithFormat:@"finish%d_dlpn", p->order];
+        p->finish_dlpn = [p->device newComputePipelineStateWithFunction:[library newFunctionWithName:last] error:&error];
+        if (!p->dlpn_density || !p->finish_dlpn || (int)p->finish_dlpn.maxTotalThreadsPerThreadgroup < threads)
+            return fail("the device cannot run the Stokes kernels");
         return 0;
     }
     const char *suffix[] = {"", "_slp", "_slpn", "_dlpn"};
+    if (p->helmholtz) {
+        const bool gradient = p->layer == slpn || p->layer == dlpn;
+        NSString *names[] = {[NSString stringWithFormat:@"edge_weights%d%s", p->order,
+                                                        p->layer == slpn || p->layer == dlp ? "_dlp" : suffix[p->layer]],
+                             [NSString stringWithFormat:@"phase_rows%s", p->layer == dlp ? "_dlp" : suffix[p->layer]],
+                             gradient ? @"apply_rows_gradient" : @"apply_rows_scalar",
+                             gradient ? @"gather_complex_gradient" : @"gather_complex",
+                             [NSString stringWithFormat:@"project_swaps%d", p->order]};
+        id<MTLComputePipelineState> __strong *kernels[] = {&p->edge_weights, &p->phase_rows, &p->contract,
+                                                           &p->gather, &p->project_swaps};
+        for (int i = 0; i < (p->layer == dlpn ? 5 : 4); ++i) {
+            id<MTLFunction> function = [library newFunctionWithName:names[i]];
+            *kernels[i] = function ? [p->device newComputePipelineStateWithFunction:function error:&error] : nil;
+            if (!*kernels[i] || (int)(*kernels[i]).maxTotalThreadsPerThreadgroup < (threads > 256 ? threads : 256))
+                return fail("the device cannot run the Helmholtz kernels");
+        }
+        return 0;
+    }
     NSString *name = [NSString stringWithFormat:@"contract%d%s", p->order, suffix[p->layer]];
     p->contract = [p->device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&error];
     name = p->layer == slpn || p->layer == dlpn ? @"gather_slpn" : @"gather";
@@ -333,8 +394,9 @@ static int traction_traces(RRQ16MetalPlan *p, id<MTLBuffer> sigma, id<MTLBuffer>
 
 // The rest of a Stokes plan's close setup, after Stokes<T>::setup of
 // rrq16_stokes.cu: each pair's target, the density's scratch, for S the 256
-// columns the vector and DLP projections read, for D and Sn each edge's base
-// panel and four level-2 panels, and for Sn the traces of the normal.
+// columns the vector and DLP projections read, for D, Sn and Dn each edge's
+// base panel and four level-2 panels, and for Sn and Dn the traces of the
+// normal.
 static int create_stokes(RRQ16MetalPlan *p, const rrq16_geometry *g)
 {
     const size_t P = (size_t)g->patches, n = (size_t)g->order, q = 29 * n, rows = 3 * n, m = p->close,
@@ -367,7 +429,7 @@ static int create_stokes(RRQ16MetalPlan *p, const rrq16_geometry *g)
             memset(to + 255 * column, 0, column);
         }
     }
-    if (!(mask & 6)) return 0;
+    if (!(mask & 14)) return 0;
     p->boundary = FLOATS(w * 45 * n * P);
     p->boundary_low = FLOATS(p->single ? 0 : 45 * n * P);
     p->tangent = FLOATS(w * 45 * n * P);
@@ -380,11 +442,16 @@ static int create_stokes(RRQ16MetalPlan *p, const rrq16_geometry *g)
         p->fits[c] = FLOATS(4 * w * nodes);
         p->df[c] = FLOATS(3 * w * nodes);
         p->ef[c] = FLOATS(w * 15 * n * P);
-        p->dn[c] = mask & 4 ? FLOATS(3 * w * nodes) : nil;
-        p->en[c] = mask & 4 ? FLOATS(w * 15 * n * P) : nil;
-        if (!p->fits[c] || !p->df[c] || !p->ef[c] || ((mask & 4) && (!p->dn[c] || !p->en[c])))
+        p->dn[c] = mask & 12 ? FLOATS(3 * w * nodes) : nil;
+        p->en[c] = mask & 12 ? FLOATS(w * 15 * n * P) : nil;
+        if (!p->fits[c] || !p->df[c] || !p->ef[c] || ((mask & 12) && (!p->dn[c] || !p->en[c])))
             return fail("the device cannot hold the Stokes arrays");
+        if (!(mask & 8)) continue;
+        p->dg[c] = FLOATS(3 * w * nodes);
+        p->eg[c] = FLOATS(w * 15 * n * P);
+        if (!p->dg[c] || !p->eg[c]) return fail("the device cannot hold the Stokes arrays");
     }
+    p->g = mask & 8 ? FLOATS(3 * w * nodes) : nil;
     for (size_t b = 0; b < P; ++b) {
         double origin[3];
         centroid(g->sx + 408 * b, origin);
@@ -394,7 +461,7 @@ static int create_stokes(RRQ16MetalPlan *p, const rrq16_geometry *g)
             pack(g->dsxbd + 3 * q * r, 15 * n, NULL, w, (float *)p->tangent.contents + w * 15 * n * r, NULL);
         }
     }
-    if (!(mask & 4)) return 0;
+    if (!(mask & 12)) return 0;
     id<MTLCommandBuffer> commands = [p->queue commandBuffer];
     if (traction_traces(p, p->normal, p->dn, p->en, commands)) return 1;
     id<MTLComputeCommandEncoder> pass = begin(commands, p->normalize_trace);
@@ -441,7 +508,120 @@ static int prepare_swaps(RRQ16MetalPlan *p)
         [pass endEncoding];
         if (finish(commands, "swap edges")) return 1;
     }
+    // A Helmholtz plan has no fused plan: its rows take the projections.
+    if (p->helmholtz) return 0;
     return qa16_metal_fused_bind_cubic(p->fused, p->swap_slot, p->cubic) ? fail("fused plan") : 0;
+}
+
+// The phase's constants, as rrq16_helmholtz.metal declares them: with u = k/|k|
+// the coefficients of x^q, x = |k|^2 r^2, in cos z, cos z + z sin z,
+// k sin z/z, g/r^3 with g = sin z - z cos z, and (k^2 sin z/r - 3 g/r^3)/r^2.
+struct wave {
+    float k[2][2], square[2][2], size[2], quarter[2], series[5][14][2][2];
+};
+
+static void fill_wave(struct wave *out, const double k[2])
+{
+    const double _Complex z = CMPLX(k[0], k[1]), square = z * z;
+    const double length = cabs(z), size = k[0] * k[0] + k[1] * k[1], quarter = 1 / (4 * M_PI);
+    const double _Complex u = length > 0 ? z / length : 1;
+    pack((const double *)&z, 2, NULL, 2, out->k[0], NULL);
+    pack((const double *)&square, 2, NULL, 2, out->square[0], NULL);
+    pack(&size, 1, NULL, 2, out->size, NULL);
+    pack(&quarter, 1, NULL, 2, out->quarter, NULL);
+    double _Complex power = 1;  // u^(2q)
+    double even = 1;            // (-1)^q/(2q)!
+    for (int q = 0; q < 14; ++q, power *= u * u, even /= -(2.0 * q) * (2 * q - 1)) {
+        const double odd = even / (2 * q + 1), a = (2 * q + 2) * (2 * q + 3), b = (2 * q + 4) * (2 * q + 5);
+        const double _Complex value[] = {
+            even * power,
+            even * (1 - 2 * q) * power,
+            odd * length * power * u,
+            odd * (2 * q + 2) / a * length * length * length * power * u * u * u,
+            -odd * (2 * q + 2) * (2 * q + 4) / (a * b) * pow(length, 5) * power * u * u * u * u * u};
+        for (int f = 0; f < 5; ++f) pack((const double *)(value + f), 2, NULL, 2, out->series[f][q][0], NULL);
+    }
+}
+
+// The complex rows of a Helmholtz plan's close pairs, a window of patches at a
+// time: the weights at the edge nodes, their projection onto the density and
+// the phase.
+static int create_rows(RRQ16MetalPlan *p)
+{
+    static const int window[] = {RRQ16_METAL_WINDOW};
+    const size_t P = (size_t)p->patches, m = p->close, rows = 3 * (size_t)p->order,
+                 sets = p->layer == dlpn ? 4 : p->layer == slp ? 2 : 1, components = p->layer == slpn || p->layer == dlpn ? 3 : 1,
+                 out = p->layer == dlpn ? 4 : components;
+    id<MTLDevice> device = p->device;
+    const int *offsets = p->offsets.contents;
+    int chunk = 0, most = 0;
+    for (int first = 0, last; first < p->patches; first = last) {
+        for (last = first + 1; last < p->patches && last - first < window[1] &&
+                               offsets[last + 1] - offsets[first] <= window[0]; ++last) {}
+        if (last - first > chunk) chunk = last - first;
+        if (offsets[last] - offsets[first] > most) most = offsets[last] - offsets[first];
+    }
+    const size_t held = (size_t)most, pair = 2 * sizeof(float);
+    const MTLResourceOptions private = MTLResourceStorageModePrivate;
+    id<MTLBuffer> weights = [device newBufferWithLength:3 * rows * sets * held * pair options:private],
+                  linear = [device newBufferWithLength:4 * sets * held * pair options:private],
+                  laplace = [device newBufferWithLength:136 * out * held * pair options:private];
+    p->rows = [device newBufferWithLength:2 * 136 * components * m * pair options:private];
+    if (!weights || !linear || !laplace || !p->rows)
+        return fail("the device cannot hold the Helmholtz rows");
+
+    int *counts = malloc(P * sizeof(int));
+    if (!counts) return fail("host allocation");
+    for (size_t b = 0; b < P; ++b) counts[b] = offsets[b + 1] - offsets[b];
+    qa16_metal_backward_plan *backward = NULL;
+    const int refused = qa16_metal_backward_create(p->qa, &backward, p->layer, p->patches, p->order, counts, chunk,
+                                                   most, p->koorn_v, p->koorn_u);
+    free(counts);
+    if (refused) return fail("backward plan");
+    struct wave wave;
+    fill_wave(&wave, p->wave);
+    int status = 0;
+    for (int first = 0, last; first < p->patches && !status; first = last) {
+        for (last = first + 1; last < p->patches && last - first < window[1] &&
+                               offsets[last + 1] - offsets[first] <= window[0]; ++last) {}
+        if (offsets[last] == offsets[first]) continue;
+        const struct rows call = {first, offsets[first]};
+        const MTLSize patches = MTLSizeMake(last - first, 1, 1), threads = MTLSizeMake(RRQ16_METAL_CLOSE, 1, 1);
+        id<MTLCommandBuffer> commands = [p->queue commandBuffer];
+        id<MTLComputeCommandEncoder> pass = begin(commands, p->edge_weights);
+        BIND(pass, p->offsets, p->is_self, p->w1, p->w3, p->w5, p->omega, p->roots, p->levels, p->local_deriv, p->frame,
+             p->root_line, p->root_sx, p->root_sx_low, p->coeff, p->coeff_low, p->tx, p->tx_low, p->deriv, p->deriv_low,
+             p->swap_slot, p->cubic, p->jacobian, weights, linear);
+        [pass setBytes:&p->constants length:sizeof p->constants atIndex:24];
+        [pass setBytes:&call length:sizeof call atIndex:25];
+        [pass dispatchThreadgroups:patches threadsPerThreadgroup:threads];
+        [pass endEncoding];
+        status = qa16_metal_backward_rows_r64(backward, first, last - first, p->local_tx, p->harmonics,
+                                              weights, linear, p->lu, p->pivots, p->normal, p->frame, p->fm, laplace,
+                                              commands);
+        if (status) {
+            fail("the backward projection refused its arguments");
+            break;
+        }
+        pass = begin(commands, p->phase_rows);
+        BIND(pass, p->offsets, laplace, p->frame, p->tx, p->sx, p->normal, p->node_sw, p->rows);
+        [pass setBytes:&wave length:sizeof wave atIndex:8];
+        [pass setBytes:&call length:sizeof call atIndex:9];
+        [pass dispatchThreadgroups:patches threadsPerThreadgroup:threads];
+        [pass endEncoding];
+        status = finish(commands, "Helmholtz rows");
+    }
+    qa16_metal_backward_destroy(backward);
+    p->koorn_v = p->koorn_u = NULL;
+    if (status) return 1;
+    // The rows are all a density needs, with offsets and the gather's lists.
+    p->q = p->lu = p->pivots = p->info = p->local_tx = p->local_edge = p->local_deriv = p->harmonics = p->roots = nil;
+    p->levels = p->w1 = p->w3 = p->w5 = p->omega = p->is_self = p->frame = p->root_line = p->root_sx = nil;
+    p->root_sx_low = p->coeff = p->coeff_low = p->tx = p->tx_low = p->a = p->deriv = p->deriv_low = nil;
+    p->swap_slot = p->cubic = p->jacobian = p->normal = p->fm = p->sx = p->node_sw = nil;
+    qa16_metal_destroy(p->qa);
+    p->qa = NULL;
+    return 0;
 }
 
 static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
@@ -523,11 +703,12 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     // Every sum takes the swap remainder, the DLP's, the SLP's and the Stokes
     // scalar ones from their three fields. SLPn and DLPn have three components
     // and Stokes three a field.
-    const bool fifth = p->layer == dlpn, gradient = p->layer == slpn || fifth,
-               field = vector ? p->mask & 3 : !gradient;
+    const bool fifth = p->layer == dlpn, gradient = p->layer == slpn || fifth, forward = !p->helmholtz,
+               field = vector ? p->mask & 3 : forward && !gradient, power5 = fifth || (vector && (p->mask & 8));
     p->root_line = FLOATS(p->single ? 0 : 18 * n * P);
-    // DLPn's pair sum turns the tangents into the frame itself, in three floats.
-    if (!p->single && fifth) {
+    // DLPn's pair sum and the Helmholtz rows turn the tangents into the frame
+    // themselves, in three floats, and Dn's edge term takes them as they are.
+    if (!p->single && (power5 || p->helmholtz)) {
         p->deriv = deriv;
         p->deriv_low = FLOATS(3 * rows * P);
     }
@@ -543,7 +724,7 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     p->is_self = FLOATS(m);
     p->start = FLOATS((size_t)g->targets + 1);
     p->pair = FLOATS(m);
-    p->values = FLOATS(w * (vector ? 3 * (size_t)p->pages : gradient ? 3 : 1) * m);
+    p->values = FLOATS(w * (vector ? 3 * (size_t)p->pages : (gradient ? 3 : 1) * (p->helmholtz ? 2 : 1)) * m);
     p->q = FLOATS(w * 4 * 136 * 136 * P);
     p->lu = FLOATS(w * 4 * 136 * 136 * P);
     p->pivots = FLOATS(136 * P);
@@ -556,11 +737,11 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     p->levels = FLOATS(3 * m);
     p->w1 = FLOATS(w * 3 * n * m);
     p->w3 = FLOATS(w * 3 * n * m);
-    p->w5 = fifth ? FLOATS(w * 3 * n * m) : nil;
+    p->w5 = power5 ? FLOATS(w * 3 * n * m) : nil;
     p->omega = FLOATS(w * m);
     // A Stokes plan has its own fits.
-    p->a = vector ? nil : FLOATS(w * (p->layer == slp ? 8 : 4) * 136 * P);
-    if (p->layer == slp || p->layer == slpn || vector) {
+    p->a = vector || p->helmholtz ? nil : FLOATS(w * (p->layer == slp ? 8 : 4) * 136 * P);
+    if (p->layer == slp || p->layer == slpn || vector || p->helmholtz) {
         p->normal = FLOATS(w * 408 * P);
         p->fm = single_layer ? FLOATS(w * 136 * 136 * P) : nil;
         if (!p->normal || (single_layer && !p->fm)) return fail("the device cannot hold the close arrays");
@@ -569,14 +750,14 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     // SLPn: four fields an edge node and four linear terms a pair. DLPn: the
     // field's and the dot's three components an edge node and the linear terms
     // of four coefficient sets a pair. Stokes: the scalar projections of S
-    // and D here, and the vector one in fields and linear.
-    const bool third = p->layer != slpn;
+    // and D here, and the vector one in fields and linear. Helmholtz: none.
+    const bool third = forward && p->layer != slpn;
     const size_t scalar = vector && !(p->mask & 3) ? 0 : 1;
-    p->g1 = FLOATS(w * (fifth ? 3 : gradient ? 4 : scalar) * rows * m);
+    p->g1 = forward ? FLOATS(w * (fifth ? 3 : gradient ? 4 : scalar) * rows * m) : nil;
     p->g3 = third ? FLOATS(w * (fifth ? 3 : scalar) * rows * m) : nil;
-    p->gas = FLOATS(w * (fifth ? 16 : gradient ? 4 : scalar) * m);
+    p->gas = forward ? FLOATS(w * (fifth ? 16 : gradient ? 4 : scalar) * m) : nil;
     if (!sxbd || !dsxbd || !tx || !steps || !ssq_info || !p->q || !p->lu || !p->harmonics || !p->roots ||
-        !p->levels || !p->w1 || !p->w3 || (fifth && !p->w5) || !p->g1 || (third && !p->g3) ||
+        !p->levels || !p->w1 || !p->w3 || (power5 && !p->w5) || (forward && !p->g1) || (third && !p->g3) ||
         (field && !p->f0) || !p->root_line || !p->start || !p->pair || !p->values)
         return fail("the device cannot hold the close arrays");
 
@@ -669,7 +850,7 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
                   qa16_metal_local_targets_r32(p->qa, count, offsets, frame, tx, p->local_tx, commands) ||
                   rf16_metal_roots_ssq_r32(p->rf, count, order, offsets, tx, gl, root_sx, coeff, p->roots, steps,
                                            p->levels, nil, nil, nil, commands) ||
-                  (fifth ? linepot16_metal_uniform5_r32(p->line, count, order, offsets, tx, sxbd, wparam, interp,
+                  (power5 ? linepot16_metal_uniform5_r32(p->line, count, order, offsets, tx, sxbd, wparam, interp,
                                                         p->levels, p->w1, p->w3, p->w5, commands) ||
                                ssq16_metal_weights5_r32(p->ssq, count, order, offsets, p->levels, p->roots, gl, leg,
                                                         p->w1, p->w3, p->w5, ssq_info, commands)
@@ -683,7 +864,7 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
                   qa16_metal_local_targets_r64(p->qa, count, offsets, frame, tx, p->local_tx, commands) ||
                   rf16_metal_roots_ssq_r64(p->rf, count, order, offsets, tx, tx_low, g->gl, root_sx, root_sx_low,
                                            coeff, coeff_low, p->roots, steps, p->levels, nil, nil, nil, commands) ||
-                  (fifth ? linepot16_metal_uniform5_r64(p->line, count, order, offsets, tx, sxbd, wparam, interp,
+                  (power5 ? linepot16_metal_uniform5_r64(p->line, count, order, offsets, tx, sxbd, wparam, interp,
                                                         p->levels, p->w1, p->w3, p->w5, commands) ||
                                ssq16_metal_weights5_r64(p->ssq, count, order, offsets, p->levels, p->roots, g->gl,
                                                         g->leg, p->w1, p->w3, p->w5, ssq_info, commands)
@@ -705,6 +886,11 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     for (size_t j = 0; j < m; ++j)
         if (((const int *)angle_info.contents)[j]) return fail("solid angle failed");
     if (compile(p)) return 1;
+    if (p->helmholtz) {
+        p->sx = sx;
+        p->node_sw = sw;
+        return (fifth && prepare_swaps(p)) || create_rows(p);
+    }
 
     int *counts = malloc(P * sizeof(int));
     if (!counts) return fail("host allocation");
@@ -766,20 +952,21 @@ static int create_mid(RRQ16MetalPlan *p, const rrq16_geometry *g)
         free(tx);
         return fail("mid plan");
     }
-    // Stokes: D reads the normals; a vector scratch and three components a field.
+    // Stokes: D and Dn read the normals; a vector scratch and three components a field.
     const bool vector = p->layer == stokes;
-    const bool normals = p->layer == dlp || p->layer == dlpn || (vector && (p->mask & 2)),
+    const bool normals = p->layer == dlp || p->layer == dlpn || (vector && (p->mask & 10)),
                gradient = p->layer == slpn || p->layer == dlpn || vector;
     p->mid_sx = FLOATS(w * 3 * rows);
     p->mid_snx = normals ? FLOATS(w * 3 * rows) : nil;
     p->mid_sw = FLOATS(w * rows);
     p->mid_p = FLOATS(w * 136 * nodes);
     p->mid_tx = FLOATS(w * 3 * pairs);
-    p->mid_q = FLOATS(w * (vector ? 3 : 1) * rows);
-    p->mid_values = FLOATS(w * (vector ? 3 * (size_t)p->pages : gradient ? 3 : 1) * pairs);
+    const size_t numbers = p->helmholtz ? 2 : 1; // reals in a value
+    p->mid_q = FLOATS(w * (vector ? 3 : numbers) * rows);
+    p->mid_values = FLOATS(w * (vector ? 3 * (size_t)p->pages : (gradient ? 3 : 1) * numbers) * pairs);
     // A gradient or a vector in FP32 turns back from each patch's packing frame.
     p->mid_axes = gradient && p->single ? FLOATS(9 * P) : nil;
-    // Sn reads each pair's target for its normal.
+    // Sn and Dn read each pair's target for its normal.
     p->mid_ids = vector ? FLOATS(pairs) : nil;
     if (!p->mid_sx || (normals && !p->mid_snx) || !p->mid_tx || !p->mid_q || !p->mid_values ||
         (gradient && p->single && !p->mid_axes) || (vector && !p->mid_ids)) {
@@ -829,12 +1016,28 @@ static int create_mid(RRQ16MetalPlan *p, const rrq16_geometry *g)
     return status ? fail("mid packing failed") : 0;
 }
 
+// The values a target has: three a field for Stokes, a gradient's three, or
+// one, each a real and an imaginary part for Helmholtz.
+static size_t parts(const RRQ16MetalPlan *p)
+{
+    if (p->layer == stokes) return 3 * (size_t)p->pages;
+    return (p->layer == slpn || p->layer == dlpn ? 3 : 1) * (p->helmholtz ? 2 : 1);
+}
+
+// The values of a density: a vector's three a node for Stokes, and two parts
+// for Helmholtz.
+static size_t density(const RRQ16MetalPlan *p)
+{
+    return (p->layer == stokes ? 408 : p->helmholtz ? 272 : 136) * (size_t)p->patches;
+}
+
 // After create_packed of src/linux_cuda/rrq16_api.cpp, with the plan's
 // precision and layer. rrq16_sources.f90 calls it too. The Stokes layer takes
-// its mask of fields, 1 to 7, and with Sn (4) the targets' unit normals
-// tnx(3,targets); any other layer takes a zero mask.
+// its mask of fields, 1 to 15, or to 7 in FP32, and with Sn (4) or Dn (8) the
+// targets' unit normals tnx(3,targets); any other layer takes a zero mask. A wave
+// makes a scalar layer Helmholtz's.
 int rrq16_create_packed(rrq16_metal_plan **out, const rrq16_geometry *g, int single, int layer, const double *tnx,
-                        int mask)
+                        int mask, const struct helmholtz *wave)
 {
     if (!out) return fail("missing plan");
     *out = NULL;
@@ -842,8 +1045,11 @@ int rrq16_create_packed(rrq16_metal_plan **out, const rrq16_geometry *g, int sin
     if (g->order != 16 && g->order != 24) return fail("invalid GL order");
     if (g->edge_nodes && g->edge_nodes != g->order && g->edge_nodes != 29 * g->order)
         return fail("edge_nodes must be n or q");
-    if ((layer == stokes) != (mask != 0) || mask < 0 || mask > 7 || ((mask & 4) && !tnx))
+    if ((layer == stokes) != (mask != 0) || mask < 0 || mask > (single ? 7 : 15) || ((mask & 12) && !tnx))
         return fail("invalid Stokes plan");
+    if (wave && (single || layer < dlp || layer > dlpn || !isfinite(wave->k[0]) || !isfinite(wave->k[1]) ||
+                 !wave->koorn_v || !wave->koorn_u))
+        return fail("invalid Helmholtz plan");
     @autoreleasepool {
         RRQ16MetalPlan *p = [RRQ16MetalPlan new];
         id<MTLDevice> device = p->device = MTLCreateSystemDefaultDevice();
@@ -855,17 +1061,22 @@ int rrq16_create_packed(rrq16_metal_plan **out, const rrq16_geometry *g, int sin
         p->single = single;
         p->layer = layer;
         p->mask = mask;
-        p->pages = (mask & 1) + (mask >> 1 & 1) + (mask >> 2 & 1);
-        const size_t w = single ? 1 : 2, parts = layer == stokes ? 3 * (size_t)p->pages
-                                                 : layer == slpn || layer == dlpn ? 3 : 1;
-        p->sigma = FLOATS(w * (layer == stokes ? 408 : 136) * (size_t)g->patches);
-        p->result = FLOATS(w * parts * (size_t)g->targets);
+        p->helmholtz = wave != NULL;
+        if (wave) {
+            memcpy(p->wave, wave->k, sizeof p->wave);
+            p->koorn_v = wave->koorn_v;
+            p->koorn_u = wave->koorn_u;
+        }
+        p->pages = (mask & 1) + (mask >> 1 & 1) + (mask >> 2 & 1) + (mask >> 3 & 1);
+        const size_t w = single ? 1 : 2;
+        p->sigma = FLOATS(w * density(p));
+        p->result = FLOATS(w * parts(p) * (size_t)g->targets);
         if (!p->sigma || !p->result) return fail("the device cannot hold the density or the result");
         if (layer == stokes) {
             const double constants[] = {2 * M_PI, 1 / (4 * M_PI)};
             p->call.order = g->order;
             pack(constants, 2, NULL, (int)w, p->call.constants, NULL);
-            if (mask & 4) {
+            if (mask & 12) {
                 p->tnx = FLOATS(w * 3 * (size_t)g->targets);
                 if (!p->tnx) return fail("the device cannot hold the target normals");
                 pack(tnx, 3 * (size_t)g->targets, NULL, (int)w, p->tnx.contents, NULL);
@@ -879,12 +1090,12 @@ int rrq16_create_packed(rrq16_metal_plan **out, const rrq16_geometry *g, int sin
 
 int rrq16_metal_create_r64(rrq16_metal_plan **out, const rrq16_geometry *g)
 {
-    return rrq16_create_packed(out, g, 0, dlp, NULL, 0);
+    return rrq16_create_packed(out, g, 0, dlp, NULL, 0, NULL);
 }
 
 int rrq16_metal_create_r32(rrq16_metal_plan **out, const rrq16_geometry *g)
 {
-    return rrq16_create_packed(out, g, 1, dlp, NULL, 0);
+    return rrq16_create_packed(out, g, 1, dlp, NULL, 0, NULL);
 }
 
 // The local plans of src/linux_cuda/rrq16_sources.cu. rrq16_sources.f90
@@ -892,16 +1103,17 @@ int rrq16_metal_create_r32(rrq16_metal_plan **out, const rrq16_geometry *g)
 // negative status is geometry that patchgeom16 rejects.
 int rrq16_local_plan(rrq16_metal_plan **out, const rrq16_metal_sources *a, const double *du, const double *dv,
                      const double *mid_weights, const rrq16_metal_targets *b, int single, int layer,
-                     const double *tnx, int mask);
+                     const double *tnx, int mask, const struct helmholtz *wave);
 
-static int local_plan(rrq16_metal_plan **out, const rrq16_metal_sources *a, const rrq16_metal_vr_sources *vr,
-                      const rrq16_metal_targets *b, int single, int layer, const double *tnx, int mask)
+static int wave_plan(rrq16_metal_plan **out, const rrq16_metal_sources *a, const rrq16_metal_vr_sources *vr,
+                     const rrq16_metal_targets *b, int single, int layer, const double *tnx, int mask,
+                     const struct helmholtz *wave)
 {
     if (!out) return fail("missing plan");
     *out = NULL;
     if (vr) a = &vr->base;
     if (!a || !b) return fail("missing sources or targets");
-    if ((layer == stokes) != (mask != 0) || mask < 0 || mask > 7 || ((mask & 4) && !tnx))
+    if ((layer == stokes) != (mask != 0) || mask < 0 || mask > (single ? 7 : 15) || ((mask & 12) && !tnx))
         return fail("invalid Stokes plan");
     if (a->patches <= 0 || a->patches > INT_MAX / 136 || b->targets <= 0) return fail("invalid batch size");
     if (a->order != 16 && a->order != 24) return fail("invalid GL order");
@@ -921,8 +1133,30 @@ static int local_plan(rrq16_metal_plan **out, const rrq16_metal_sources *a, cons
     if (vr && (mapped || !vr->du || !vr->dv || !vr->mid_weights)) return fail("a VR source takes du, dv and mid_weights only");
     if (!vr && !(a->mid_sx && a->mid_snx && a->mid_sw)) return fail("missing mapped mid geometry");
     const int status = rrq16_local_plan(out, a, vr ? vr->du : NULL, vr ? vr->dv : NULL, vr ? vr->mid_weights : NULL, b,
-                                        single, layer, tnx, mask);
+                                        single, layer, tnx, mask, wave);
     return status < 0 ? fail("sources or targets rejected by patchgeom16") : status;
+}
+
+static int local_plan(rrq16_metal_plan **out, const rrq16_metal_sources *a, const rrq16_metal_vr_sources *vr,
+                      const rrq16_metal_targets *b, int single, int layer, const double *tnx, int mask)
+{
+    return wave_plan(out, a, vr, b, single, layer, tnx, mask, NULL);
+}
+
+int rrq16_metal_create_local_helmholtz_r64(rrq16_metal_plan **out, const rrq16_metal_sources *a,
+                                           const rrq16_metal_targets *b, int layer, const double k[2],
+                                           const double *koorn_v, const double *koorn_u)
+{
+    if (layer < dlp || layer > dlpn || !k) return out ? (*out = NULL, fail("invalid Helmholtz plan")) : fail("missing plan");
+    return wave_plan(out, a, NULL, b, 0, layer, NULL, 0, &(struct helmholtz){k, koorn_v, koorn_u});
+}
+
+int rrq16_metal_create_vr_helmholtz_r64(rrq16_metal_plan **out, const rrq16_metal_vr_sources *a,
+                                        const rrq16_metal_targets *b, int layer, const double k[2],
+                                        const double *koorn_v, const double *koorn_u)
+{
+    if (layer < dlp || layer > dlpn || !k) return out ? (*out = NULL, fail("invalid Helmholtz plan")) : fail("missing plan");
+    return wave_plan(out, NULL, a, b, 0, layer, NULL, 0, &(struct helmholtz){k, koorn_v, koorn_u});
 }
 
 int rrq16_metal_create_local_r64(rrq16_metal_plan **out, const rrq16_metal_sources *a, const rrq16_metal_targets *b)
@@ -1051,18 +1285,6 @@ int rrq16_metal_fallback_edges(const rrq16_metal_plan *plan)
     return plan ? ((__bridge RRQ16MetalPlan *)(void *)plan)->fallbacks : -1;
 }
 
-// The values a target has: three a field for Stokes, a gradient's three, or one.
-static size_t parts(const RRQ16MetalPlan *p)
-{
-    return p->layer == stokes ? 3 * (size_t)p->pages : p->layer == slpn || p->layer == dlpn ? 3 : 1;
-}
-
-// The values of a density: a vector's three a node for Stokes.
-static size_t density(const RRQ16MetalPlan *p)
-{
-    return (p->layer == stokes ? 408 : 136) * (size_t)p->patches;
-}
-
 // The calls of the plan's precision.
 #define QA(name) (p->single ? qa16_metal_##name##_r32 : qa16_metal_##name##_r64)
 
@@ -1099,6 +1321,18 @@ static int finish_close(RRQ16MetalPlan *p, int op, size_t page, bool joint, size
     if (joint) [pass setBuffer:p->values offset:traction * bytes atIndex:8];
     bind_swaps(pass, p);
     run(pass, p, m, 0, 0, 9, true);
+    if (op == 8) {
+        pass = begin(commands, p->finish_dlpn);
+        BIND(pass, p->offsets, p->work, nil, p->deriv, p->deriv_low, p->ef[0], p->ef[1], p->ef[2], p->en[0], p->en[1],
+             p->en[2], p->eg[0], p->eg[1], p->eg[2], p->tnx, p->ids);
+        [pass setBuffer:p->values offset:page * bytes atIndex:2];
+        bind_swaps(pass, p);
+        [pass setBuffer:p->w5 offset:0 atIndex:30];
+        [pass dispatchThreadgroups:MTLSizeMake(p->patches, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(RRQ16_METAL_CLOSE, 1, 1)];
+        [pass endEncoding];
+        return 0;
+    }
     pass = begin(commands, p->finish_close);
     BIND(pass, p->offsets, p->work, nil, p->boundary, p->tangent, p->ef[0], p->ef[1], p->ef[2], p->en[0], p->en[1],
          p->en[2], p->tnx, p->ids, nil, p->boundary_low, p->tx);
@@ -1108,11 +1342,62 @@ static int finish_close(RRQ16MetalPlan *p, int op, size_t page, bool joint, size
     return 0;
 }
 
+// The close pairs' values onto their targets, on the mid ones' if there are any.
+static void gather_close(const RRQ16MetalPlan *p, id<MTLComputeCommandEncoder> pass)
+{
+    const struct {
+        unsigned targets;
+        int add;
+    } arguments = {(unsigned)p->targets, p->mid != 0};
+    [pass setComputePipelineState:p->gather];
+    id<MTLBuffer> lists[] = {p->start, p->pair, p->values, p->result};
+    for (int i = 0; i < 4; ++i) [pass setBuffer:lists[i] offset:0 atIndex:i];
+    [pass setBytes:&arguments length:sizeof arguments atIndex:4];
+    [pass dispatchThreadgroups:MTLSizeMake(((size_t)p->targets + 255) / 256, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// The traces of a vector sigma(3,136,P) from a scalar fit of each component,
+// the DLP's, left in fits. lp16_sto3ddlpn_closepanel_r64 takes the density and
+// g this way for Dn. The traces of one vector fit, as Sn takes them, agree with
+// these only as far as the patch resolves the density.
+static int component_traces(RRQ16MetalPlan *p, id<MTLBuffer> sigma, id<MTLBuffer> __strong *grads,
+                            id<MTLBuffer> __strong *edges, id<MTLCommandBuffer> commands)
+{
+    for (int c = 0; c < 3; ++c) {
+        id<MTLComputeCommandEncoder> pass = begin(commands, p->component);
+        BIND(pass, sigma, p->scalar_rhs);
+        run(pass, p, 136 * (size_t)p->patches, c, 0, 2, false);
+        if (QA(lap3ddlp_fit)(p->qa, p->patches, p->q, p->scalar_rhs, p->lu, p->pivots, p->info, p->fits[c], commands))
+            return fail("a component fit refused its arguments");
+    }
+    return trace_components(p, p->fits, grads, edges, commands);
+}
+
+// The Maue density of field op: its four vector right-hand sides from sigma
+// and the surface gradients df and dn, and their fits in combined. Dn also
+// subtracts the gradients of the density itself, in p->df.
+static int maue_fits(RRQ16MetalPlan *p, int op, id<MTLBuffer> sigma, id<MTLBuffer> __strong *df,
+                     id<MTLBuffer> __strong *dn, id<MTLCommandBuffer> commands)
+{
+    const size_t nodes = 136 * (size_t)p->patches, fit = 4 * (p->single ? 1 : 2) * nodes;
+    id<MTLComputeCommandEncoder> pass = begin(commands, p->surface_rhs);
+    BIND(pass, p->frame, p->sx, p->normal, sigma, df[0], df[1], df[2], dn[0], dn[1], dn[2], p->vector_rhs[0],
+         p->vector_rhs[1], p->vector_rhs[2], p->vector_rhs[3], nil, p->df[0], p->df[1], p->df[2]);
+    run(pass, p, nodes, op, 0, 14, false);
+    int status = 0;
+    for (size_t c = 0; c < 4 && !status; ++c) {
+        status = QA(vector_fit)(p->qa, p->patches, p->q, p->vector_rhs[c], p->lu, p->pivots, p->info, p->fit, commands);
+        memcpy2d(p, commands, p->combined, c * fit, fit, p->fit, 0, fit, fit, 1);
+    }
+    return status;
+}
+
 // One Stokes density, after Stokes<T>::apply of src/linux_cuda/rrq16_stokes.cu
 // and evaluate_stokes of rrq16_plan.cpp: the mid evaluation of the mask's
 // fields, then for the close pairs the Laplace fits and projections of the
 // density's components and of their combinations. values(3,m,pages) and
-// result(3,targets,pages) hold S, D and Sn in bit order. The projections run
+// result(3,targets,pages) hold S, D, Sn and Dn in bit order. The projections run
 // over all the pairs at once: CUDA bounds them by a window of pairs.
 static int encode_stokes(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> commands)
 {
@@ -1128,10 +1413,10 @@ static int encode_stokes(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> co
                         p->mid_plan, mask, p->mid_values, p->result, commands))))
         return fail("the mid evaluation refused its arguments");
     if (!m) return 0;
-    const bool S = mask & 1, D = mask & 2, Sn = mask & 4;
+    const bool S = mask & 1, D = mask & 2, Sn = mask & 4, Dn = mask & 8;
     // The three normal-weighted SLP fits also supply the traction.
     const bool share = S && Sn;
-    const size_t page_d = S, page_n = (size_t)S + D;
+    const size_t page_d = S, page_n = (size_t)S + D, page_dn = page_n + Sn;
     id<MTLBuffer> modes = S ? p->h : p->harmonics;
     id<MTLComputeCommandEncoder> pass;
     int status = 0;
@@ -1210,18 +1495,32 @@ static int encode_stokes(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> co
         } else if (traction_traces(p, p->sigma, p->df, p->ef, commands)) {
             return 1;
         }
-        // The Maue density: four vector right-hand sides and their fits.
-        pass = begin(commands, p->surface_rhs);
-        BIND(pass, p->frame, p->sx, p->normal, p->sigma, p->df[0], p->df[1], p->df[2], op == 4 ? p->dn[0] : p->df[0],
-             op == 4 ? p->dn[1] : p->df[1], op == 4 ? p->dn[2] : p->df[2], p->vector_rhs[0], p->vector_rhs[1],
-             p->vector_rhs[2], p->vector_rhs[3]);
-        run(pass, p, nodes, op, 0, 14, false);
-        for (size_t c = 0; c < 4 && !status; ++c) {
-            status = QA(vector_fit)(p->qa, p->patches, p->q, p->vector_rhs[c], p->lu, p->pivots, p->info, p->fit,
-                                    commands);
-            memcpy2d(p, commands, p->combined, c * fit, fit, p->fit, 0, fit, fit, 1);
-        }
+        status = maue_fits(p, op, p->sigma, p->df, op == 4 ? p->dn : p->df, commands);
         status = status || finish_close(p, op, op == 2 ? page_d : page_n, false, 0, commands);
+    }
+    if (Dn && !status) {
+        // D alone leaves these traces of the density in df and ef.
+        if ((Sn || !D) && component_traces(p, p->sigma, p->df, p->ef, commands)) return 1;
+        pass = begin(commands, p->dlpn_density);
+        BIND(pass, p->frame, p->normal, p->df[0], p->df[1], p->df[2], p->g, p->vector_rhs[0], p->vector_rhs[1],
+             p->vector_rhs[2]);
+        run(pass, p, nodes, 0, 0, 9, false);
+        for (int c = 0; c < 3 && !status; ++c) {
+            status = QA(vector_fit)(p->qa, p->patches, p->q, p->vector_rhs[c], p->lu, p->pivots, p->info, p->fit,
+                                    commands) ||
+                     QA(lap3dslpn_fused)(p->vector, p->local_tx, modes, p->fit, p->fields, p->linear, commands);
+            pass = begin(commands, p->contract_vector);
+            BIND(pass, p->offsets, p->is_self, p->fields, p->linear, p->omega, p->work, p->tnx, p->ids, nil);
+            bind_swaps(pass, p);
+            run(pass, p, m, 0, 0, 9, true);
+            pass = begin(commands, p->insert_component);
+            BIND(pass, p->work, p->tnx, p->ids);
+            [pass setBuffer:p->values offset:page_dn * bytes atIndex:3];
+            run(pass, p, m, c, 1, 4, false);
+        }
+        if (!status && component_traces(p, p->g, p->dg, p->eg, commands)) return 1;
+        status = status || maue_fits(p, 8, p->g, p->dg, p->dn, commands) ||
+                 finish_close(p, 8, page_dn, false, 0, commands);
     }
     if (status) return fail("a Stokes close stage refused its arguments");
     if (gather) {
@@ -1246,9 +1545,28 @@ static int encode_stokes(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> co
 // One density's passes on the density in the plan's sigma: the mid
 // evaluation, the fit, the fused translation and edge integrands and the
 // close sum, then with gather both sums onto the targets, the mid pairs first.
+// A Helmholtz density: the mid evaluation, then the close pairs' rows.
+static int encode_helmholtz(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> commands)
+{
+    if (p->mid && (lp16_metal_helmholtz_mid_r64(p->mid_plan, p->layer, p->wave, p->mid_sx, p->mid_snx, p->mid_sw,
+                                                p->mid_p, p->mid_tx, p->sigma, p->mid_q, p->mid_values, commands) ||
+                   (gather && lp16_metal_helmholtz_gather_r64(p->mid_plan, p->layer, p->mid_values, p->result,
+                                                              commands))))
+        return fail("the mid evaluation refused its arguments");
+    if (!p->close) return 0;
+    id<MTLComputeCommandEncoder> pass = begin(commands, p->contract);
+    BIND(pass, p->offsets, p->rows, p->sigma, p->values);
+    [pass dispatchThreadgroups:MTLSizeMake(p->patches, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(RRQ16_METAL_CLOSE, 1, 1)];
+    if (gather) gather_close(p, pass);
+    [pass endEncoding];
+    return 0;
+}
+
 static int encode(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> commands)
 {
     const bool fifth = p->layer == dlpn, gradient = p->layer == slpn || fifth;
+    if (p->helmholtz) return encode_helmholtz(p, gather, commands);
     if (p->layer == stokes) return encode_stokes(p, gather, commands);
     if (p->mid) {
         int status;
@@ -1352,18 +1670,7 @@ static int encode(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer> commands)
     }
     [pass dispatchThreadgroups:MTLSizeMake(p->patches, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(p->single ? RRQ16_METAL_CLOSE_R32 : RRQ16_METAL_CLOSE, 1, 1)];
-    if (gather) {
-        const struct {
-            unsigned targets;
-            int add;
-        } arguments = {(unsigned)p->targets, p->mid != 0};
-        [pass setComputePipelineState:p->gather];
-        id<MTLBuffer> lists[] = {p->start, p->pair, p->values, p->result};
-        for (int i = 0; i < 4; ++i) [pass setBuffer:lists[i] offset:0 atIndex:i];
-        [pass setBytes:&arguments length:sizeof arguments atIndex:4];
-        [pass dispatchThreadgroups:MTLSizeMake(((size_t)p->targets + 255) / 256, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
+    if (gather) gather_close(p, pass);
     [pass endEncoding];
     return 0;
 }

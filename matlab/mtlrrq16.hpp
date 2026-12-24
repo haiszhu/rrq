@@ -143,7 +143,7 @@ double make_plan(const mxArray* src, const mxArray* targ, const mxArray* rules, 
                                : (single ? rrq16_metal_create_local_r32 : rrq16_metal_create_local_r64);
     int status;
     if (mask) {
-        const double* tnx = (mask & RRQ16_STOKES_SLPN) ? array(targ,"tnx",{3,n}) : nullptr;
+        const double* tnx = (mask & (RRQ16_STOKES_SLPN | RRQ16_STOKES_DLPN)) ? array(targ,"tnx",{3,n}) : nullptr;
         e.rows = 3;
         e.cols = n * __builtin_popcount(mask);
         auto vr_stokes = single ? rrq16_metal_create_vr_stokes_r32 : rrq16_metal_create_vr_stokes_r64;
@@ -171,7 +171,7 @@ double rrq_create(const mxArray* src, const mxArray* targ, const mxArray* rules,
     try {
         if (single!=0 && single!=1) throw std::invalid_argument("Invalid precision");
         if (op!=0 && op!=1 && op!=2 && op!=3) throw std::invalid_argument("Invalid operator");
-        if (!(mask >= 0 && mask <= 7 && mask == std::floor(mask)) || (mask && op))
+        if (!(mask >= 0 && mask <= (single!=0 ? 7 : 15) && mask == std::floor(mask)) || (mask && op))
             throw std::invalid_argument("Invalid Stokes operator mask");
         return make_plan(src,targ,rules,single!=0,int(op),int(mask));
     } catch (const std::exception& e) {

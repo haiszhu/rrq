@@ -519,6 +519,149 @@ static inline Three<Pair> cross(Three<Triple> r, Three<Triple> d)
 // deriv_low those in the caller's axes; the other arguments are contract's.
 constant float near_real = 0x1p-22f, lowest = 0x1p-20f;
 
+// What project_swaps and the Stokes DLPn's edge term take at the root z of a
+// swapped edge, in the patch frame. p has the cardinals at z with their common
+// scale included, and dy. r and rp are r(z) over Im z and the derivative of r
+// at z, dp that of the tangent and slopes those of the cardinals, whose sum is
+// zero: anchor is the largest cardinal's node. For numerators N3 = y^2 A and
+// N5 = y^3 B with N5' = y^2 C, y = Im z, the remainders are Im(y moment A) and
+// three times the fifth power's Im(value5 B + slope5 C), the 3 included.
+//
+// The moments take the powers of 1/R at the nodes, as project_swaps states
+// them. With ratio they take those of 1/|t - z| instead, and the numerators the
+// powers of H = R^2/|t - z|^2 at z, interpolated on its own with its
+// derivative, as lp16_sto3ddlpn_closepanel_r64 does: H is far smoother along a
+// curved edge than H^(-5/2).
+struct Fifth {
+    Projection p;
+    Complex slopes[largest_order], r[3], rp[3], dp[3], moment, value5, slope5;
+    Pair y;
+    uint anchor;
+    bool flat;
+};
+
+// 1/sqrt(a) for a with a positive real part of ordinary size: a float's root
+// and one Newton step.
+static inline Complex inverse_root(Complex a)
+{
+    const float size = sqrt(a.x.h * a.x.h + a.y.h * a.y.h), x = sqrt(0.5f * (size + a.x.h)), y = 0.5f * a.y.h / x;
+    const Complex first = Complex{Pair{x / size, 0}, Pair{-y / size, 0}}, square = a * (first * first);
+    return 0.5f * (first * Complex{Pair{3, 0} - square.x, -square.y});
+}
+
+static Fifth fifth_projection(bool ratio, int order, uint patch, uint j, uint e, float4 q, const device float2 *w1,
+                              const device float2 *w3, const device float2 *w5, const device float2 *local_deriv,
+                              const device float2 *frame, const device float2 *line, const device float2 *sx,
+                              const device float *sx_low, const device float2 *coeff, const device float *coeff_low,
+                              const device float2 *tx, const device float *tx_low, constant Arguments &arguments)
+{
+    const uint rows = uint(3 * order), n = uint(order), h = rows * j + e * n, row = (3 * patch + e) * 3,
+               node = 3 * (rows * patch + e * n);
+    const Complex none = Complex{Pair{0, 0}, Pair{0, 0}};
+    const Pair alpha = load(frame + 12);
+    const float beyond = (fabs(q.x) - 1) + (q.x > 0 ? q.y : -q.y);
+    const Complex z = Complex{Pair{q.x, q.y}, fabs(q.z) < lowest * beyond ? Pair{copysign(lowest * beyond, q.z), 0}
+                                                                         : Pair{q.z, q.w}};
+    Fifth f;
+    f.flat = beyond > 0 && fabs(q.z) < near_real;
+    f.y = z.y;
+    f.p = swap_projection(order, patch, j, e, z, w1, w3, local_deriv, frame, line, sx, sx_low, coeff, coeff_low, tx,
+                          tx_low, arguments);
+    thread Projection &p = f.p;
+    Triple t[3];
+    for (uint c = 0; c < 3; ++c) t[c] = wide(load(tx + 3 * j + c), tx_low[3 * j + c]);
+    // The fifth power's two moments, the cardinals at z and the sum of
+    // cardinal/(z - t).
+    Complex m5 = none, m35 = none, slope = none;
+    Pair H[largest_order];
+    f.anchor = 0;
+    float largest = 0, nearest = INFINITY;
+    for (uint k = 0; k < n; ++k) {
+        float size = 0;
+        for (uint c = 0; c < 3; ++c)
+            size = max(size, fabs(narrow(wide(load(sx + n * (row + c) + k), sx_low[n * (row + c) + k]) - t[c]).h));
+        nearest = min(nearest, ratio ? max(fabs(z.x.h - arguments.gl[k].x), fabs(z.y.h)) : size);
+    }
+    const float sc = scale_of(nearest);
+    for (uint k = 0; k < n; ++k) {
+        Triple b[3];
+        for (uint c = 0; c < 3; ++c) {
+            const uint i = n * (row + c) + k;
+            b[c] = wide(load(sx + i), sx_low[i]) - t[c];
+        }
+        const Three<Triple> wide_r = turned(frame, b[0], b[1], b[2]);
+        const Pair r[3] = {narrow(wide_r.x), narrow(wide_r.y), narrow(wide_r.z)},
+                   inv = reciprocal(root(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])), first = load(w1 + h + k);
+        const Pair v = narrow(wide(z.x, 0) - Triple{arguments.gl[k].x, arguments.gl[k].y, arguments.gl_low[k]});
+        const Pair sv = sc * v, sy = sc * z.y,
+                   near = ratio ? reciprocal(root(sv * sv + sy * sy)) : (1 / sc) * inv;
+        if (ratio) {
+            const Pair part = near * reciprocal((1 / sc) * inv);
+            H[k] = part * part;
+        }
+        const Pair five = ((((load(w5 + h + k) - first) * near) * near) * near) * near * near,
+                   third = ((((load(w3 + h + k) - first) * near) * near) * near) * ((sv * near) * (sv * near) +
+                                                                                    (sy * near) * (sy * near));
+        m5 = m5 + Complex{-(sv * five), sy * five};
+        m35 = m35 + Complex{-(sv * third), sy * third};
+        p.cardinal[k] = p.cardinal[k] * p.scale;
+        slope = slope + p.cardinal[k] * reciprocal(Complex{v, z.y});
+        const float size = max(fabs(p.cardinal[k].x.h), fabs(p.cardinal[k].y.h));
+        if (size > largest) {
+            largest = size;
+            f.anchor = k;
+        }
+    }
+    // The derivatives of the cardinals, of r and of d at z. They sum
+    // to zero: the anchor's, the largest, is less the others', and
+    // the samples are taken less the anchor's.
+    Complex u[3] = {none, none, none}, last = none;
+    for (uint c = 0; c < 3; ++c) f.dp[c] = none;
+    for (uint k = 0; k < n; ++k) {
+        if (k == f.anchor) continue;
+        const Pair v = narrow(wide(z.x, 0) - Triple{arguments.gl[k].x, arguments.gl[k].y, arguments.gl_low[k]});
+        const Complex s = p.cardinal[k] * (slope - reciprocal(Complex{v, z.y}));
+        f.slopes[k] = s;
+        last = last - s;
+        for (uint c = 0; c < 3; ++c) {
+            const uint i = n * (row + c);
+            u[c] = u[c] + (load(line + i + k) - load(line + i + f.anchor)) * s;
+            f.dp[c] = f.dp[c] + (load(local_deriv + node + 3 * k + c) - load(local_deriv + node + 3 * f.anchor + c)) * s;
+        }
+    }
+    f.slopes[f.anchor] = last;
+    for (uint c = 0; c < 3; ++c) u[c].x = u[c].x + load(coeff + 16 * (row + c) + 1);
+    for (uint c = 0; c < 3; ++c)
+        f.rp[c] = alpha * (load(frame + c) * u[0] + load(frame + 3 + c) * u[1] + load(frame + 6 + c) * u[2]);
+    if (f.flat) {
+        for (uint c = 0; c < 3; ++c) {
+            p.r[c].y = z.y * f.rp[c].x;
+            p.dy[c].y = z.y * f.dp[c].x;
+        }
+        for (uint k = 0; k < n; ++k) p.cardinal[k].y = z.y * f.slopes[k].x;
+    }
+    const Pair inv = reciprocal(z.y);
+    for (uint c = 0; c < 3; ++c) f.r[c] = inv * p.r[c];
+    // The moments with the powers of Im z that r and b leave, and sc^2,
+    // which the scaled lengths leave.
+    const Pair sy = sc * z.y, back = Pair{3 * sc * sc, 0};
+    f.moment = z.y * p.moment;
+    f.value5 = back * Complex{sy * (sy * m5.x) + 0.5f * m35.x, sy * (sy * m5.y)};
+    f.slope5 = back * Complex{0.5f * m35.y, -(0.5f * m35.x)};
+    if (ratio) {
+        Complex hz = none, hp = none;
+        for (uint k = 0; k < n; ++k) {
+            hz = hz + H[k] * p.cardinal[k];
+            hp = hp + (H[k] - H[f.anchor]) * f.slopes[k];
+        }
+        const Complex one = inverse_root(hz), square = one * one, third = one * square, fifth = third * square;
+        f.moment = Pair{sc * sc, 0} * (m35 * third);
+        f.value5 = fifth * (f.value5 - 2.5f * (z.y * (hp * square * f.slope5)));
+        f.slope5 = fifth * f.slope5;
+    }
+    return f;
+}
+
 static void project_swaps(int order, const device int *offsets, const device int *slot, const device float4 *roots,
                           const device float2 *w1, const device float2 *w3, const device float2 *w5,
                           const device float2 *local_deriv, const device float2 *deriv, const device float *deriv_low,
@@ -531,35 +674,20 @@ static void project_swaps(int order, const device int *offsets, const device int
     const Pair zero = Pair{0, 0};
     const Complex none = Complex{zero, zero};
     const device float2 *frame = frames + 13 * patch;
-    const Pair alpha = load(frame + 12);
     for (uint j = uint(offsets[patch]) + lane; j < end; j += THREADS)
         for (uint e = 0; e < 3; ++e) {
             const int id = slot[3 * j + e];
             if (id < 0) continue;
             device float2 *T = cubic + 3 * n * uint(id), *D = jacobian + (9 * n + 12) * uint(id);
             const uint h = rows * j + e * n, row = (3 * patch + e) * 3, node = 3 * (rows * patch + e * n);
-            const float4 q = roots[3 * j + e];
-            const float beyond = (fabs(q.x) - 1) + (q.x > 0 ? q.y : -q.y);
-            const bool flat = beyond > 0 && fabs(q.z) < near_real;
-            const Complex z = Complex{Pair{q.x, q.y}, fabs(q.z) < lowest * beyond ? Pair{copysign(lowest * beyond, q.z), 0}
-                                                                                 : Pair{q.z, q.w}};
-            Projection p = swap_projection(order, patch, j, e, z, w1, w3, local_deriv, frame, line, sx, sx_low, coeff,
-                                           coeff_low, tx, tx_low, arguments);
+            Fifth f = fifth_projection(false, order, patch, j, e, roots[3 * j + e], w1, w3, w5, local_deriv, frame, line, sx,
+                                       sx_low, coeff, coeff_low, tx, tx_low, arguments);
+            thread Projection &p = f.p;
+            const Pair y = f.y;
             Triple t[3];
             for (uint c = 0; c < 3; ++c) t[c] = wide(load(tx + 3 * j + c), tx_low[3 * j + c]);
-            // The nodes: their own terms, the fifth power's two moments, the
-            // cardinals at z and the sum of cardinal/(z - t).
+            // The nodes' own terms.
             Pair U[9] = {zero, zero, zero, zero, zero, zero, zero, zero, zero}, J[3] = {zero, zero, zero};
-            Complex m5 = none, m35 = none, slope = none;
-            uint anchor = 0;
-            float largest = 0, nearest = INFINITY;
-            for (uint k = 0; k < n; ++k) {
-                float size = 0;
-                for (uint c = 0; c < 3; ++c)
-                    size = max(size, fabs(narrow(wide(load(sx + n * (row + c) + k), sx_low[n * (row + c) + k]) - t[c]).h));
-                nearest = min(nearest, size);
-            }
-            const float sc = scale_of(nearest);
             for (uint k = 0; k < n; ++k) {
                 Triple b[3], g[3];
                 for (uint c = 0; c < 3; ++c) {
@@ -589,81 +717,32 @@ static void project_swaps(int order, const device int *offsets, const device int
                         U[3 * c + l] = U[3 * c + l] + base * (r[c] * d[l]);
                     }
                 }
-                const Pair v = narrow(wide(z.x, 0) - Triple{arguments.gl[k].x, arguments.gl[k].y, arguments.gl_low[k]});
-                const Pair near = (1 / sc) * inv, sv = sc * v, sy = sc * z.y;
-                const Pair five = ((((load(w5 + h + k) - first) * near) * near) * near) * near * near,
-                           third = ((((load(w3 + h + k) - first) * near) * near) * near) * ((sv * near) * (sv * near) +
-                                                                                            (sy * near) * (sy * near));
-                m5 = m5 + Complex{-(sv * five), sy * five};
-                m35 = m35 + Complex{-(sv * third), sy * third};
-                p.cardinal[k] = p.cardinal[k] * p.scale;
-                slope = slope + p.cardinal[k] * reciprocal(Complex{v, z.y});
-                const float size = max(fabs(p.cardinal[k].x.h), fabs(p.cardinal[k].y.h));
-                if (size > largest) {
-                    largest = size;
-                    anchor = k;
-                }
-            }
-            // The derivatives of the cardinals, of r and of d at z. They sum
-            // to zero: the anchor's, the largest, is less the others', and
-            // the samples are taken less the anchor's.
-            Complex slopes[largest_order], u[3] = {none, none, none}, dp[3] = {none, none, none}, last = none;
-            for (uint k = 0; k < n; ++k) {
-                if (k == anchor) continue;
-                const Pair v = narrow(wide(z.x, 0) - Triple{arguments.gl[k].x, arguments.gl[k].y, arguments.gl_low[k]});
-                const Complex s = p.cardinal[k] * (slope - reciprocal(Complex{v, z.y}));
-                slopes[k] = s;
-                last = last - s;
-                for (uint c = 0; c < 3; ++c) {
-                    const uint i = n * (row + c);
-                    u[c] = u[c] + (load(line + i + k) - load(line + i + anchor)) * s;
-                    dp[c] = dp[c] + (load(local_deriv + node + 3 * k + c) - load(local_deriv + node + 3 * anchor + c)) * s;
-                }
-            }
-            slopes[anchor] = last;
-            for (uint c = 0; c < 3; ++c) u[c].x = u[c].x + load(coeff + 16 * (row + c) + 1);
-            Complex rp[3], r[3], x[3], b[3], db[3];
-            for (uint c = 0; c < 3; ++c)
-                rp[c] = alpha * (load(frame + c) * u[0] + load(frame + 3 + c) * u[1] + load(frame + 6 + c) * u[2]);
-            if (flat) {
-                for (uint c = 0; c < 3; ++c) {
-                    p.r[c].y = z.y * rp[c].x;
-                    p.dy[c].y = z.y * dp[c].x;
-                }
-                for (uint k = 0; k < n; ++k) p.cardinal[k].y = z.y * slopes[k].x;
             }
             // r, b and b' over Im z, its square and itself.
-            const Pair inv = reciprocal(z.y);
-            for (uint c = 0; c < 3; ++c) r[c] = inv * p.r[c];
-            Complex rd = none, rdp = none, rrp = none, rr = none;
+            thread const Complex *r = f.r, *rp = f.rp, *dp = f.dp;
+            Complex x[3], b[3], db[3], rd = none, rdp = none, rrp = none, rr = none;
             for (uint c = 0; c < 3; ++c) {
                 const uint a = (c + 1) % 3, o = (c + 2) % 3;
                 x[c] = r[a] * p.dy[o] - r[o] * p.dy[a];
                 rd = rd + r[c] * p.dy[c];
-                rdp = rdp + rp[c] * p.dy[c] + z.y * (r[c] * dp[c]);
+                rdp = rdp + rp[c] * p.dy[c] + y * (r[c] * dp[c]);
                 rrp = rrp + r[c] * rp[c];
-                if (flat) rr = rr + r[c] * r[c];
+                if (f.flat) rr = rr + r[c] * r[c];
             }
             for (uint c = 0; c < 3; ++c) {
                 b[c] = r[c] * rd - rr * p.dy[c];
-                db[c] = rp[c] * rd + r[c] * rdp - 2.0f * (rrp * p.dy[c]) - z.y * (rr * dp[c]);
+                db[c] = rp[c] * rd + r[c] * rdp - 2.0f * (rrp * p.dy[c]) - y * (rr * dp[c]);
             }
-            // The moments with the powers of Im z that r and b leave, and sc^2,
-            // which the scaled lengths leave.
-            const Pair sy = sc * z.y, back = Pair{3 * sc * sc, 0};
-            const Complex moment = z.y * p.moment;
-            const Complex value5 = back * Complex{sy * (sy * m5.x) + 0.5f * m35.x, sy * (sy * m5.y)},
-                          slope5 = back * Complex{0.5f * m35.y, -(0.5f * m35.x)};
             Complex P[9], Q[9];
             for (uint c = 0; c < 3; ++c) {
-                p.proj[c] = z.y * (moment * b[c]);
-                J[c] = J[c] + (moment * x[c]).y;
+                p.proj[c] = y * (f.moment * b[c]);
+                J[c] = J[c] + (f.moment * x[c]).y;
                 for (uint l = 0; l < 3; ++l) {
                     Complex third = 2.0f * (r[c] * p.dy[l]) - p.dy[c] * r[l];
                     if (c == l) third = third - rd;
-                    P[3 * c + l] = moment * third + value5 * (r[c] * b[l]) + slope5 * (rp[c] * b[l] + r[c] * db[l]);
-                    Q[3 * c + l] = z.y * (slope5 * (r[c] * b[l]));
-                    U[3 * c + l] = U[3 * c + l] + (moment * (r[c] * p.dy[l])).y;
+                    P[3 * c + l] = f.moment * third + f.value5 * (r[c] * b[l]) + f.slope5 * (rp[c] * b[l] + r[c] * db[l]);
+                    Q[3 * c + l] = y * (f.slope5 * (r[c] * b[l]));
+                    U[3 * c + l] = U[3 * c + l] + (f.moment * (r[c] * p.dy[l])).y;
                 }
             }
             for (uint k = 0; k < n; ++k) {
@@ -672,7 +751,7 @@ static void project_swaps(int order, const device int *offsets, const device int
                     T[3 * k + c] = float2(value.h, value.l);
                 }
                 for (uint c = 0; c < 9; ++c) {
-                    const Pair value = load(D + 9 * k + c) + (p.cardinal[k] * P[c] + slopes[k] * Q[c]).y;
+                    const Pair value = load(D + 9 * k + c) + (p.cardinal[k] * P[c] + f.slopes[k] * Q[c]).y;
                     D[9 * k + c] = float2(value.h, value.l);
                 }
             }

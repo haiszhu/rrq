@@ -1,8 +1,7 @@
-! Apple Metal backend for the local scalar Laplace DLP, SLP, SLPn and DLPn and
-! the local Stokes layers. See rrq16_metal.h
-! for the column-major array extents and the orientation of sampled edges.
+! Apple Metal backend for the local scalar Laplace and Helmholtz DLP, SLP, SLPn
+! and DLPn and the local Stokes layers. See rrq16_metal.h for the column-major array extents and the orientation of sampled edges.
 module rrq16_metal
-  use iso_c_binding, only: c_int, c_float, c_double, c_ptr, c_null_ptr
+  use iso_c_binding, only: c_int, c_float, c_double, c_double_complex, c_ptr, c_null_ptr
   implicit none
   private
   public :: rrq16_geometry
@@ -17,13 +16,19 @@ module rrq16_metal
   public :: rrq16_metal_create_vr_dlpn_r64, rrq16_metal_create_vr_dlpn_r32
   public :: rrq16_metal_create_local_stokes_r64, rrq16_metal_create_local_stokes_r32
   public :: rrq16_metal_create_vr_stokes_r64, rrq16_metal_create_vr_stokes_r32
-  public :: RRQ16_STOKES_SLP, RRQ16_STOKES_DLP, RRQ16_STOKES_SLPN
+  public :: RRQ16_STOKES_SLP, RRQ16_STOKES_DLP, RRQ16_STOKES_SLPN, RRQ16_STOKES_DLPN
+  public :: rrq16_metal_create_local_helmholtz_r64, rrq16_metal_create_vr_helmholtz_r64
+  public :: RRQ16_HELMHOLTZ_DLP, RRQ16_HELMHOLTZ_SLP, RRQ16_HELMHOLTZ_SLPN, RRQ16_HELMHOLTZ_DLPN
   public :: rrq16_metal_create_r64, rrq16_metal_apply_r64, rrq16_metal_apply_pairs_r64
   public :: rrq16_metal_create_r32, rrq16_metal_apply_r32, rrq16_metal_apply_pairs_r32
   public :: rrq16_metal_destroy, rrq16_metal_last_error, rrq16_metal_fallback_edges
 
   ! The fields of a Stokes plan's mask.
-  integer(c_int), parameter :: RRQ16_STOKES_SLP=1, RRQ16_STOKES_DLP=2, RRQ16_STOKES_SLPN=4
+  integer(c_int), parameter :: RRQ16_STOKES_SLP=1, RRQ16_STOKES_DLP=2, RRQ16_STOKES_SLPN=4, &
+      RRQ16_STOKES_DLPN=8
+  ! The layer of a Helmholtz plan.
+  integer(c_int), parameter :: RRQ16_HELMHOLTZ_DLP=0, RRQ16_HELMHOLTZ_SLP=1, RRQ16_HELMHOLTZ_SLPN=2, &
+      RRQ16_HELMHOLTZ_DLPN=3
 
   ! Use c_loc on contiguous host arrays with TARGET. Keep them alive until
   ! create returns. All geometric data are real(c_double), for the FP32 plan
@@ -160,9 +165,9 @@ module rrq16_metal
       type(rrq16_metal_vr_sources), intent(in) :: a
       type(rrq16_metal_targets), intent(in) :: b
     end function
-    ! Stokes: tnx(3,N) the targets' unit normals, c_null_ptr without the
-    ! traction, and mask the sum of the fields. apply takes sigma(3,136,P)
-    ! and returns u(3,N,popcnt(mask)), S, D, Sn in bit order.
+    ! Stokes: tnx(3,N) the targets' unit normals, c_null_ptr without a
+    ! traction, and mask the sum of the fields, DLPN in _r64 only. apply takes
+    ! sigma(3,136,P) and returns u(3,N,popcnt(mask)), S, D, Sn, Dn in bit order.
     integer(c_int) function rrq16_metal_create_local_stokes_r64(plan,a,b,tnx,mask) bind(C)
       import
       type(c_ptr), intent(out) :: plan
@@ -194,6 +199,28 @@ module rrq16_metal
       type(rrq16_metal_targets), intent(in) :: b
       type(c_ptr), value :: tnx
       integer(c_int), value :: mask
+    end function
+    ! Helmholtz: k the wave number and layer one of the four above. koorn_v
+    ! holds the Koornwinder polynomials at the VR nodes, one a column, and
+    ! koorn_u its inverse. apply takes the complex sigma(136,P) and returns the
+    ! complex u(N) or u(3,N) as real arrays with a leading dimension of two.
+    integer(c_int) function rrq16_metal_create_local_helmholtz_r64(plan,a,b,layer,k,koorn_v,koorn_u) bind(C)
+      import
+      type(c_ptr), intent(out) :: plan
+      type(rrq16_metal_sources), intent(in) :: a
+      type(rrq16_metal_targets), intent(in) :: b
+      integer(c_int), value :: layer
+      complex(c_double_complex), intent(in) :: k
+      real(c_double), intent(in) :: koorn_v(136,136),koorn_u(136,136)
+    end function
+    integer(c_int) function rrq16_metal_create_vr_helmholtz_r64(plan,a,b,layer,k,koorn_v,koorn_u) bind(C)
+      import
+      type(c_ptr), intent(out) :: plan
+      type(rrq16_metal_vr_sources), intent(in) :: a
+      type(rrq16_metal_targets), intent(in) :: b
+      integer(c_int), value :: layer
+      complex(c_double_complex), intent(in) :: k
+      real(c_double), intent(in) :: koorn_v(136,136),koorn_u(136,136)
     end function
     integer(c_int) function rrq16_metal_create_r64(plan,geometry) bind(C)
       import

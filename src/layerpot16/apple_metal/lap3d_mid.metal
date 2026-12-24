@@ -1,8 +1,8 @@
-// Laplace DLP, SLP, SLPn and DLPn and Stokes SLP, DLP and SLP traction mid
-// evaluation on Apple GPUs: one threadgroup per source patch. They share the
-// interpolation and the target tiles; SLPn and DLPn, the target gradients of
-// the SLP and the DLP, keep three sums a target, and Stokes three for each of
-// the fields its mask asks for.
+// Laplace and Helmholtz DLP, SLP, SLPn and DLPn and Stokes SLP, DLP and their
+// tractions: mid evaluation on Apple GPUs, one threadgroup per source patch.
+// They share the interpolation and the target tiles; SLPn and DLPn, the
+// target gradients of the SLP and the DLP, keep three sums a target, and
+// Stokes three for each of the fields its mask asks for.
 // The layout follows src/linux_cuda/lap3d_mid.cu on the linux-cuda branch;
 // a threadgroup is CUDA's block and a SIMD-group its warp.
 //
@@ -20,7 +20,8 @@
 //   PATCHES  patches an interpolation threadgroup takes, sharing each matrix
 //            entry between them
 //   ROWS     rows of the rule each interpolation thread takes at a time
-// The Stokes direct kernels have their own STHREADS, SLANES, STARGETS and SGROUP32.
+// The Stokes direct kernels have their own STHREADS, SLANES, STARGETS and SGROUP32,
+// and the Helmholtz ones, in pairs only, HTHREADS64, HLANES64 and HTARGETS64.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -883,7 +884,7 @@ kernel void gather_slpn(const device int *offset [[buffer(0)]],
 // Stokes in pairs: stokes_term32's sums, in the global axes the pair frames
 // keep.
 struct Stokes {
-    Gradient v[3];
+    Gradient v[4];
 };
 
 // A staged source: position, weighted density and unit normal.
@@ -907,7 +908,9 @@ static inline Gradient add(Gradient partial, float w, float low, Pair g, Pair x,
 
 // The single layer's bracket f + k x and the factors 3 k (x.n) and -3 k (x.a),
 // k = (x.f)/r^2, are pairs; 1/(2r) and 1/r^3 multiply them as a float and its
-// correction, with 1/r^2 = u^2 (1 + h + h^2) up to h^3.
+// correction, with 1/r^2 = u^2 (1 + h + h^2) up to h^3. The double layer's
+// traction (8) is, over r^3 and with P = k (x.a), M = (x.a)(x.n)/r^2,
+//   2 (n.f) a + 3 (((x.n)(a.f - 10 P) + (a.n)(x.f))/r^2 x + P n + M f).
 template <int op>
 static inline Stokes stokes_term(Pair tx, Pair ty, Pair tz, Gradient a, StokesSource s, Stokes partial)
 {
@@ -920,13 +923,24 @@ static inline Stokes stokes_term(Pair tx, Pair ty, Pair tz, Gradient a, StokesSo
         partial.v[0] = Gradient{add(partial.v[0].x, w, low, s.fx + k * x), add(partial.v[0].y, w, low, s.fy + k * y),
                                 add(partial.v[0].z, w, low, s.fz + k * z)};
     }
-    if (op & 6) {
+    if (op & 14) {
         const Pair u3 = prod(r.u2.h, r.u);
         const float cube = fma(u3.h, r.h * (1.5f + 1.875f * r.h), fma(r.u2.l, r.u, u3.l)); // r2^(-3/2) = u3.h + cube
         if (op & 2)
             partial.v[1] = add(partial.v[1], u3.h, cube, Pair{3.0f, 0.0f} * (k * dot(x, y, z, s.nx, s.ny, s.nz)), x, y, z);
         if (op & 4)
             partial.v[2] = add(partial.v[2], u3.h, cube, Pair{-3.0f, 0.0f} * (k * dot(x, y, z, a.x, a.y, a.z)), x, y, z);
+        if (op & 8) {
+            const Pair three = Pair{3.0f, 0.0f}, xa = dot(x, y, z, a.x, a.y, a.z), xn = dot(x, y, z, s.nx, s.ny, s.nz),
+                       p = k * xa, m = (three * square) * (xa * xn),
+                       af = dot(a.x, a.y, a.z, s.fx, s.fy, s.fz), an = dot(a.x, a.y, a.z, s.nx, s.ny, s.nz),
+                       radial = three * ((xn * (af - Pair{10.0f, 0.0f} * p)) * square + an * k),
+                       normal = Pair{2.0f, 0.0f} * dot(s.nx, s.ny, s.nz, s.fx, s.fy, s.fz), p3 = three * p;
+            partial.v[3] =
+                Gradient{add(partial.v[3].x, u3.h, cube, normal * a.x + radial * x + p3 * s.nx + m * s.fx),
+                         add(partial.v[3].y, u3.h, cube, normal * a.y + radial * y + p3 * s.ny + m * s.fy),
+                         add(partial.v[3].z, u3.h, cube, normal * a.z + radial * z + p3 * s.nz + m * s.fz)};
+        }
     }
     return partial;
 }
@@ -966,7 +980,7 @@ static inline void stokes_pass(const device Region *regions, const device Pair *
                 t[j][1] = tx[3 * id + 1];
                 t[j][2] = tx[3 * id + 2];
                 a[j] = Gradient{};
-                if (op & 4) {
+                if (op & 12) {
                     const uint normal = 3 * uint(ids[id]);
                     a[j] = Gradient{tnx[normal], tnx[normal + 1], tnx[normal + 2]};
                 }
@@ -984,7 +998,7 @@ static inline void stokes_pass(const device Region *regions, const device Pair *
                 s.fy = node < n ? q[id + 1] : Pair{0, 0};
                 s.fz = node < n ? q[id + 2] : Pair{0, 0};
                 s.nx = s.ny = s.nz = Pair{0, 0};
-                if (op & 2) {
+                if (op & 10) {
                     s.nx = snx[id];
                     s.ny = snx[id + 1];
                     s.nz = snx[id + 2];
@@ -999,13 +1013,13 @@ static inline void stokes_pass(const device Region *regions, const device Pair *
                 }
                 // add leaves the low parts of the sums to grow.
                 for (uint j = 0; j < STARGETS64; ++j)
-                    for (uint c = 0; c < 3; ++c)
+                    for (uint c = 0; c < 4; ++c)
                         if (op >> c & 1) total[j].v[c] = tidy(total[j].v[c]);
             }
             if (k >= m) continue;
             for (uint j = 0; j < STARGETS64; ++j) {
                 uint place = 3 * (uint(r.target) + k + j);
-                for (uint c = 0; c < 3; ++c) {
+                for (uint c = 0; c < 4; ++c) {
                     if (!(op >> c & 1)) continue;
                     const Gradient all = Gradient{stokes_team(total[j].v[c].x), stokes_team(total[j].v[c].y),
                                                   stokes_team(total[j].v[c].z)};
@@ -1044,3 +1058,279 @@ STOKES(4)
 STOKES(5)
 STOKES(6)
 STOKES(7)
+STOKES(8)
+STOKES(9)
+STOKES(10)
+STOKES(11)
+STOKES(12)
+STOKES(13)
+STOKES(14)
+STOKES(15)
+
+// Helmholtz in pairs: the direct sums of e^(ikr)/(4 pi r), complex k, for the
+// four layers. The density's real and imaginary parts are interpolated as two
+// components, q(2,rows), and every sum is complex.
+kernel void interpolate_helmholtz(const device Region *regions [[buffer(0)]],
+                                  const device uint *base [[buffer(1)]],
+                                  const device Pair *p [[buffer(2)]],
+                                  const device Pair *sw [[buffer(3)]],
+                                  const device Pair *sigma [[buffer(4)]],
+                                  device Pair *q [[buffer(5)]],
+                                  uint3 group [[threadgroup_position_in_grid]],
+                                  uint self [[thread_index_in_threadgroup]],
+                                  uint3 size [[threads_per_threadgroup]])
+{
+    threadgroup Pair density[vr * PATCHES64];
+    interpolate_pass<2>(regions, base, p, sw, sigma, q, density, group, self, size);
+}
+
+// c + x y for a coefficient c no smaller than the product: a step of a
+// Taylor series in Horner's form, its low part left unnormalised.
+static inline Pair horner(float h, float l, Pair x, Pair y)
+{
+    const Pair p = prod(x.h, y.h);
+    const float s = h + p.h;
+    return Pair{s, (p.h - (s - h)) + (l + (p.l + fma(x.h, y.l, x.l * y.h)))};
+}
+
+// The sine and cosine of x: x less the nearest multiple of pi/2, in three
+// floats, and Taylor series on [-pi/4, pi/4], in floats from the terms that
+// are under 2^-24 of the sum. |x| stays under 2^20 or so.
+static inline void sine_cosine(Pair x, thread Pair &s, thread Pair &c)
+{
+    const float n = rint(x.h * 0x1.45f306p-1f);
+    const Pair a = prod(n, 0x1.921fb6p+0f), b = prod(n, -0x1.777a5cp-25f);
+    const Pair d = sum(x.h, -a.h), e = sum(x.l, -a.l), f = sum(e.h, -b.h), g = sum(d.h, f.h);
+    const Pair t = norm(g.h, g.l + (((d.l + e.l) + f.l) - (b.l + n * -0x1.ee59dap-50f)));
+    const Pair y = t * t;
+    const float u = y.h;
+    Pair p = horner(0x1.71de3ap-19f, 0x1.55b1ccp-45f, y,
+                  Pair{fma(u, fma(u, -0x1.ae7f3ep-41f, 0x1.612462p-33f), -0x1.ae6456p-26f), 0});
+    p = horner(-0x1.a01a02p-13f, 0x1.7f97fap-39f, y, p);
+    p = horner(0x1.111112p-7f, -0x1.dddddep-32f, y, p);
+    p = horner(-0x1.555556p-3f, 0x1.555556p-28f, y, p);
+    const Pair sine = t + t * (y * p);
+    p = horner(0x1.a01a02p-16f, -0x1.7f97fap-42f, y,
+             Pair{fma(u, fma(u, fma(u, 0x1.ae7f3ep-45f, -0x1.93974ap-37f), 0x1.1eed8ep-29f), -0x1.27e4fcp-22f), 0});
+    p = horner(-0x1.6c16c2p-10f, 0x1.27d27ep-35f, y, p);
+    p = horner(0x1.555556p-5f, -0x1.555556p-30f, y, p);
+    p = horner(-0x1.000000p-1f, 0, y, p);
+    p = horner(1, 0, y, p);
+    const Pair cosine = norm(p.h, p.l);
+    const int quarter = int(n) & 3;
+    s = quarter & 1 ? cosine : sine;
+    c = quarter & 1 ? sine : cosine;
+    if (quarter & 2) s = Pair{-s.h, -s.l};
+    if ((quarter + 1) & 2) c = Pair{-c.h, -c.l};
+}
+
+// e^x: x less the nearest multiple of ln 2 in three floats, and Taylor.
+static inline Pair exponential(Pair x)
+{
+    const float n = rint(x.h * 0x1.715476p+0f);
+    const Pair a = prod(n, 0x1.62e430p-1f), b = prod(n, -0x1.05c610p-29f);
+    const Pair d = sum(x.h, -a.h), e = sum(x.l, -a.l), f = sum(e.h, -b.h), g = sum(d.h, f.h);
+    const Pair t = norm(g.h, g.l + (((d.l + e.l) + f.l) - (b.l + n * -0x1.950d88p-54f)));
+    const float u = t.h;
+    Pair p = Pair{fma(u, fma(u, fma(u, fma(u, fma(u, 0x1.1eed8ep-29f, 0x1.ae6456p-26f), 0x1.27e4fcp-22f),
+                                    0x1.71de3ap-19f), 0x1.a01a02p-16f), 0x1.a01a02p-13f), 0};
+    p = horner(0x1.6c16c2p-10f, -0x1.27d27ep-35f, t, p);
+    p = horner(0x1.111112p-7f, -0x1.dddddep-32f, t, p);
+    p = horner(0x1.555556p-5f, -0x1.555556p-30f, t, p);
+    p = horner(0x1.555556p-3f, -0x1.555556p-28f, t, p);
+    p = horner(0.5f, 0, t, p);
+    p = horner(1, 0, t, p);
+    p = horner(1, 0, t, p);
+    return Pair{ldexp(p.h, int(n)), ldexp(p.l, int(n))};
+}
+
+// k = re + i im.
+struct Wave {
+    Pair re, im;
+};
+
+// A staged source: position, unit normal and complex weighted density.
+struct WaveSource {
+    Pair x, y, z, nx, ny, nz, re, im;
+};
+
+// A value's real and imaginary parts, one component or a gradient's three.
+template <int parts>
+struct WaveSum {
+    Pair re[parts], im[parts];
+};
+
+// partial + a x, the error gathered in the low part.
+static inline Pair gathered(Pair partial, Pair a, Pair x)
+{
+    const Pair p = prod(a.h, x.h), t = sum(partial.h, p.h);
+    return Pair{t.h, partial.l + (t.l + (p.l + fma(a.h, x.l, a.l * x.h)))};
+}
+
+enum { wave_dlp, wave_slp, wave_slpn, wave_dlpn };
+
+// One source's term, with d the target less the source, n the source's unit
+// normal, z = kr and Q = e^(iz) q:
+//   SLP   Q/r                    DLP   (d.n) (1 - iz) Q/r^3
+//   SLPn  -d (1 - iz) Q/r^3      DLPn  (n + d (d.n) (z^2 + 3iz - 3)/(r^2 (1 - iz))) (1 - iz) Q/r^3,
+// the last formed without the division by 1 - iz.
+template <int layer, int parts>
+static inline WaveSum<parts> wave_term(Wave k, Pair tx, Pair ty, Pair tz, WaveSource s, WaveSum<parts> partial)
+{
+    const Pair d[3] = {tx - s.x, ty - s.y, tz - s.z}, one = Pair{1, 0};
+    const Pair r2 = dot(d[0], d[1], d[2], d[0], d[1], d[2]);
+    const float u = fast::rsqrt(r2.h);
+    const Pair u2 = prod(u, u), w = prod(r2.h, u2.h);
+    const float h = (1.0f - w.h) - (w.l + fma(r2.h, u2.l, r2.l * u2.h));
+    const Pair inv = norm(u, u * (h * (0.5f + 0.375f * h))), r = r2 * inv;
+    // z = a + ib and Q = e^(-b) (cos a + i sin a) q.
+    const Pair a = k.re * r;
+    Pair sine, cosine, b = Pair{0, 0};
+    sine_cosine(a, sine, cosine);
+    Pair re = cosine * s.re - sine * s.im, im = cosine * s.im + sine * s.re;
+    if (k.im.h != 0) {
+        b = k.im * r;
+        const Pair decay = exponential(Pair{-b.h, -b.l});
+        re = decay * re;
+        im = decay * im;
+    }
+    if (layer == wave_slp) {
+        partial.re[0] = gathered(partial.re[0], inv, re);
+        partial.im[0] = gathered(partial.im[0], inv, im);
+        return partial;
+    }
+    const Pair inv2 = inv * inv, inv3 = inv2 * inv, grown = one + b;
+    const Pair x = inv3 * (grown * re + a * im), y = inv3 * (grown * im - a * re); // (1 - iz) Q/r^3
+    if (layer == wave_slpn) {
+        for (int c = 0; c < parts; ++c) {
+            const Pair e = Pair{-d[c].h, -d[c].l};
+            partial.re[c] = gathered(partial.re[c], e, x);
+            partial.im[c] = gathered(partial.im[c], e, y);
+        }
+        return partial;
+    }
+    const Pair dn = dot(d[0], d[1], d[2], s.nx, s.ny, s.nz);
+    if (layer == wave_dlp) {
+        partial.re[0] = gathered(partial.re[0], dn, x);
+        partial.im[0] = gathered(partial.im[0], dn, y);
+        return partial;
+    }
+    const Pair three = Pair{3, 0}, zr = a * a - b * b - three * grown, zi = a * (Pair{2, 0} * b + three),
+               m = dn * (inv3 * inv2), p = m * (zr * re - zi * im), q = m * (zr * im + zi * re), n[3] = {s.nx, s.ny, s.nz};
+    for (int c = 0; c < parts; ++c) {
+        partial.re[c] = gathered(gathered(partial.re[c], n[c], x), d[c], p);
+        partial.im[c] = gathered(gathered(partial.im[c], n[c], y), d[c], q);
+    }
+    return partial;
+}
+
+// stokes_pass's layout with a complex density q(2,rows) and complex values,
+// values(2,parts,pairs): one or three components of real and imaginary parts.
+template <int layer, int parts>
+static inline void wave_pass(const device Region *regions, const device Pair *sx, const device Pair *snx,
+                             const device Pair *tx, const device Pair *q, device Pair *values, Wave k,
+                             threadgroup WaveSource *tile_source, uint patch, uint self)
+{
+    const bool normals = layer == wave_dlp || layer == wave_dlpn;
+    const uint lane = self % HLANES64, team = self / HLANES64;
+    uint tile = 0;
+    for (uint level = 0; level < levels; ++level) {
+        const Region r = regions[levels * patch + level];
+        const uint n = uint(r.nodes), m = uint(r.count);
+        for (uint first = 0; first < m; first += (HTHREADS64 / HLANES64) * HTARGETS64) {
+            const uint at = first + team * HTARGETS64;
+            Pair t[HTARGETS64][3];
+            WaveSum<parts> total[HTARGETS64];
+            for (uint j = 0; j < HTARGETS64; ++j) {
+                const uint id = 3 * (uint(r.target) + min(m - 1, at + j));
+                for (uint c = 0; c < 3; ++c) t[j][c] = tx[id + c];
+                for (uint c = 0; c < parts; ++c) total[j].re[c] = total[j].im[c] = Pair{0, 0};
+            }
+            for (uint offset = 0; offset < n; offset += HTHREADS64) {
+                tile ^= HTHREADS64;
+                const uint node = offset + self, id = uint(r.source) + min(n - 1, node);
+                WaveSource s;
+                s.x = sx[3 * id];
+                s.y = sx[3 * id + 1];
+                s.z = sx[3 * id + 2];
+                s.nx = s.ny = s.nz = Pair{0, 0};
+                if (normals) {
+                    s.nx = snx[3 * id];
+                    s.ny = snx[3 * id + 1];
+                    s.nz = snx[3 * id + 2];
+                }
+                s.re = node < n ? q[2 * id] : Pair{0, 0};
+                s.im = node < n ? q[2 * id + 1] : Pair{0, 0};
+                tile_source[tile + self] = s;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (at >= m) continue;
+                for (uint i = lane; i < HTHREADS64; i += HLANES64) {
+                    const WaveSource v = tile_source[tile + i];
+                    for (uint j = 0; j < HTARGETS64; ++j)
+                        total[j] = wave_term<layer, parts>(k, t[j][0], t[j][1], t[j][2], v, total[j]);
+                }
+                // The terms leave the low parts of the sums to grow.
+                for (uint j = 0; j < HTARGETS64; ++j)
+                    for (uint c = 0; c < parts; ++c) {
+                        total[j].re[c] = tidy(total[j].re[c]);
+                        total[j].im[c] = tidy(total[j].im[c]);
+                    }
+            }
+            if (at >= m) continue;
+            for (uint j = 0; j < HTARGETS64; ++j)
+                for (uint c = 0; c < parts; ++c) {
+                    Pair re = total[j].re[c], im = total[j].im[c];
+                    for (uint d = HLANES64 / 2; d; d /= 2) {
+                        Pair other;
+                        other.h = simd_shuffle_and_fill_down(re.h, 0.0f, ushort(d), ushort(HLANES64));
+                        other.l = simd_shuffle_and_fill_down(re.l, 0.0f, ushort(d), ushort(HLANES64));
+                        re = re + other;
+                        other.h = simd_shuffle_and_fill_down(im.h, 0.0f, ushort(d), ushort(HLANES64));
+                        other.l = simd_shuffle_and_fill_down(im.l, 0.0f, ushort(d), ushort(HLANES64));
+                        im = im + other;
+                    }
+                    if (lane || at + j >= m) continue;
+                    device Pair *out = values + 2 * (parts * (uint(r.target) + at + j) + c);
+                    out[0] = re;
+                    out[1] = im;
+                }
+        }
+    }
+}
+
+#define HELMHOLTZ(layer, parts)                                                                                     \
+    kernel void helmholtz_##layer(const device Region *regions [[buffer(0)]],                                       \
+                                  const device Pair *sx [[buffer(1)]],                                              \
+                                  const device Pair *snx [[buffer(2)]],                                             \
+                                  const device Pair *tx [[buffer(3)]],                                              \
+                                  const device Pair *q [[buffer(4)]],                                               \
+                                  device Pair *values [[buffer(5)]],                                                \
+                                  constant Wave &k [[buffer(6)]],                                                   \
+                                  uint3 group [[threadgroup_position_in_grid]],                                     \
+                                  uint self [[thread_index_in_threadgroup]])                                        \
+    {                                                                                                               \
+        threadgroup WaveSource tile_source[2 * HTHREADS64];                                                         \
+        wave_pass<wave_##layer, parts>(regions, sx, snx, tx, q, values, k, tile_source, group.x, self);             \
+    }
+HELMHOLTZ(dlp, 1)
+HELMHOLTZ(slp, 1)
+HELMHOLTZ(slpn, 3)
+HELMHOLTZ(dlpn, 3)
+
+kernel void gather_helmholtz(const device int *offset [[buffer(0)]],
+                             const device int *pair [[buffer(1)]],
+                             const device Pair *values [[buffer(2)]],
+                             device Pair *result [[buffer(3)]],
+                             uint i [[thread_position_in_grid]])
+{
+    gather_values<2>(offset, pair, values, result, i);
+}
+
+kernel void gather_helmholtz_gradient(const device int *offset [[buffer(0)]],
+                                      const device int *pair [[buffer(1)]],
+                                      const device Pair *values [[buffer(2)]],
+                                      device Pair *result [[buffer(3)]],
+                                      uint i [[thread_position_in_grid]])
+{
+    gather_values<6>(offset, pair, values, result, i);
+}

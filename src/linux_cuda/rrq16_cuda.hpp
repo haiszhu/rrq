@@ -75,14 +75,18 @@ template<class T> struct PairBatch {
 
 enum class Operator { dlp, slp, slpn, dlpn, stokes };
 enum class Output { gathered, pairs_only };
+// Wavenumber (real,imaginary) and the host tables of detail::Helmholtz::setup.
+struct Helmholtz { const double *zk,*values,*coefficients; };
 
 template<class T> class Plan {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
     explicit Plan(const Packed<T>&, Operator op=Operator::dlp);
+    // helmholtz selects that layer of op, in FP64 with gathered output. Then
+    // densities and potentials are (real,imaginary) pairs.
     Plan(pg16::Geometry<T>&&, const rrq16_geometry& rules, Output output=Output::gathered,
-         Operator op=Operator::dlp, int mask=0, const double *tnx=nullptr);
+         Operator op=Operator::dlp, int mask=0, const double *tnx=nullptr, const Helmholtz *helmholtz=nullptr);
     ~Plan();
     Plan(const Plan&) = delete;
     Plan& operator=(const Plan&) = delete;
@@ -95,5 +99,6 @@ public:
 };
 
 template<class T,class Sources> std::unique_ptr<Plan<T>> local_plan(
-    const Sources*,const rrq16_cuda_targets*,Operator op=Operator::dlp, int mask=0, const double *tnx=nullptr);
+    const Sources*,const rrq16_cuda_targets*,Operator op=Operator::dlp, int mask=0, const double *tnx=nullptr,
+    const Helmholtz *helmholtz=nullptr);
 }

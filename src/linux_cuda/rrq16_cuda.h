@@ -154,8 +154,21 @@ int rrq16_cuda_create_local_stokes_r64(rrq16_cuda_plan **out, const rrq16_cuda_s
 int rrq16_cuda_create_local_stokes_r32(rrq16_cuda_plan **out, const rrq16_cuda_sources *a,
     const rrq16_cuda_targets *b, const double *tnx, int mask);
 
+/* One Helmholtz layer in FP64, with kernel exp(ikr)/(4 pi r) and any finite
+   complex zk=(real,imaginary). Densities and potentials are (real,imaginary)
+   pairs: sigma(2,136,P), and u(2,N) for DLP and SLP or u(2,3,N) for the global
+   gradients SLPn and DLPn. The plan stores the Laplace weights of the 136 nodes
+   for each close pair, 1.1 kB for DLP and SLP, 3.3 kB for SLPn and 4.4 kB for
+   DLPn. They hold for all densities, so later applies skip the fit. Setup reads
+   two HOST tables: values(136,136) of a polynomial basis at the nodes, one
+   polynomial per column, and coefficients(136,136), its inverse. */
+enum { RRQ16_HELMHOLTZ_DLP=1, RRQ16_HELMHOLTZ_SLP, RRQ16_HELMHOLTZ_SLPN, RRQ16_HELMHOLTZ_DLPN };
+int rrq16_cuda_create_vr_helmholtz_r64(rrq16_cuda_plan **out, const rrq16_cuda_vr_sources *a,
+    const rrq16_cuda_targets *b, int layer, const double *zk,
+    const double *values, const double *coefficients);
+
 /* Synchronous host apply. For Laplace pass sigma(136,P) and u(N) for
-   DLP/SLP or u(3,N) for SLPn/DLPn. For Stokes use the shapes above. */
+   DLP/SLP or u(3,N) for SLPn/DLPn. For Stokes and Helmholtz use the shapes above. */
 int rrq16_cuda_apply_r64(rrq16_cuda_plan *plan, const double *sigma, double *u);
 /* Only for Stokes plans including Dn. Subtract sigma_x(3,N) in Dn alone.
    Use the same shift for any separate far contribution. The device variant

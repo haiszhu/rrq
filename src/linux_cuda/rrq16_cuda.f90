@@ -1,7 +1,7 @@
 ! Linux CUDA backend for local Laplace and Stokes layers. See rrq16_cuda.h
 ! for the column-major array extents and the orientation of sampled edges.
 module rrq16_cuda
-  use iso_c_binding, only: c_int, c_double, c_float, c_ptr, c_null_ptr
+  use iso_c_binding, only: c_int, c_double, c_double_complex, c_float, c_ptr, c_null_ptr
   implicit none
   private
   public :: rrq16_cuda_create_vr_stokes_r64
@@ -9,6 +9,8 @@ module rrq16_cuda
   public :: rrq16_cuda_create_local_stokes_r64
   public :: rrq16_cuda_create_local_stokes_r32
   integer(c_int), parameter, public :: RRQ16_STOKES_SLP=1, RRQ16_STOKES_DLP=2, RRQ16_STOKES_SLPN=4, RRQ16_STOKES_DLPN=8
+  public :: rrq16_cuda_create_vr_helmholtz_r64
+  integer(c_int), parameter, public :: RRQ16_HELMHOLTZ_DLP=1, RRQ16_HELMHOLTZ_SLP=2, RRQ16_HELMHOLTZ_SLPN=3, RRQ16_HELMHOLTZ_DLPN=4
   public :: rrq16_cuda_local_slp, rrq16_cuda_local_slp_r64, rrq16_cuda_local_slp_r32
   public :: rrq16_cuda_vr_slp_r64, rrq16_cuda_vr_slp_r32
   public :: rrq16_cuda_create_local_slp_r64, rrq16_cuda_create_local_slp_r32
@@ -353,6 +355,18 @@ module rrq16_cuda
       type(rrq16_cuda_targets), intent(in) :: b
       type(c_ptr), value :: tnx
       integer(c_int), value :: mask
+    end function
+    ! One FP64 Helmholtz layer. Pass complex densities and potentials as (real,imaginary)
+    ! pairs: sigma(2,136,P), and u(2,N) for DLP and SLP or u(2,3,N) for SLPn and DLPn.
+    ! values has the 136 polynomials of a basis at the nodes. coefficients is its inverse.
+    integer(c_int) function rrq16_cuda_create_vr_helmholtz_r64(plan,a,b,layer,zk,values,coefficients) bind(C)
+      import
+      type(c_ptr), intent(out) :: plan
+      type(rrq16_cuda_vr_sources), intent(in) :: a
+      type(rrq16_cuda_targets), intent(in) :: b
+      integer(c_int), value :: layer
+      complex(c_double_complex), intent(in) :: zk
+      real(c_double), intent(in) :: values(136,136),coefficients(136,136)
     end function
     subroutine rrq16_cuda_destroy(plan) bind(C)
       import

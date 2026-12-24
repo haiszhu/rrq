@@ -213,6 +213,17 @@ int rrq16_cuda_create_local_stokes_r32(rrq16_cuda_plan **out, const rrq16_cuda_s
         return rrq16::local_plan<float>(a,b,rrq16::Operator::stokes,mask,tnx);
     });
 }
+int rrq16_cuda_create_vr_helmholtz_r64(rrq16_cuda_plan **out, const rrq16_cuda_vr_sources *a,
+    const rrq16_cuda_targets *b, int layer, const double *zk, const double *values, const double *coefficients) {
+    return create<double>(out,true,[&] {
+        using rrq16::Operator;
+        constexpr Operator op[]={Operator::dlp,Operator::slp,Operator::slpn,Operator::dlpn};
+        if (layer<RRQ16_HELMHOLTZ_DLP || layer>RRQ16_HELMHOLTZ_DLPN) throw std::invalid_argument("invalid Helmholtz layer");
+        if (!zk || !values || !coefficients) throw std::invalid_argument("missing wavenumber or polynomial tables");
+        const rrq16::Helmholtz h{zk,values,coefficients};
+        return rrq16::local_plan<double>(a,b,op[layer-RRQ16_HELMHOLTZ_DLP],0,nullptr,&h);
+    });
+}
 void rrq16_cuda_destroy(rrq16_cuda_plan *p) { delete p; }
 const char *rrq16_cuda_last_error() { return diagnostic; }
 int rrq16_cuda_fallback_edges(const rrq16_cuda_plan *p) {

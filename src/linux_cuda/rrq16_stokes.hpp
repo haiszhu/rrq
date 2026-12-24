@@ -23,19 +23,14 @@ template<class T> struct Stokes {
     Fused vector{nullptr,qa16_cuda_fused_destroy},scalar{nullptr,qa16_cuda_fused_destroy};
     Array h,center,scalar_rhs,vector_rhs,fits,combined,coefs,work;
     Array boundary,tangent,df,dn,ef,en,gl_nodes,lambda;
-    // DLP traction keeps the second surface trace, and its quarters' weights
-    // and root data.
-    Array g,dg,eg,quarter_w3,quarter_w5,quarter_z;
-    pg16::Array<int> slot,window;
+    Array g,dg,eg;                                   // the DLP traction's second surface trace
+    pg16::Array<int> window;
     // At most 288 MiB for the four GL24 FP64 edge fields. All patch
     // offsets are rebased on the GPU, including a split within a patch.
     static constexpr int limit=131072;
 
-    // Copy the panels of the density traces. With fifth, for the DLP
-    // traction, also solve the quarters of the level-4 edges.
-    int quarters(bool fifth,int patches,int n,int m,const int *offsets,const int *levels,
-            const T *tx,const T *sxbd,const T *dsxbd,const T *gl,const T *leg,
-            const T *interp,const T *wparam,const T *hi,const T *lo);
+    // Copy the edge panels of the density traces, for all but the SLP.
+    void edges(int patches,int n,const T *sxbd,const T *dsxbd,const T *gl);
     void setup(const StokesClose<T>& p);
     void apply(const StokesClose<T>& p,const T *sigma,T *out,cudaStream_t stream,const T *sigma_x);
 };

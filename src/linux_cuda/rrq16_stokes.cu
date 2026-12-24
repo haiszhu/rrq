@@ -1,12 +1,7 @@
 #include "rrq16_stokes.hpp"
 #include "rrq16_close.hpp"
-#include "../../external/LineQuaaadrature/src/rootfinder16/linux_cuda/rf16_cuda.h"
-#include "../../external/LineQuaaadrature/src/linepot16/linux_cuda/linepot16_cuda.h"
-#include "../../external/LineQuaaadrature/src/ssqmoments16/linux_cuda/ssq16_cuda.h"
-#include <cub/device/device_scan.cuh>
 #include <thrust/complex.h>
 #include <type_traits>
-#include <climits>
 
 namespace rrq16::detail {
 namespace {
@@ -21,85 +16,6 @@ template<class T,class D,class F> constexpr auto pick(D d,F f) {
     else return f;
 }
 
-// Only the DLP traction's extra edge term uses subpanels. Compact both the
-// targets that need a solve and the distinct edges that need storage.
-__global__ void mark_quarters(int m,const int *levels,int *row,int *slot) {
-    const unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
-    if(j>=unsigned(m)) return;
-    int any=0;
-    for(int e=0;e<3;e++) {
-        const int keep=levels[3*j+e]==4;
-        slot[3*j+e]=keep;
-        any|=keep;
-    }
-    row[j]=any;
-    if(!j) row[m]=slot[3*m]=0;
-}
-
-int scan(int count,int *v) {
-    size_t bytes=0;
-    check(cub::DeviceScan::ExclusiveSum(nullptr,bytes,v,v,count+1),"size quarter scan");
-    pg16::Array<unsigned char> temp(bytes);
-    check(cub::DeviceScan::ExclusiveSum(temp.data(),bytes,v,v,count+1),"scan quarters");
-    int n=0;
-    check(cudaMemcpy(&n,v+count,sizeof(n),cudaMemcpyDeviceToHost),"quarter count");
-    return n;
-}
-
-template<class T>
-__global__ void compact_targets(int patches,const int *offsets,const int *row,const int *levels,
-        const T *tx,int *slot,int *off,T *targets) {
-    const int p=blockIdx.x;
-    if(!threadIdx.x) {
-        off[p]=row[offsets[p]];
-        if(p+1==patches) off[patches]=row[offsets[patches]];
-    }
-    for(int j=offsets[p]+threadIdx.x;j<offsets[p+1];j+=blockDim.x) {
-        if(row[j]!=row[j+1]) for(int c=0;c<3;c++) targets[3*row[j]+c]=tx[3*j+c];
-        for(int e=0;e<3;e++) if(levels[3*j+e]!=4) slot[3*j+e]=-1;
-    }
-}
-
-// One quarter of each of the three source edges per pass. The original
-// level-2 samples are exact. Interpolate only the nested quadrature rules.
-template<class T>
-__global__ void quarter_geometry(int n,int quarter,const T *src,const T *leg,const T *interp,
-        T *root,T *coeff,T *all) {
-    const int q=n*29;
-    const size_t p=blockIdx.x;
-    for(int i=threadIdx.x;i<3*3*q;i+=blockDim.x) {
-        const int c=i%3, j=i/3%q;
-        const size_t e=p*3+i/(3*q);
-        const T *x=src+3*(e*q+(quarter+1)*n)+c;
-        T v=0;
-        if(j<n) {
-            v=x[3*j];
-            root[(3*e+c)*n+j]=v;
-            if(j<16) {
-                T a=0;
-                for(int k=0;k<n;k++) a=fma(leg[k*n+j],x[3*k],a);
-                coeff[(3*e+c)*16+j]=a;
-            }
-        } else {
-            for(int k=0;k<n;k++)
-                v=fma(interp[(std::is_same_v<T,float> ? j*n+k : k*q+j)],x[3*k],v);
-        }
-        all[9*q*p+i]=v;
-    }
-}
-// The root API solves all three edges of each compact target. Unused
-// lanes are padding. Route them to the regular rule and exclude them
-// from root failures and fallback counts. No active status is changed.
-__global__ void discard_padding(int m,const int *row,const int *slot,int *codes,int *levels) {
-    const unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
-    if(j>=unsigned(m) || row[j]==row[j+1]) return;
-    for(int e=0;e<3;e++) if(slot[3*j+e]<0) {
-        const int i=3*row[j]+e;
-        codes[i]=1;
-        levels[i]=0;
-    }
-}
-
 template<class T>
 __global__ void barycentric_weights(int n,const T *gl,T *lambda) {
     const int k=threadIdx.x;
@@ -108,28 +24,10 @@ __global__ void barycentric_weights(int n,const T *gl,T *lambda) {
     lambda[k]=1/prod;
 }
 
-template<class T>
-__global__ void retain_quarters(int m,int n,int quarter,const int *row,const int *slot,
-        const T *w3,T *all,const T *w5,T *fifth,const int *levels,const T *roots,T *z) {
-    for(size_t i=blockDim.x*blockIdx.x+threadIdx.x;i<size_t(m)*3*n;i+=size_t(blockDim.x)*gridDim.x) {
-        const int k=i%n, h=i/n, a=slot[h];
-        if(a<0) continue;
-        const size_t dst=size_t(a)*4+quarter, src=size_t(row[h/3])*3+h%3;
-        all[dst*n+k]=w3[src*n+k];
-        fifth[dst*n+k]=w5[src*n+k];
-        if(!k) {
-            z[2*dst]=levels[src]==4 ? roots[2*src] : 0;
-            z[2*dst+1]=levels[src]==4 ? roots[2*src+1] : 0;
-        }
-    }
-}
 }
 
 template<class T>
-int Stokes<T>::quarters(bool fifth,int patches,int n,int m,const int *offsets,const int *levels,
-        const T *tx,const T *sxbd,const T *dsxbd,const T *gl,const T *leg,
-        const T *interp,const T *wparam,const T *hi,const T *lo) {
-    if(m>=(INT_MAX/3)) throw std::length_error("too many Stokes close edges");
+void Stokes<T>::edges(int patches,int n,const T *sxbd,const T *dsxbd,const T *gl) {
     // Retain the five original boundary panels per edge for density traces.
     boundary.resize(size_t(patches)*9*5*n);
     check(cudaMemcpy2D(boundary.data(),15*n*sizeof(T),sxbd,87*n*sizeof(T),15*n*sizeof(T),
@@ -137,57 +35,12 @@ int Stokes<T>::quarters(bool fifth,int patches,int n,int m,const int *offsets,co
     tangent.resize(size_t(patches)*9*5*n);
     check(cudaMemcpy2D(tangent.data(),15*n*sizeof(T),dsxbd,87*n*sizeof(T),15*n*sizeof(T),
                        size_t(patches)*3,cudaMemcpyDeviceToDevice),"copy tangents");
-    // The barycentric rule of the parent edges and the quarters.
+    // The barycentric rule of the edges.
     gl_nodes.resize(n);
     lambda.resize(n);
     check(cudaMemcpy(gl_nodes.data(),gl,n*sizeof(T),cudaMemcpyDeviceToDevice),"edge nodes");
     barycentric_weights<<<1,n>>>(n,gl,lambda.data());
     check(cudaGetLastError(),"barycentric weights");
-    int fallback=0;
-    if constexpr(std::is_same_v<T,double>) {
-        if(!fifth) return 0;
-        slot.resize(3ull*m+1);
-        pg16::Array<int> row(m+1);
-        mark_quarters<<<(m+255)/256,256>>>(m,levels,row.data(),slot.data());
-        check(cudaGetLastError(),"mark quarters");
-        const int count=scan(m,row.data()), edges=scan(3*m,slot.data());
-        pg16::Array<int> off(patches+1);
-        Array targets(3ull*count);
-        compact_targets<<<patches,block>>>(patches,offsets,row.data(),levels,tx,slot.data(),off.data(),targets.data());
-        check(cudaGetLastError(),"compact quarter pairs");
-        if(!count) return 0;
-        quarter_w3.resize(size_t(edges)*4*n);
-        quarter_w5.resize(size_t(edges)*4*n);
-        quarter_z.resize(size_t(edges)*8);
-        Array base(9ull*n*patches),coeff(144ull*patches),all(9ull*29*n*patches);
-        Array roots(6ull*count),w1(3ull*n*count),w3(3ull*n*count),w5(3ull*n*count);
-        pg16::Array<int> codes(3*count),lev(3*count),stat(2);
-        auto verify=[&](const int *l) {
-            check(cudaMemset(stat.data(),0,2*sizeof(int)),"clear quarter status");
-            check(summarize(3*count,codes.data(),l,stat.data()),"quarter status");
-            auto result=stat.host();
-            if(result[0]) throw std::runtime_error(l?"quarter root failure":"quarter SSQ failure");
-            fallback+=result[1];
-        };
-        for(int q=0;q<4;q++) {
-            quarter_geometry<<<patches,256>>>(n,q,sxbd,leg,interp,base.data(),coeff.data(),all.data());
-            check(cudaGetLastError(),"map quarters");
-            check(rf16_cuda_roots_ssq_r64(patches,n,off.data(),targets.data(),gl,base.data(),coeff.data(),roots.data(),
-                        codes.data(),lev.data(),nullptr,nullptr,nullptr,nullptr),"quarter roots");
-            discard_padding<<<(m+255)/256,256>>>(m,row.data(),slot.data(),codes.data(),lev.data());
-            check(cudaGetLastError(),"skip unused quarter edges");
-            verify(lev.data());
-            check(linepot16_cuda_uniform5_r64(patches,n,off.data(),targets.data(),all.data(),wparam,
-                  interp,lev.data(),w1.data(),w3.data(),w5.data(),nullptr),"quarter uniform Dn");
-            check(ssq16_cuda_weights5_r64(patches,n,off.data(),lev.data(),roots.data(),gl,hi,lo,
-                  w1.data(),w3.data(),w5.data(),codes.data(),nullptr),"quarter SSQ Dn");
-            verify(nullptr);
-            retain_quarters<<<patches,256>>>(m,n,q,row.data(),slot.data(),w3.data(),quarter_w3.data(),
-                    w5.data(),quarter_w5.data(),lev.data(),roots.data(),quarter_z.data());
-            check(cudaGetLastError(),"retain quarter weights");
-        }
-    }
-    return fallback;
 }
 
 namespace {
@@ -290,6 +143,18 @@ void traction_traces(const StokesClose<T>& p,Stokes<T>& scratch,const T *sigma,
     trace_components(p,b,grads,edges,scratch.boundary.data(),stream);
 }
 
+template<class T>
+void scalar_traces(const StokesClose<T>& p,Stokes<T>& scratch,const T *sigma,
+                   T *grads,T *edges,cudaStream_t stream) {
+    T *mu=scratch.scalar_rhs.data(), *a=scratch.fits.data();
+    for(int c=0;c<3;c++) {
+        component<<<p.patches,N,0,stream>>>(sigma,c,mu);
+        check(cudaGetLastError(),"extract traction component");
+        check(stokes_fit<QA16_FIT_SCALAR>(p,mu,a+4*size_t(c)*N*p.patches,stream),"traction component fit");
+    }
+    trace_components(p,a,grads,edges,scratch.boundary.data(),stream);
+}
+
 // One set of translation coefficients per pair. The first three
 // columns multiply the Cartesian components, the last the centered fit.
 template<class T>
@@ -376,70 +241,84 @@ __global__ void insert_component(int m,int c,const T *v,const T *tnx,const int *
         out[3ull*j+c]=tnx ? dot(load(tnx+3ull*ids[j]),load(v+3ull*j)) : v[j];
 }
 
-// All line terms use r=y-x in physical coordinates. Only level-4 parent
-// edges use quarters. A nonreal level-4 quarter root further reduces the
-// fifth power to the cubic rule plus the Fortran affine correction.
-struct DnEdges {
-    const double *x,*dy,*f,*normal,*g;
-    const int *slot;
-    const double *w3,*w5,*roots,*gl,*lambda;
-};
+// All line terms use r=y-x in physical coordinates. A nonreal swapped edge
+// takes the 1/R weights at its nodes and the remainders of the third and fifth
+// powers at the root, as lp16_sto3ddlpn_closepanel_r64: r, the tangent and H are
+// in root(32,slots), and the densities are interpolated to the root one by one.
+struct DnEdges { const double *x,*dy,*f,*normal,*g,*gl,*lambda; };
 
 __global__ void finish_dlpn(StokesClose<double> b,const double *volume,const double *sigma_x,
                              DnEdges d,double *out) {
     using C=thrust::complex<double>;
     const size_t p=blockIdx.x, stride=15ull*b.n*b.patches;
+    const int n=b.n;
     for(size_t j=b.offsets[p]+threadIdx.x;j<size_t(b.offsets[p+1]);j+=blockDim.x) {
         const size_t id=b.ids[j];
         const auto x=load(b.tx+3*j), a=load(b.tnx+3*id);
         const auto fx=sigma_x ? load(sigma_x+3*id) : Vec<double>{};
         Vec<double> line{},err{};
+        auto add=[&](Vec<double> term) {
+            const auto y=term-err, t=line+y;
+            err=(t-line)-y;
+            line=t;
+        };
         for(int e=0;e<3;e++) {
-            const size_t h=3*j+e;
-            const int slot=d.slot[h];
-            const bool split=slot>=0;
-            for(int q=0;q<(split?4:1);q++) {
-                const size_t panel=split ? 4ull*slot+q : h;
-                const double *w3=(split ? d.w3 : b.w3)+panel*b.n;
-                const double *w5=(split ? d.w5 : b.w5)+panel*b.n;
-                const double beta=split ? d.roots[2*panel+1] : 0;
-                const C root(split ? d.roots[2*panel] : 0,beta);
-                const size_t first=((3*p+e)*5+(split?q+1:0))*b.n;
-                const double scale=split ? .25 : 1.;
-                C sum{},rz[3]{},fz[3]{},kz[3]{};
-                for(int k=0;k<b.n;k++) {
-                    const size_t i=first+k;
-                    const auto r=load(d.x+3*i)-x, dy=load(d.dy+3*i);
-                    const auto f=Vec<double>{d.f[i],d.f[i+stride],d.f[i+2*stride]}-fx;
-                    const Vec<double> n{d.normal[i],d.normal[i+stride],d.normal[i+2*stride]};
-                    const Vec<double> g{d.g[i],d.g[i+stride],d.g[i+2*stride]};
-                    const auto rd=cross(r,dy), v=cross(dy,f);
-                    const double ra=dot(r,a), inv=rsqrt(dot(r,r)), inv3=inv*inv*inv, inv5=inv3*inv*inv;
-                    const auto cubic=ra*v+dot(a,v)*r-dot(a,rd)*f-dot(a,f)*rd
-                            -(2*ra)*(dot(cross(n,g),dy)*r-dot(n,g)*rd);
-                    const auto term=(w3[k]*inv3)*cubic
-                            -(6*ra*dot(f,rd)*(beta!=0?w3[k]:w5[k])*inv5)*r;
-                    const auto y=scale*term-err, t=line+y;
-                    err=(t-line)-y;
-                    line=t;
-                    if(beta!=0) {
-                        const C weight=d.lambda[k]/(root-d.gl[k]);
-                        const C delta=((w5[k]-w3[k])*inv5)*(d.gl[k]-thrust::conj(root));
-                        sum+=weight;
-                        rz[0]+=weight*r.x; rz[1]+=weight*r.y; rz[2]+=weight*r.z;
-                        fz[0]+=weight*f.x; fz[1]+=weight*f.y; fz[2]+=weight*f.z;
-                        kz[0]+=delta*rd.x; kz[1]+=delta*rd.y; kz[2]+=delta*rd.z;
-                    }
-                }
-                if(beta!=0) {
-                    const C fac=(rz[0]*a.x+rz[1]*a.y+rz[2]*a.z)*
-                                (fz[0]*kz[0]+fz[1]*kz[1]+fz[2]*kz[2])/(sum*sum*sum);
-                    const Vec<double> im{(fac*rz[0]).imag(),(fac*rz[1]).imag(),(fac*rz[2]).imag()};
-                    const auto y=(-6*scale/beta)*im-err, t=line+y;
-                    err=(t-line)-y;
-                    line=t;
+            const size_t h=3*j+e, first=(3*p+e)*5*n;
+            const int slot=b.swap_slot[h];
+            const double *z=slot>=0 ? b.swap_root+32*size_t(slot) : nullptr;
+            // project_swaps moved the direct w3 of a real root to its slot.
+            const double *w3=z ? b.w1+h*n : slot<-1 ? b.swap_root+32*size_t(-2-slot) : b.w3+h*n;
+            const double *w5=(z ? b.w1 : b.w5)+h*n;
+            auto density=[&](const double *v,int k) {
+                const size_t i=first+k;
+                return Vec<double>{v[i],v[i+stride],v[i+2*stride]};
+            };
+            C sum{},slope{};
+            Vec<C> fz{},nz{},gz{};
+            double largest=0;
+            int anchor=0;
+            for(int k=0;k<n;k++) {
+                const auto r=load(d.x+3*(first+k))-x, dy=load(d.dy+3*(first+k));
+                const auto f=density(d.f,k)-fx, m=density(d.normal,k), g=density(d.g,k);
+                const auto rd=cross(r,dy), v=cross(dy,f);
+                const double ra=dot(r,a), inv=rsqrt(dot(r,r)), inv3=inv*inv*inv, inv5=inv3*inv*inv;
+                const auto cubic=ra*v+dot(a,v)*r-dot(a,rd)*f-dot(a,f)*rd
+                        -(2*ra)*(dot(cross(m,g),dy)*r-dot(m,g)*rd);
+                add((w3[k]*inv3)*cubic-(6*ra*dot(f,rd)*w5[k]*inv5)*r);
+                if(z) {
+                    const C iz=1./C(z[0]-d.gl[k],z[1]), w=d.lambda[k]*iz;
+                    const double size=thrust::norm(w);
+                    if(size>largest) { largest=size; anchor=k; }
+                    sum+=w;
+                    slope+=w*iz;
+                    fz=fz+Vec<C>{w*f.x,w*f.y,w*f.z};
+                    nz=nz+Vec<C>{w*m.x,w*m.y,w*m.z};
+                    gz=gz+Vec<C>{w*g.x,w*g.y,w*g.z};
                 }
             }
+            if(!z) continue;
+            const C scale=1./sum;
+            slope*=scale;
+            fz=scale*fz; nz=scale*nz; gz=scale*gz;
+            // The derivatives of the cardinal functions sum to zero.
+            Vec<C> fp{};
+            const auto f0=density(d.f,anchor);
+            for(int k=0;k<n;k++) {
+                if(k==anchor) continue;
+                const C iz=1./C(z[0]-d.gl[k],z[1]), w=d.lambda[k]*iz*scale*(slope-iz);
+                const auto f=density(d.f,k)-f0;
+                fp=fp+Vec<C>{w*f.x,w*f.y,w*f.z};
+            }
+            auto complex=[&](int i) { return Vec<C>{C(z[i],z[i+1]),C(z[i+2],z[i+3]),C(z[i+4],z[i+5])}; };
+            const auto r=complex(2), dy=complex(8), rp=complex(16), rdp=complex(22);
+            const Vec<C> ac{a.x,a.y,a.z};
+            const auto rd=cross(r,dy), v=cross(dy,fz);
+            const C ra=dot(r,ac), frd=dot(fz,rd), c3(z[14],z[15]), value(z[28],z[29]), change(z[30],z[31]);
+            const auto cubic=ra*v+dot(ac,v)*r-dot(ac,rd)*fz-dot(ac,fz)*rd
+                    -(2.*ra)*(dot(cross(nz,gz),dy)*r-dot(nz,gz)*rd);
+            const auto term=c3*cubic+(value*ra*frd+change*(dot(rp,ac)*frd+ra*(dot(fp,rd)+dot(fz,rdp))))*r
+                    +(change*ra*frd)*rp;
+            add({term.x.imag(),term.y.imag(),term.z.imag()});
         }
         put(out+3*j,load(out+3*j)+load(volume+3*j)+inv4pi*line);
     }
@@ -472,7 +351,7 @@ __global__ void finish_close(int op,StokesClose<T> b,const T *volume,
             const size_t h=3*j+e;
             const int id=b.swap_slot[h];
             const T *weights=(id>=0 ? b.w1 : b.w3)+h*n;
-            const T *z=id>=0 ? b.swap_root+16*size_t(id) : nullptr;
+            const T *z=id>=0 ? b.swap_root+(b.mask&8 ? 32:16)*size_t(id) : nullptr;
             const size_t first=(3*p+e)*5*n;
             C sum{};
             Vec<C> fz{},nz{};
@@ -628,7 +507,7 @@ void Stokes<T>::apply(const StokesClose<T>& p,const T *sigma,T *out,cudaStream_t
         if constexpr(std::is_same_v<T,double>) {
             if(op==8) {
                 const DnEdges edges{boundary.data(),tangent.data(),ef.data(),en.data(),eg.data(),
-                    slot.data(),quarter_w3.data(),quarter_w5.data(),quarter_z.data(),gl_nodes.data(),lambda.data()};
+                    gl_nodes.data(),lambda.data()};
                 finish_dlpn<<<P,block,0,stream>>>(p,v,sigma_x,edges,dst);
                 check(cudaGetLastError(),"DLP traction edge integral");
                 return;
@@ -711,8 +590,7 @@ void Stokes<T>::apply(const StokesClose<T>& p,const T *sigma,T *out,cudaStream_t
     }
     if constexpr(std::is_same_v<T,double>) {
         if(Dn) {
-            // Sn leaves f and its derivatives in the trace buffers.
-            if(!Sn) traction_traces(p,*this,sigma,df.data(),ef.data(),stream);
+            scalar_traces(p,*this,sigma,df.data(),ef.data(),stream);
             dlpn_density<<<P,N,0,stream>>>(p,df.data(),g.data(),vector_rhs.data());
             check(cudaGetLastError(),"DLP traction first densities");
             fit_vectors(3);
@@ -723,7 +601,7 @@ void Stokes<T>::apply(const StokesClose<T>& p,const T *sigma,T *out,cudaStream_t
                 },Projection::vector);
                 insert(c,Dn);
             }
-            traction_traces(p,*this,g.data(),dg.data(),eg.data(),stream);
+            scalar_traces(p,*this,g.data(),dg.data(),eg.data(),stream);
             surface_rhs<<<P,N,0,stream>>>(8,p,g.data(),center.data(),dg.data(),dn.data(),
                                          vector_rhs.data(),df.data());
             check(cudaGetLastError(),"DLP traction second densities");

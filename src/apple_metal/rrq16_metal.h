@@ -6,7 +6,8 @@ extern "C" {
 #endif
 
 /* The local scalar Laplace DLP, SLP, SLPn and DLPn and the local Stokes layers
-   of src/linux_cuda/rrq16_cuda.h on the system's default Apple GPU:
+   of src/linux_cuda/rrq16_cuda.h, and the local Helmholtz DLP, SLP, SLPn and
+   DLPn, on the system's default Apple GPU:
    rrq16_geometry and the calls on it, with the same arrays, in the two
    precisions of the CUDA plan. Metal has no double. In
    the _r64 plan a value travels as two floats, about 48 bits, and a position
@@ -123,16 +124,17 @@ int rrq16_metal_create_local_dlpn_r32(rrq16_metal_plan **out, const rrq16_metal_
 int rrq16_metal_create_vr_dlpn_r64(rrq16_metal_plan **out, const rrq16_metal_vr_sources *a, const rrq16_metal_targets *b);
 int rrq16_metal_create_vr_dlpn_r32(rrq16_metal_plan **out, const rrq16_metal_vr_sources *a, const rrq16_metal_targets *b);
 
-/* Stokes SLP velocity, DLP velocity and SLP traction in global axes, as
-   rrq16_cuda_create_vr_stokes_r64 and its three siblings. mask is the sum of
-   the fields wanted. Supply the targets' unit normals tnx(3,N) for the
-   traction; without it tnx may be NULL. apply takes sigma(3,136,P) and
-   returns u(3,N,popcount(mask)), S, D, Sn in bit order. The projections of
+/* Stokes SLP velocity, DLP velocity, SLP traction and DLP traction in global
+   axes, as rrq16_cuda_create_vr_stokes_r64 and its three siblings. mask is the
+   sum of the fields wanted. Supply the targets' unit normals tnx(3,N) for a
+   traction; without one tnx may be NULL. apply takes sigma(3,136,P) and
+   returns u(3,N,popcount(mask)), S, D, Sn, Dn in bit order. The DLP traction
+   needs an _r64 plan: _r32 refuses it. The projections of
    the close pairs run over all the pairs at once, where CUDA bounds them by
    a window: the plan holds four fields an edge node and pair, and four
    times that when S and Sn go together. FP32 is as accurate as CUDA's
    FP32, which is too little for D and Sn; use the _r64 plan for accuracy. */
-enum { RRQ16_STOKES_SLP = 1, RRQ16_STOKES_DLP = 2, RRQ16_STOKES_SLPN = 4 };
+enum { RRQ16_STOKES_SLP = 1, RRQ16_STOKES_DLP = 2, RRQ16_STOKES_SLPN = 4, RRQ16_STOKES_DLPN = 8 };
 int rrq16_metal_create_vr_stokes_r64(rrq16_metal_plan **out, const rrq16_metal_vr_sources *a,
                                      const rrq16_metal_targets *b, const double *tnx, int mask);
 int rrq16_metal_create_vr_stokes_r32(rrq16_metal_plan **out, const rrq16_metal_vr_sources *a,
@@ -141,12 +143,27 @@ int rrq16_metal_create_local_stokes_r64(rrq16_metal_plan **out, const rrq16_meta
                                         const rrq16_metal_targets *b, const double *tnx, int mask);
 int rrq16_metal_create_local_stokes_r32(rrq16_metal_plan **out, const rrq16_metal_sources *a,
                                         const rrq16_metal_targets *b, const double *tnx, int mask);
+
+/* Helmholtz DLP, SLP and their target gradients, kernel e^(ikr)/(4 pi r) with
+   the complex wave number k = k[0] + i k[1], in pairs only. apply takes
+   sigma(2,136,P) and returns u(2,N), or u(2,3,N) for the two gradients: real
+   and imaginary parts, a Fortran complex array's layout. The plan keeps the
+   matrix of the close pairs, 2.2 KB a pair, or 6.5 KB for a gradient. Setup
+   fits each patch to the 136 densities koorn_v(136,136), the Koornwinder
+   polynomials at the VR nodes, one a column. koorn_u is its inverse. */
+enum { RRQ16_HELMHOLTZ_DLP = 0, RRQ16_HELMHOLTZ_SLP = 1, RRQ16_HELMHOLTZ_SLPN = 2, RRQ16_HELMHOLTZ_DLPN = 3 };
+int rrq16_metal_create_vr_helmholtz_r64(rrq16_metal_plan **out, const rrq16_metal_vr_sources *a,
+                                        const rrq16_metal_targets *b, int layer, const double k[2],
+                                        const double *koorn_v, const double *koorn_u);
+int rrq16_metal_create_local_helmholtz_r64(rrq16_metal_plan **out, const rrq16_metal_sources *a,
+                                           const rrq16_metal_targets *b, int layer, const double k[2],
+                                           const double *koorn_v, const double *koorn_u);
 const char *rrq16_metal_last_error(void);
 int rrq16_metal_fallback_edges(const rrq16_metal_plan *plan); /* -1 on NULL */
 void rrq16_metal_destroy(rrq16_metal_plan *plan);
 
 /* Synchronous. Host input sigma(136,P), output u(N), or u(3,N) for SLPn and DLPn.
-   For Stokes use the shapes above.
+   For Stokes and Helmholtz use the shapes above.
    Uses the operator selected at setup, its local part only: mid + near +
    self. A target with no local contribution receives zero. Every
    pass, the sums and the gathers onto the targets included, runs on the GPU

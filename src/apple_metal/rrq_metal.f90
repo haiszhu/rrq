@@ -10,15 +10,17 @@ module rrq_metal
   type, public :: rrq_metal_plan
     private
     type(rrq_layer), allocatable :: layers(:)
-    type(c_ptr), allocatable :: plan(:)                      ! one per Laplace layer, or one for all Stokes layers
+    type(c_ptr), allocatable :: plan(:)                      ! one per scalar layer, or one for all Stokes layers
     integer, allocatable :: field(:)                         ! where a Stokes layer is in that plan's result
   end type
-  ! No Laplace DLPnn or Helmholtz, and no Stokes DLPn.
-  integer, parameter :: kernels(7)=[RRQ16_LAP3DDLP,RRQ16_LAP3DSLP,RRQ16_LAP3DSLPN,RRQ16_LAP3DDLPN, &
-      RRQ16_STO3DDLP,RRQ16_STO3DSLP,RRQ16_STO3DSLPN]
+  ! No Laplace DLPnn.
+  integer, parameter :: kernels(12)=[RRQ16_LAP3DDLP,RRQ16_LAP3DSLP,RRQ16_LAP3DSLPN,RRQ16_LAP3DDLPN, &
+      RRQ16_HELM3DDLP,RRQ16_HELM3DSLP,RRQ16_HELM3DSLPN,RRQ16_HELM3DDLPN,RRQ16_STO3DDLP,RRQ16_STO3DSLP,RRQ16_STO3DSLPN,RRQ16_STO3DDLPN]
   ! The sum of these chooses the layers of a Stokes plan.
   integer(c_int), parameter :: stokes(RRQ16_STO3DDLP:RRQ16_STO3DDLPN)= &
-      [RRQ16_STOKES_DLP,RRQ16_STOKES_SLP,RRQ16_STOKES_SLPN,0_c_int]
+      [RRQ16_STOKES_DLP,RRQ16_STOKES_SLP,RRQ16_STOKES_SLPN,RRQ16_STOKES_DLPN]
+  integer(c_int), parameter :: helmholtz(RRQ16_HELM3DDLP:RRQ16_HELM3DDLPN)= &
+      [RRQ16_HELMHOLTZ_DLP,RRQ16_HELMHOLTZ_SLP,RRQ16_HELMHOLTZ_SLPN,RRQ16_HELMHOLTZ_DLPN]
 contains
   subroutine rrq_metal_create_r64(d,number,layers,rank_data,info)
     type(rrq_metal_plan), intent(inout) :: d
@@ -62,6 +64,9 @@ contains
         case(RRQ16_LAP3DSLP); info=rrq16_metal_create_vr_slp_r64(d%plan(l),a,b)
         case(RRQ16_LAP3DSLPN); info=rrq16_metal_create_vr_slpn_r64(d%plan(l),a,b)
         case(RRQ16_LAP3DDLPN); info=rrq16_metal_create_vr_dlpn_r64(d%plan(l),a,b)
+        case default
+          info=rrq16_metal_create_vr_helmholtz_r64(d%plan(l),a,b,helmholtz(layers(l)%kernel),layers(l)%zk, &
+               ref16%koorn_v,ref16%koorn_u)
         end select
         if(info/=0)exit
       end do
@@ -72,10 +77,10 @@ contains
   subroutine rrq_metal_apply_r64(d,rank_data,sigma,pot,info)
     type(rrq_metal_plan), intent(inout) :: d
     type(rrq_rank_data), intent(in), target :: rank_data
-    real(r64), intent(in), contiguous :: sigma(:,:,:)        ! (nin,nv,np)
-    real(r64), intent(out), contiguous :: pot(:,:)           ! (nout,nt)
+    real(r64), intent(in), contiguous :: sigma(:,:,:)        ! (nin,nv,np), a complex density as pairs of reals
+    real(r64), intent(out), contiguous :: pot(:,:)           ! (nout,nt), the same
     integer, intent(out) :: info
-    real(r64), allocatable :: pot1(:,:,:)                    ! one Laplace layer, or all Stokes layers
+    real(r64), allocatable :: pot1(:,:,:)                    ! one scalar layer, or all Stokes layers
     integer :: l,t
     info=0; pot=0; allocate(pot1(size(pot,1),rank_data%nt,maxval(d%field)))
     do l=1,size(d%layers)
@@ -83,6 +88,12 @@ contains
       if(info/=0)then; info=-100-abs(info); return; end if
       !$omp parallel do
       do t=1,rank_data%nt; pot(:,t)=pot(:,t)+d%layers(l)%coef%re*pot1(:,t,d%field(l)); end do
+      if(d%layers(l)%coef%im==0)cycle                        ! else Helmholtz
+      !$omp parallel do
+      do t=1,rank_data%nt
+        pot(1::2,t)=pot(1::2,t)-d%layers(l)%coef%im*pot1(2::2,t,d%field(l))
+        pot(2::2,t)=pot(2::2,t)+d%layers(l)%coef%im*pot1(1::2,t,d%field(l))
+      end do
     end do
   end subroutine
 
