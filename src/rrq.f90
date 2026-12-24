@@ -21,7 +21,7 @@ module rrq
   implicit none
   private
   public :: rrq_patches, rrq_targets, rrq_layer, rrq_plan
-  public :: rrq_create_r64, rrq_matrix_r64, rrq_store_matrix_r64, rrq_apply_r64, rrq_destroy
+  public :: rrq_create, rrq_matrix_r64, rrq_store_matrix_r64, rrq_apply_r64, rrq_destroy
 
   type comm_t
 #ifdef RRQ_MPI
@@ -40,6 +40,7 @@ module rrq
     ! outside |x-center|^2 < r2, except those that lie on the patch.
     real(r64), allocatable :: ball(:,:)
     integer(int64) :: npair=0                        ! patch-target pairs this rank evaluates, for the matrix's size
+    character(:), allocatable :: message             ! why an order-8 plan failed, on the rank with the GPU
     integer, private :: np=0,nt=0,nv=0,nin=0,nout=0  ! the caller's patches and targets, the sizes of sigma and pot
     logical, private :: helm=.false.                 ! complex sigma, pot and A
     type(comm_t), private :: comm
@@ -57,8 +58,12 @@ module rrq
   end type
 contains
 
-  ! Collective. info is the same on every rank.
-  subroutine rrq_create_r64(plan,layers,patches,targets,info,comm,device)
+  ! Collective. info is the same on every rank. The nodes per patch choose the order:
+  !   136  order 16, FP64, on every device. Edges have 16 samples, or all 464 with the refined panels.
+  !    36  order 8, on CUDA and Metal. Edges have 8 samples, or none and then follow from the nodes. The plan holds the
+  !        geometry and no list of patch-target pairs. On CUDA bits=32 takes the sums in FP32 and near and self in FP64.
+  !        Metal has only bits=32, with all in FP32.
+  subroutine rrq_create(plan,layers,patches,targets,info,comm,device,bits)
     type(rrq_plan), intent(inout), target :: plan
     type(rrq_layer), intent(in) :: layers(:)
     type(rrq_patches), intent(in) :: patches
@@ -66,6 +71,7 @@ contains
     integer, intent(out) :: info
     integer, intent(in), optional :: comm            ! an MPI communicator, comm%mpi_val with mpi_f08
     character(*), intent(in), optional :: device     ! 'cpu:12', 'metal:0' or 'cuda:0', the same kind on every rank
+    integer, intent(in), optional :: bits            ! precision of the sums, 64 unless given. 32 for order 8 only
     character(64) :: text
     character(8) :: name
     integer, allocatable :: ranks(:,:),owner(:),here(:),on(:),last(:),at(:),ids(:)
@@ -74,7 +80,7 @@ contains
     real(r64), allocatable :: all_balls(:,:),x(:,:),xs(:,:),xr(:,:)
     real(r64) :: factor,farthest
     type(route_t) :: tr
-    integer :: first,i,k,me,mine(7),n,ne,np,nt,number,nv,p,ptot,r,t,w
+    integer :: b,first,i,k,me,mine(7),n,ne,np,nt,number,nv,p,ptot,r,t,w
     call rrq_destroy(plan)
 #ifdef RRQ_MPI
     if(present(comm))then
@@ -99,7 +105,8 @@ contains
     if(i>0)then; name=text(:i-1); read(text(i+1:),*,iostat=r)number; if(r/=0)info=-1; end if
     ! info, name, patches, targets, nodes and edge samples of every rank
     mine=[info,transfer(name,[0,0]),plan%np,plan%nt,0,0]
-    if(plan%np>0)mine(6:)=[size(patches%sx,2),size(patches%sxbd,2)]
+    if(plan%np>0)mine(6)=size(patches%sx,2)
+    if(plan%np>0.and.allocated(patches%sxbd))mine(7)=size(patches%sxbd,2)
     allocate(ranks(7,n)); ranks(:,1)=mine
 #ifdef RRQ_MPI
     if(n>1)call MPI_Allgather(mine,7,MPI_INTEGER,ranks,7,MPI_INTEGER,plan%comm%id)
@@ -114,10 +121,18 @@ contains
 #ifdef RRQ_CUDA
     if(name=='cuda')info=0
 #endif
-    ! The order comes from the nodes per patch. Only 136 (RRQ16) is built in.
-    nv=maxval(ranks(6,:)); ne=maxval(ranks(7,:)); ptot=sum(ranks(4,:))
-    if(info==0.and.(nv/=136.or.any(ranks(4,:)>0.and.(ranks(6,:)/=nv.or.ranks(7,:)/=ne))))info=-2
-    if(info==0)call rrq_reference(name,info)
+    nv=maxval(ranks(6,:)); ne=maxval(ranks(7,:)); ptot=sum(ranks(4,:)); b=64; if(present(bits))b=bits
+    if(info==0)then
+      if(any(ranks(4,:)>0.and.(ranks(6,:)/=nv.or.ranks(7,:)/=ne)))info=-2
+      select case(nv)
+      case(136); if(b/=64)info=-2
+      case(36)
+        if(all(name/=['cuda ','metal']).or.all(ne/=[0,8]).or.all(b/=[32,64]))info=-2
+        if(name=='metal'.and.b/=32)then; info=-2; plan%message='order 8 on Metal is in FP32 and needs bits=32'; end if
+      case default; info=-2
+      end select
+    end if
+    if(info==0.and.nv==136)call rrq_reference(name,info)
     if(info==0.and.plan%nt>0)then; if(any(targets%patch<0.or.targets%patch>ptot))info=-1; end if
 
     ! The local ball of each patch, by one rule for all devices. Targets inside it are mid, near or self. The far sum
@@ -125,11 +140,12 @@ contains
     !   center   the mean of the patch's nodes
     !   radius   1.75 sqrt(area), or 2.00 sqrt(area) if a layer is Laplace DLPn or DLPnn or Helmholtz DLPn.
     !            On a thin patch, at least 1.4 times the distance to its farthest vertex.
-    ! These factors are for order 16.
+    !            For order 8, 2.50 sqrt(area).
     allocate(plan%ball(4,plan%np))
     if(info==0)then
       factor=1.75_r64
       if(any(layers%kernel==RRQ16_LAP3DDLPN.or.layers%kernel==RRQ16_LAP3DDLPNN.or.layers%kernel==RRQ16_HELM3DDLPN))factor=2
+      if(nv==36)factor=2.5_r64
       !$omp parallel do private(i,farthest) reduction(min:info)
       do p=1,plan%np
         plan%ball(:3,p)=sum(patches%sx(:,:,p),2)/nv
@@ -164,17 +180,21 @@ contains
       call send(plan%comm,s,3*nv,patches%sx,m%sx,np); call send(plan%comm,s,3*nv,patches%snx,m%snx,np)
       call send(plan%comm,s,nv,patches%sw,m%sw,np)
       call send(plan%comm,s,3*nv,patches%rts,m%rts,np); call send(plan%comm,s,3*nv,patches%rps,m%rps,np)
-      call send(plan%comm,s,9,patches%r_vert,m%r_vert,np); call send(plan%comm,s,9*ne,patches%sxbd,m%sxbd,np)
-      call send(plan%comm,s,9*ne,patches%sxbd_deriv,m%sxbd_deriv,np); call send(plan%comm,s,4,plan%ball,d%ball,np)
+      call send(plan%comm,s,9,patches%r_vert,m%r_vert,np); call send(plan%comm,s,4,plan%ball,d%ball,np)
+      if(ne>0)then
+        call send(plan%comm,s,9*ne,patches%sxbd,m%sxbd,np); call send(plan%comm,s,9*ne,patches%sxbd_deriv,m%sxbd_deriv,np)
+      end if
 
-      ! Send each target once to every rank with a patch it is local to. For this, every rank gets all balls.
+      ! Send each target once to every rank with a patch it is local to. For this, every rank gets all balls. For order 8,
+      ! send all targets to the GPU, which finds the pairs itself.
       allocate(all_balls(4,ptot)); if(n==1)all_balls=plan%ball
 #ifdef RRQ_MPI
       if(n>1)call MPI_Allgatherv(plan%ball,4*plan%np,MPI_DOUBLE_PRECISION,all_balls,4*ranks(4,:), &
           [(4*sum(ranks(4,:r-1)),r=1,n)],MPI_DOUBLE_PRECISION,plan%comm%id)
 #endif
       allocate(x(3,plan%nt),on(plan%nt)); if(plan%nt>0)then; x=targets%tx; on=targets%patch; end if
-      call local(x,on,all_balls,ptr,ids)
+      if(nv==136)then; call local(x,on,all_balls,ptr,ids)
+      else; ids=[(t,t=1,plan%nt)]; ptr=[1_int64,(1_int64+plan%nt,p=1,ptot)]; end if      ! all of them under patch 1
       allocate(tr%item(size(ids)),tr%send_count(n)); last=[(0,t=1,plan%nt)]; k=0
       do r=1,n
         tr%send_count(r)=-k
@@ -213,25 +233,28 @@ contains
       if(w==8)then; allocate(d%tnx(3,nt)); d%tnx(:,tr%slot)=xr(6:,:); end if
       on(tr%slot)=on
       plan%pot_route=route_t(tr%slot,tr%item,tr%recv_count,tr%send_count)
-      call local(d%tx,on,d%ball,d%local_start,d%local_targets); plan%npair=size(d%local_targets,kind=int64)
+      if(nv==136)then; call local(d%tx,on,d%ball,d%local_start,d%local_targets)
+      else; d%local_start=[(1_int64,p=1,np+1)]; allocate(d%local_targets(0)); end if     ! the GPU counts, below
     end associate
     if(nt>0)then
       select case(name)
       case('cpu'); call rrq_cpu_create_r64(plan%cpu,number,layers,plan%rank_data,info)
 #ifdef RRQ_METAL
-      case('metal'); call rrq_metal_create_r64(plan%metal,number,layers,plan%rank_data,info)
+      case('metal'); call rrq_metal_create_r64(plan%metal,number,layers,plan%rank_data,info,plan%message)
 #endif
 #ifdef RRQ_CUDA
-      case('cuda'); call rrq_cuda_create_r64(plan%cuda,number,layers,plan%rank_data,info)
+      case('cuda'); call rrq_cuda_create_r64(plan%cuda,number,b,layers,plan%rank_data,info,plan%message)
 #endif
       end select
     end if
+    plan%npair=plan%rank_data%local_start(np+1)-1
 #ifdef RRQ_MPI
     if(plan%comm%n>1)call MPI_Allreduce(MPI_IN_PLACE,info,1,MPI_INTEGER,MPI_MIN,plan%comm%id)
 #endif
   end subroutine
 
-  ! Collective, CPU only. The combined matrix of the patches this rank evaluates, whether it is stored or not.
+  ! Collective, on the CPU, and on CUDA for order 8. The combined matrix of the patches this rank evaluates, whether it is
+  ! stored or not.
   ! create may have moved patches between ranks, so patches and targets come back as global numbers, counted over the
   ! ranks, rank 0's first. The matrix is one block per patch. Block p belongs to
   !   patch    patch_number(p)
@@ -247,7 +270,7 @@ contains
     complex(r64), allocatable, intent(out), target, optional :: zA(:)
     real(r64), pointer, contiguous :: B(:)
     integer(int64) :: n
-    info=-1; if(merge(present(zA),present(A),plan%helm).and.allocated(plan%rank_data%local_targets))info=0
+    info=-1; if(merge(present(zA),present(A),plan%helm).and.allocated(plan%target_number))info=0
 #ifdef RRQ_MPI
     if(plan%comm%n>1)call MPI_Allreduce(MPI_IN_PLACE,info,1,MPI_INTEGER,MPI_MIN,plan%comm%id)
 #endif
@@ -256,8 +279,11 @@ contains
     if(plan%helm)then; allocate(zA(n)); call c_f_pointer(c_loc(zA),B,[2*n])
     else; allocate(A(n)); B=>A; end if
     if(plan%rank_data%nt>0)then
-      info=-6                                        ! no matrix on a GPU
+      info=-6                                        ! no matrix on this device
       if(plan%device=='cpu')call rrq_cpu_matrix_r64(plan%cpu,plan%rank_data,info,B)
+#ifdef RRQ_CUDA
+      if(plan%device=='cuda')call rrq_cuda_matrix_r64(plan%cuda,plan%rank_data,info,B)
+#endif
     end if
 #ifdef RRQ_MPI
     if(plan%comm%n>1)call MPI_Allreduce(MPI_IN_PLACE,info,1,MPI_INTEGER,MPI_MIN,plan%comm%id)
@@ -267,14 +293,18 @@ contains
     target_number=plan%target_number(plan%rank_data%local_targets)
   end subroutine
 
-  ! Collective, optional, CPU only. Keeps the combined matrix in the plan. Every later apply uses it.
+  ! Collective, optional, on the devices of rrq_matrix_r64. Keeps the matrix in the plan. Every later apply uses it. CUDA
+  ! keeps the near and self weights of each layer on the GPU, and still sums mid directly.
   subroutine rrq_store_matrix_r64(plan,info)
     type(rrq_plan), intent(inout), target :: plan
     integer, intent(out) :: info
     info=0
     if(plan%rank_data%nt>0)then
-      info=-6                                        ! no matrix on a GPU
+      info=-6                                        ! no matrix on this device
       if(plan%device=='cpu')call rrq_cpu_matrix_r64(plan%cpu,plan%rank_data,info)
+#ifdef RRQ_CUDA
+      if(plan%device=='cuda')call rrq_cuda_matrix_r64(plan%cuda,plan%rank_data,info)
+#endif
     end if
 #ifdef RRQ_MPI
     if(plan%comm%n>1)call MPI_Allreduce(MPI_IN_PLACE,info,1,MPI_INTEGER,MPI_MIN,plan%comm%id)

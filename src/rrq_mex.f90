@@ -7,16 +7,16 @@ module rrq_mex_state
   integer, save :: ids(32)=0,made=0          ! each plan's number, 0 if free. No number is used twice.
 end module
 
-subroutine rrq_create_r64(nl,kernel,coef,zk,np,nv,ne,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,nt,nn,tx,tnx,patch, &
-    nd,device,id,ball,npair,info)
+subroutine rrq_create(nl,kernel,coef,zk,np,nv,ne,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,nt,nn,tx,tnx,patch, &
+    nd,device,bits,nm,id,ball,npair,info,message)
   use rrq_mex_state
-  use rrq, only: create=>rrq_create_r64, destroy=>rrq_destroy, rrq_patches, rrq_targets, rrq_layer
+  use rrq, only: create=>rrq_create, destroy=>rrq_destroy, rrq_patches, rrq_targets, rrq_layer
   implicit none
-  integer, intent(in) :: nl,kernel(nl),np,nv,ne,nt,nn,patch(nt),nd,device(nd)
+  integer, intent(in) :: nl,kernel(nl),np,nv,ne,nt,nn,patch(nt),nd,device(nd),bits,nm
   complex(r64), intent(in) :: coef(nl),zk(nl)
   real(r64), intent(in) :: sx(3,nv,np),snx(3,nv,np),sw(nv,np),rts(3,nv,np),rps(3,nv,np),r_vert(3,3,np)
   real(r64), intent(in) :: sxbd(3,ne,3,np),sxbd_deriv(3,ne,3,np),tx(3,nt),tnx(3,nn)
-  integer, intent(out) :: id,info
+  integer, intent(out) :: id,info,message(nm)      ! message in ASCII codes, then zeros
   integer(int64), intent(out) :: npair
   real(r64), intent(out) :: ball(4,np)
   type(rrq_patches) :: patches
@@ -24,13 +24,16 @@ subroutine rrq_create_r64(nl,kernel,coef,zk,np,nv,ne,sx,snx,sw,rts,rps,r_vert,sx
   type(rrq_layer) :: layers(nl)
   character(nd) :: name
   integer :: i,p
-  id=0; npair=0; ball=0; info=-1; p=findloc(ids,0,1); if(p==0)return
+  id=0; npair=0; ball=0; message=0; info=-1; p=findloc(ids,0,1); if(p==0)return
   do i=1,nd; name(i:i)=achar(device(i)); end do
   layers%kernel=kernel; layers%coef=coef; layers%zk=zk
   patches%np=np; patches%sx=sx; patches%snx=snx; patches%sw=sw; patches%rts=rts; patches%rps=rps
   patches%r_vert=r_vert; patches%sxbd=sxbd; patches%sxbd_deriv=sxbd_deriv
   targets%nt=nt; targets%tx=tx; targets%patch=patch; if(nn>0)targets%tnx=tnx
-  call create(plans(p),layers,patches,targets,info,device=name)
+  call create(plans(p),layers,patches,targets,info,device=name,bits=bits)
+  if(allocated(plans(p)%message))then
+    do i=1,min(nm,len(plans(p)%message)); message(i)=iachar(plans(p)%message(i:i)); end do
+  end if
   if(info/=0)then; call destroy(plans(p)); return; end if
   made=made+1; id=made; ids(p)=id; npair=plans(p)%npair; ball=plans(p)%ball
 end subroutine

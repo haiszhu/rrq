@@ -5,9 +5,9 @@ include ../test/rrq16/Makefile.rrq16
 MESH := $(OUT)/mesh
 MESH_SRC := src/rrq_device.f90 src/rrq_cpu.f90
 ifneq ($(CPU_ONLY),1)
-MESH_SRC += src/apple_metal/rrq16_metal.f90 src/apple_metal/rrq16_sources.f90 src/apple_metal/rrq_metal.f90
+MESH_SRC += $(addprefix src/apple_metal/,rrq16_metal.f90 rrq16_sources.f90 rrq8_metal.f90 rrq8_tables.f90 rrq_metal.f90)
 MESH_FLAGS := -DRRQ_METAL
-METAL := src/apple_metal/rrq16_metal $(LP)/apple_metal/lap3d_mid $(QA)/apple_metal/qa16_metal \
+METAL := src/apple_metal/rrq16_metal src/apple_metal/rrq8_metal $(LP)/apple_metal/lap3d_mid $(QA)/apple_metal/qa16_metal \
     $(LQ)/linepot16/apple_metal/linepot16_metal $(LQ)/rootfinder16/apple_metal/rf16_metal \
     $(LQ)/solidangle16/apple_metal/sa16_metal $(LQ)/ssqmoments16/apple_metal/ssq16_metal
 METAL_OBJ := $(addprefix $(MESH)/,$(addsuffix .m.o,$(METAL)) $(addsuffix .embed.o,$(METAL)))

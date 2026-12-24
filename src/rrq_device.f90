@@ -62,12 +62,12 @@ module rrq_device
   type(rrq_gpu_mid), public, protected, save, target :: gpu_mid       ! built for GPU runs only
   logical, save :: ready=.false.
 
-  ! info, the same on every rank:  -1 layers or input  -2 order, edge samples or mid levels  -3 device not built in
-  ! -4 no such device  -5 kernel not on this device  -6 no matrix on this device
+  ! info, the same on every rank:  -1 layers or input  -2 order, edge samples, mid levels or precision on this device
+  ! -3 device not built in  -4 no such device  -5 kernel not on this device  -6 no matrix on this device
   ! -100 and below: the kernel's or GPU plan's own code
 contains
-  ! The tables on the reference triangle: nodes, weights, interpolation, edge rules. Built once per run and shared by
-  ! all plans.
+  ! The tables of order 16 on the reference triangle: nodes, weights, interpolation, edge rules. Built once per run and
+  ! shared by all plans. Order 8 has its own in rrq_cuda and rrq_metal.
   subroutine rrq_reference(device,info)
     character(*), intent(in) :: device
     integer, intent(out) :: info
