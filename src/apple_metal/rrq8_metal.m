@@ -1,5 +1,5 @@
 // Order 8 of the local Laplace, Helmholtz and Stokes DLP, SLP, SLPn and DLPn on an
-// Apple GPU in FP32, one plan for all twelve layers (rrq8_metal.metal).
+// Apple GPU in FP32, one plan for all twelve layers (rrq8_metal.S).
 //
 // Setup. The host rounds each patch in its local frame. The GPU then lists each
 // patch's targets by class. For the close targets it fits the 36 Koornwinder modes
@@ -57,7 +57,7 @@ static const double over[8][RULES] = {{2.33, 2.00, 1.70, 1.43, 1.31, 1.26}, {2.1
 // The DLPs on the surface, Stokes last.
 static const double surface[2][RULES] = {{1.70, 1.57, 1.32, 1.14, 1.085, 1.07}, {1.70, 1.52, 1.33, 1.16, 1.095, 1.065}};
 
-// The structures of rrq8_metal.metal.
+// The structures of rrq8_metal.S.
 struct patch {
     float m[3][3], m_lo[3][3], c[3], c_lo[3];
     float alpha, orientation;
@@ -289,7 +289,7 @@ static bool pack(const rrq8_metal_sources *a, const rrq8_metal_tables *t, int q,
     return isfinite(p->bend[3]) && isfinite(p->ball_r2);
 }
 
-// The series of rrq8_metal.metal's phase in y = |k r|^2 and the number of
+// The series of rrq8_metal.S's phase in y = |k r|^2 and the number of
 // their terms, for r up to reach.
 static void pack_waves(const double *zk, double reach, struct tables *t)
 {

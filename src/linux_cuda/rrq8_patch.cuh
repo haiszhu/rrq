@@ -3,12 +3,12 @@
 // weights. Frames and edge polynomials are always formed in FP64.
 #pragma once
 #include "rrq8_cuda.h"
-#include "../patchgeom16/linux_cuda/patchgeom8_routes.cuh"
+#include "../patchgeom16/linux_cuda/vr8_routes.cuh"
 #include "../../external/LineQuaaadrature/src/rootfinder16/linux_cuda/rootfinder8.cuh"
 #include "../../external/LineQuaaadrature/src/linepot16/linux_cuda/edge_weights8.cuh"
 #include "../../external/LineQuaaadrature/src/solidangle16/linux_cuda/asvestas_solid_angle8.cuh"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/qa8_sto3d.cuh"
-#include "../layerpot16/linux_cuda/helm3d_close8.cuh"
+#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/edges_vr8.cuh"
+#include "../layerpot16/linux_cuda/helm3d_close_vr8.cuh"
 #include <cstddef>
 
 namespace rrq8 {

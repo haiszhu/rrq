@@ -3,7 +3,7 @@
 // self pairs and keeps nothing. A stored matrix replaces all but the mid sums.
 #include "rrq8_plan.hpp"
 #include "rrq8_patch.cuh"
-#include "../layerpot16/linux_cuda/layerpot8_mid.cuh"
+#include "../layerpot16/linux_cuda/layerpot_mid_vr8.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

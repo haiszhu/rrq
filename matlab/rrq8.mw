@@ -1,0 +1,23 @@
+@function [pot,info] = rrq8_apply_r64(ikernel,tx,self,sx,snx,sw,rts,rps,sigma,r_vert,sxbd,sxbd_deriv)
+m = size(tx,2);
+nout = 1 + 2*(ikernel == 2 || ikernel == 4);
+if ikernel == 5, nout = 6; end
+nin = 1;
+ncols = nin*36;
+self = double(self);
+# FORTRAN rrq8_apply_r64(int[1] ikernel, int[1] nin, int[1] nout, int64_t[1] m, double[3,m] tx, int[m] self, double[3,36] sx, double[3,36] snx, double[36] sw, double[3,36] rts, double[3,36] rps, double[ncols] sigma, double[3,3] r_vert, double[3,24] sxbd, double[3,24] sxbd_deriv, output double[nout,m] pot, output int[1] info);
+if nout == 1, pot = pot(:); end
+end
+
+@function [uv,weight,tgl,info] = rrq8_reference_r64(margin)
+if nargin < 1, margin = 1.5; end
+# FORTRAN rrq8_reference_r64(double[1] margin, output double[2,36] uv, output double[36] weight, output double[8] tgl, output int[1] info);
+end
+
+@function ud = lp8_lap3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma)
+# FORTRAN lp8_lap3ddlp_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[3,n] snx, double[n] sw, double[n] sigma, output double[m] ud);
+end
+
+@function us = lp8_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma)
+# FORTRAN lp8_lap3dslp_direct_r64(int64_t[1] m, double[3,m] tx, int64_t[1] n, double[3,n] sx, double[n] sw, double[n] sigma, output double[m] us);
+end

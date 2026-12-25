@@ -1,5 +1,5 @@
 #include "rrq16_cuda.hpp"
-#include "../patchgeom16/linux_cuda/patchgeom16_mapped.cuh"
+#include "../patchgeom16/linux_cuda/vr16_mapped.cuh"
 
 namespace rrq16 {
 template<class T,class Sources>

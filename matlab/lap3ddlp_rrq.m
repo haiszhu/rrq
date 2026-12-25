@@ -10,7 +10,7 @@ far = zeros(ntarget,1);
 for patch = 1:npatch
   outside = sum((tx-ball(1:3,patch)).^2,1) >= ball(4,patch);
   outside(136*(patch-1)+(1:136)) = false;
-  far(outside) = far(outside)+lp16_lap3ddlp_direct_r64(nnz(outside),tx(:,outside),136,sx(:,:,patch), ...
+  far(outside) = far(outside)+lp_lap3ddlp_direct_r64(nnz(outside),tx(:,outside),136,sx(:,:,patch), ...
       snx(:,:,patch),sw(:,patch),sigma(:,patch));
 end
 

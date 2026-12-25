@@ -1,5 +1,5 @@
 #include "rrq16_cuda.hpp"
-#include "../patchgeom16/linux_cuda/patchgeom16_routes.cuh"
+#include "../patchgeom16/linux_cuda/vr16_routes.cuh"
 
 namespace rrq16::detail {
 template<class T> void prepare_routes(DeviceBatch<T>& b, bool gather)

@@ -3,7 +3,7 @@
 // Internal contract between geometry packing and the CUDA execution plan.
 // Column-major shapes, P patches, m close pairs, M mid pairs, n=order, q=29n.
 #include "rrq16_cuda.h"
-#include "patchgeom16_cuda.hpp"
+#include "../patchgeom16/include/patchgeom16_cuda.hpp"
 #include <array>
 #include <cstddef>
 #include <memory>

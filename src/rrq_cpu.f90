@@ -1,21 +1,41 @@
-! CPU: the patches one rank holds, on 1 to N threads. One thread works on one patch at a time.
+! CPU: the patches one rank holds, on 1 to N threads. One thread works on one patch at a time, with the kernels of
+! order 16, 8 or 4 by the nodes per patch.
 module rrq_cpu
   use iso_c_binding, only: c_loc, c_f_pointer
   use omp_lib, only: omp_get_thread_num, omp_get_max_threads
   use rrq_device
   use rrq16_mod
+  use rrq8_mod
+#ifdef RRQ_ORDER4
+  use rrq4_mod
+  use quatapprox, only: order4_tables
+#endif
   implicit none
   private
   public :: rrq_cpu_create_r64, rrq_cpu_apply_r64, rrq_cpu_matrix_r64
+  type rrq_workspace                                         ! one thread's work arrays, for the plan's order only
+    type(rrq16_workspace), allocatable :: w16
+    type(rrq8_workspace), allocatable :: w8
+#ifdef RRQ_ORDER4
+    type(rrq4_workspace), allocatable :: w4
+#endif
+  end type
   type, public :: rrq_cpu_plan
     private
     integer :: threads=1
     type(rrq_layer), allocatable :: layers(:)
     integer(int64), allocatable :: tptr(:),tpair(:)          ! the patch-target pairs of each target
-    type(rrq16_workspace), allocatable :: work(:)            ! one per thread
+    type(rrq_workspace), allocatable :: work(:)              ! one per thread
     integer(int64) :: block=0                                ! reals in the matrix for one patch-target pair
     real(r64), allocatable :: A(:)                           ! all matrices, once rrq_store_matrix_r64 has run
   end type
+  ! The tables of orders 8 and 4 on the reference triangle, built once per run. ref16 is in rrq_device.
+  type(rrq8_reference), save :: ref8
+  logical, save :: ready8=.false.
+#ifdef RRQ_ORDER4
+  type(rrq4_reference), save :: ref4
+  logical, save :: ready4=.false.
+#endif
 contains
   subroutine rrq_cpu_create_r64(d,number,layers,rank_data,info)
     type(rrq_cpu_plan), intent(inout), target :: d
@@ -26,7 +46,15 @@ contains
     integer(int64), allocatable :: at(:)
     integer(int64) :: c,pairs
     integer :: k,t
-    info=0; k=layers(1)%kernel; d%layers=layers
+    k=layers(1)%kernel; d%layers=layers; info=0
+    if(size(rank_data%patches%sx,2)==36.and..not.ready8)then; call rrq8_reference_r64(ref8,info); ready8=info==0; end if
+#ifdef RRQ_ORDER4
+    if(size(rank_data%patches%sx,2)==10.and..not.ready4)then
+      call rrq4_reference_r64(ref4,info); ready4=info==0
+      call order4_tables()                                   ! filled here, before any thread needs them
+    end if
+#endif
+    if(info/=0)then; info=-100-abs(info); return; end if
     d%threads=number; if(number<1)d%threads=omp_get_max_threads()
     d%block=int(rrq_nout(k),int64)*rrq_nin(k)*size(rank_data%patches%sx,2)*merge(2,1,rrq_helm(k))
     pairs=size(rank_data%local_targets,kind=int64)
@@ -83,8 +111,8 @@ contains
       pair_pot(:,i:j)=0; tim=0
       do l=1,size(d%layers)
         associate(y=>d%layers(l),g=>rank_data%patches,w=>d%work(omp_get_thread_num()+1))
-          call rrq16_apply_r64(y%kernel,m,tx,self,g%sx(:,:,p),g%snx(:,:,p),g%sw(:,p),g%rts(:,:,p),g%rps(:,:,p), &
-              nin,nout,ref16,w,tim,err,sigma=rsigma,pot=pot1,zsigma=zsigma,zpot=zpot1,zpars=[y%zk],tnx=tnx, &
+          call rrq_apply_r64(y%kernel,m,tx,self,g%sx(:,:,p),g%snx(:,:,p),g%sw(:,p),g%rts(:,:,p),g%rps(:,:,p), &
+              nin,nout,w,tim,err,sigma=rsigma,pot=pot1,zsigma=zsigma,zpot=zpot1,zpars=[y%zk],tnx=tnx, &
               r_vert=g%r_vert(:,:,p),sxbd=g%sxbd(:,:,:,p),sxbd_deriv=g%sxbd_deriv(:,:,:,p))
           if(err/=0)then; info=min(info,-100-abs(err)); exit; end if
           if(helm)then; zpair_pot(:,i:j)=zpair_pot(:,i:j)+y%coef*zpot1(:,:m)
@@ -136,8 +164,8 @@ contains
       k=(i-1)*d%block; n=m*d%block; B(k+1:k+n)=0; tim=0      ! this patch's matrix is n reals, after the first k
       do l=1,size(d%layers)
         associate(y=>d%layers(l),g=>rank_data%patches,w=>d%work(omp_get_thread_num()+1))
-          call rrq16_matrix_r64(y%kernel,m,tx,self,g%sx(:,:,p),g%snx(:,:,p),g%sw(:,p),g%rts(:,:,p),g%rps(:,:,p), &
-              nin,nout,ref16,w,tim,err,A=A1,zA=zA1,zpars=[y%zk],tnx=tnx, &
+          call rrq_matrix_r64(y%kernel,m,tx,self,g%sx(:,:,p),g%snx(:,:,p),g%sw(:,p),g%rts(:,:,p),g%rps(:,:,p), &
+              nin,nout,w,tim,err,A=A1,zA=zA1,zpars=[y%zk],tnx=tnx, &
               r_vert=g%r_vert(:,:,p),sxbd=g%sxbd(:,:,:,p),sxbd_deriv=g%sxbd_deriv(:,:,:,p))
           if(err/=0)then; info=min(info,-100-abs(err)); exit; end if
           if(helm)then; zB(k/2+1:(k+n)/2)=zB(k/2+1:(k+n)/2)+y%coef*zA1(:n/2)
@@ -147,5 +175,82 @@ contains
     end do
     !$omp end parallel
     if(info==0.and..not.present(A))call move_alloc(kept,d%A)
+  end subroutine
+
+  ! One layer on one patch: rrq16_apply_r64, rrq8_apply_r64 or rrq4_apply_r64 by the nodes of the patch, with their
+  ! arguments. Only the tables are not passed, since they go with the order. Private here: the rrq_apply_r64 that users
+  ! call, in rrq.f90, takes a plan of many patches.
+  subroutine rrq_apply_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,work,timeinfo,info, &
+      sigma,pot,zsigma,zpot,rpars,zpars,tnx,r_vert,sxbd,sxbd_deriv)
+    integer, intent(in) :: ikernel,nin,nout
+    integer(int64), intent(in) :: m
+    real(r64), intent(in) :: tx(3,m),sx(3,*),snx(3,*),rts(3,*),rps(3,*)
+    logical, intent(in) :: self(m)
+    real(r64), intent(in), contiguous :: sw(:)
+    type(rrq_workspace), intent(inout) :: work
+    real(r64), intent(inout) :: timeinfo(10)
+    integer, intent(out) :: info
+    real(r64), intent(in), optional :: sigma(nin,*)
+    real(r64), intent(inout), optional :: pot(nout,*)
+    complex(r64), intent(in), optional :: zsigma(nin,*)
+    complex(r64), intent(inout), optional :: zpot(nout,*)
+    real(r64), intent(in), optional :: rpars(:),tnx(3,m),r_vert(3,3)
+    complex(r64), intent(in), optional :: zpars(:)
+    real(r64), intent(in), optional, contiguous, target :: sxbd(:,:,:),sxbd_deriv(:,:,:)
+    real(r64), pointer, contiguous :: edge(:,:,:),edge_deriv(:,:,:)
+    edge=>null(); edge_deriv=>null()                         ! without samples the kernels interpolate the edges
+    if(present(sxbd))then; if(size(sxbd,2)>0)then; edge=>sxbd; edge_deriv=>sxbd_deriv; end if; end if
+    select case(size(sw))
+    case(136)
+      if(.not.allocated(work%w16))allocate(work%w16)
+      call rrq16_apply_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,ref16,work%w16,timeinfo,info, &
+          sigma,pot,zsigma,zpot,rpars,zpars,tnx,r_vert,edge,edge_deriv)
+    case(36)
+      if(.not.allocated(work%w8))allocate(work%w8)
+      call rrq8_apply_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,ref8,work%w8,timeinfo,info, &
+          sigma,pot,zsigma,zpot,rpars,zpars,tnx,r_vert,edge,edge_deriv)
+#ifdef RRQ_ORDER4
+    case(10)
+      if(.not.allocated(work%w4))allocate(work%w4)
+      call rrq4_apply_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,ref4,work%w4,timeinfo,info, &
+          sigma,pot,zsigma,zpot,rpars,zpars,tnx,r_vert,edge,edge_deriv)
+#endif
+    end select
+  end subroutine
+
+  subroutine rrq_matrix_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,work,timeinfo,info, &
+      A,zA,rpars,zpars,tnx,r_vert,sxbd,sxbd_deriv)
+    integer, intent(in) :: ikernel,nin,nout
+    integer(int64), intent(in) :: m
+    real(r64), intent(in) :: tx(3,m),sx(3,*),snx(3,*),rts(3,*),rps(3,*)
+    logical, intent(in) :: self(m)
+    real(r64), intent(in), contiguous :: sw(:)
+    type(rrq_workspace), intent(inout) :: work
+    real(r64), intent(inout) :: timeinfo(10)
+    integer, intent(out) :: info
+    real(r64), intent(inout), optional :: A(nout*m,*)
+    complex(r64), intent(inout), optional :: zA(nout*m,*)
+    real(r64), intent(in), optional :: rpars(:),tnx(3,m),r_vert(3,3)
+    complex(r64), intent(in), optional :: zpars(:)
+    real(r64), intent(in), optional, contiguous, target :: sxbd(:,:,:),sxbd_deriv(:,:,:)
+    real(r64), pointer, contiguous :: edge(:,:,:),edge_deriv(:,:,:)
+    edge=>null(); edge_deriv=>null()                         ! without samples the kernels interpolate the edges
+    if(present(sxbd))then; if(size(sxbd,2)>0)then; edge=>sxbd; edge_deriv=>sxbd_deriv; end if; end if
+    select case(size(sw))
+    case(136)
+      if(.not.allocated(work%w16))allocate(work%w16)
+      call rrq16_matrix_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,ref16,work%w16,timeinfo,info, &
+          A,zA,rpars,zpars,tnx,r_vert,edge,edge_deriv)
+    case(36)
+      if(.not.allocated(work%w8))allocate(work%w8)
+      call rrq8_matrix_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,ref8,work%w8,timeinfo,info, &
+          A,zA,rpars,zpars,tnx,r_vert,edge,edge_deriv)
+#ifdef RRQ_ORDER4
+    case(10)
+      if(.not.allocated(work%w4))allocate(work%w4)
+      call rrq4_matrix_r64(ikernel,m,tx,self,sx,snx,sw,rts,rps,nin,nout,ref4,work%w4,timeinfo,info, &
+          A,zA,rpars,zpars,tnx,r_vert,edge,edge_deriv)
+#endif
+    end select
   end subroutine
 end module

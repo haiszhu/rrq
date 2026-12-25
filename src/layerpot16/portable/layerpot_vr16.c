@@ -1,0 +1,36 @@
+/* The order-16 kernels of orders/vr16.f90 where no platform has its own: each one declines, and the caller goes on with
+ * the plain code of the top file. */
+#define DECLINE(name) int name(void) { return 1; }
+DECLINE(lp16_lap3d_backend_r64)
+DECLINE(lp16_lap3dn_backend_r64)
+DECLINE(lp16_lap3ddlpnn_backend_r64)
+DECLINE(lp16_sto3d_backend_r64)
+DECLINE(lp16_sto3dn_backend_r64)
+DECLINE(lp16_helm3d_backend_r64)
+DECLINE(lp16_helm3dn_backend_r64)
+DECLINE(lp16_interpolate136)
+DECLINE(lp16_helm3ddlp_paired_matrix_r64)
+DECLINE(lp16_helm3ddlp_split_apply_r64)
+DECLINE(lp16_helm3ddlp_split_r64)
+DECLINE(lp16_helm3ddlpn_paired_matrix_r64)
+DECLINE(lp16_helm3ddlpn_split_apply_r64)
+DECLINE(lp16_helm3ddlpn_split_r64)
+DECLINE(lp16_helm3dslp_paired_matrix_r64)
+DECLINE(lp16_helm3dslp_split_apply_r64)
+DECLINE(lp16_helm3dslp_split_r64)
+DECLINE(lp16_helm3dslpn_paired_matrix_r64)
+DECLINE(lp16_helm3dslpn_split_apply_r64)
+DECLINE(lp16_helm3dslpn_split_r64)
+DECLINE(lp16_lap3ddlp_paired_matrix_r64)
+DECLINE(lp16_lap3ddlpn_paired_matrix_r64)
+DECLINE(lp16_lap3ddlpnn_paired_matrix_r64)
+DECLINE(lp16_lap3dslp_paired_matrix_r64)
+DECLINE(lp16_lap3dslpn_paired_matrix_r64)
+DECLINE(lp16_sto3ddlp_paired_matrix_r64)
+DECLINE(lp16_sto3ddlpn_edge_r64)
+DECLINE(lp16_sto3ddlpn_paired_matrix_r64)
+DECLINE(lp16_sto3dslp_paired_matrix_r64)
+DECLINE(lp16_sto3dslpn_paired_matrix_r64)
+
+/* A negative distance declines. */
+double lp16_helm3ddlp_rmax_r64(void) { return -1; }

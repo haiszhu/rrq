@@ -27,7 +27,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-/* Arm FP64 AdvSIMD subset, modified for layerpot16 (see ARM_MATH_PROVENANCE.md).
+/* Arm FP64 AdvSIMD subset, modified for layerpot16.
  * Copyright (c) 2019-2024, Arm Limited.
  * SPDX-License-Identifier: MIT
  * Coefficients and reductions from v25.07; explicit NEON, private Apple ABI.

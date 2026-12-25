@@ -1,6 +1,5 @@
 #include "laplace_backend.h"
 #include "compensated_sum.h"
-#include <stdlib.h>
 
 /* Keep a short panel of columns active at once. In particular the 6235-row
  * rule otherwise needs 136 independent load streams. Carry both parts of
@@ -52,17 +51,10 @@ void lp16_interpolate136_avx2(size_t n, const double *p, const double *sigma, do
     }
 }
 
-/* Keep the SME availability ABI for shared callers and validation utilities. */
-int lp16_gemv136_sme_available(void)
+// rho = P sigma for lp_regions.f90.
+int lp16_interpolate136(size_t n, const double *p, const double *sigma, double *rho)
 {
+    if (!lp16_x86_avx2_enabled()) return 1;
+    lp16_interpolate136_avx2(n, p, sigma, rho);
     return 0;
-}
-
-void lp16_gemv136_sme(size_t n, const double *matrix, const double *density, double *output)
-{
-    (void)n;
-    (void)matrix;
-    (void)density;
-    (void)output;
-    abort();
 }

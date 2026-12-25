@@ -2,6 +2,11 @@
 *.mexmaci64
 *.mexmaca64
 *.mexa64
+/matlab/rrq8_*_r64.m
+/matlab/lp8_lap3d*_direct_r64.m
+/matlab/lp_lap3d*_direct_r64.m
+/matlab/lp_helm3d*_direct_r64.m
+/matlab/lp_sto3d*_direct_r64.m
 /matlab/rrq16_*_r64.m
 /matlab/rrq_*_r64.m
 /matlab/rrq_create.m

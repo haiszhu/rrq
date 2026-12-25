@@ -4,9 +4,9 @@ program helm3d
   use ieee_arithmetic, only: ieee_is_finite
   use rrq16_mod, only: rrq16_reference, rrq16_workspace, rrq16_reference_r64, rrq16_apply_r64, rrq16_matrix_r64, &
        RRQ16_HELM3DDLP, RRQ16_HELM3DSLP, RRQ16_HELM3DSLPN, RRQ16_HELM3DDLPN
-  use patchgeom16, only: pg16_upsample_r64, pg16_bounds_r64, pg16_candidate_r64
-  use lp16_helm3d_mod, only: lp16_helm3ddlp_direct_r64, lp16_helm3dslp_direct_r64, &
-       lp16_helm3dslpn_direct_r64, lp16_helm3ddlpn_direct_r64
+  use patchgeom, only: pg_upsample_r64, pg_bounds_r64, pg_candidate_r64
+  use lp_helm3d_mod, only: lp_helm3ddlp_direct_r64, lp_helm3dslp_direct_r64, &
+       lp_helm3dslpn_direct_r64, lp_helm3ddlpn_direct_r64
   implicit none
   integer, parameter :: grid=8, nv=136, gl=16, np=12*grid**2, nt=nv*np
   complex(dp), parameter :: zk=(2._dp,3._dp), one=(1._dp,0._dp), zero=(0._dp,0._dp)
@@ -119,13 +119,13 @@ program helm3d
       txc(:,:m)=tx(:,ids)
       select case(kernel)
       case(RRQ16_HELM3DDLP)
-        call lp16_helm3ddlp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%x,s%sw,zk,s%sigma(1,:),val(1,:m))
+        call lp_helm3ddlp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%x,s%sw,zk,s%sigma(1,:),val(1,:m))
       case(RRQ16_HELM3DSLP)
-        call lp16_helm3dslp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%sw,zk,s%sigma(1,:),val(1,:m))
+        call lp_helm3dslp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%sw,zk,s%sigma(1,:),val(1,:m))
       case(RRQ16_HELM3DSLPN)
-        call lp16_helm3dslpn_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%sw,zk,s%sigma(1,:),val(:,:m))
+        call lp_helm3dslpn_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%sw,zk,s%sigma(1,:),val(:,:m))
       case(RRQ16_HELM3DDLPN)
-        call lp16_helm3ddlpn_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%x,s%sw,zk,s%sigma(1,:),val(:,:m))
+        call lp_helm3ddlpn_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%x,s%sw,zk,s%sigma(1,:),val(:,:m))
       end select
       far(:,ids)=far(:,ids)+val(:,:m)
     end associate
@@ -182,11 +182,11 @@ contains
     integer, parameter :: n1=171
     real(dp) :: x(3,n1), normal(3,n1), w(n1), c(3,1), rad(1), center(3), r2, d(3)
     integer :: j, status
-    call pg16_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:n1,:),ref%mid_w(:n1),x,normal,w,status)
+    call pg_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:n1,:),ref%mid_w(:n1),x,normal,w,status)
     if (status/=0) error stop 'L1 geometry failed'
-    call pg16_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,status)
+    call pg_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,status)
     if (status/=0) error stop 'L1 bounds failed'
-    call pg16_candidate_r64(s%x,w,center,r2,status,c(:,1),rad(1))
+    call pg_candidate_r64(s%x,w,center,r2,status,c(:,1),rad(1))
     if (status/=0) error stop 'Candidate sphere failed'
     if (kernel==RRQ16_HELM3DDLPN) r2=max(r2,2.00_dp**2*sum(w))
     do j=1,nt

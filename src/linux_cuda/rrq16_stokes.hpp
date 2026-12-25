@@ -1,6 +1,6 @@
 #pragma once
-#include "patchgeom16_cuda.hpp"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/qa16_cuda.h"
+#include "../patchgeom16/include/patchgeom16_cuda.hpp"
+#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/launch.h"
 
 namespace rrq16::detail {
 // Borrow the same geometry, factors, quadrature and ordered output lists as

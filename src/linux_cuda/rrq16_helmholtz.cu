@@ -1,5 +1,5 @@
 #include "rrq16_helmholtz.hpp"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/qa16_cuda.h"
+#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/launch.h"
 #include <algorithm>
 #include <climits>
 #include <stdexcept>

@@ -36,7 +36,7 @@
 #import "rrq16_metal.h"
 #import "../layerpot16/apple_metal/lp16_metal.h"
 #import "../../external/LineQuaaadrature/src/linepot16/apple_metal/linepot16_metal.h"
-#import "../../external/QuatApproximation/src/quatapprox16/apple_metal/qa16_metal.h"
+#import "../../external/QuatApproximation/src/quatapprox16/apple_metal/launch.h"
 #import "../../external/LineQuaaadrature/src/rootfinder16/apple_metal/rf16_metal.h"
 #import "../../external/LineQuaaadrature/src/solidangle16/apple_metal/sa16_metal.h"
 #import "../../external/LineQuaaadrature/src/ssqmoments16/apple_metal/ssq16_metal.h"

@@ -60,7 +60,7 @@ public:
 struct Gather { Array<int> offsets,pair; };
 
 // Optional host copy for returning pair values. Same segment ordering
-// and zero-based IDs as Fortran pg16_batch. Keep this across density calls.
+// and zero-based IDs as Fortran pg_batch. Keep this across density calls.
 struct Batch {
     int targets;
     std::vector<std::int64_t> mid_ptr,close_ptr;

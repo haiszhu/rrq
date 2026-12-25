@@ -11,11 +11,10 @@ module rrq
   use rrq_cuda
 #endif
 #ifdef RRQ_MPI
-  use mpi_f08, only: MPI_Comm, MPI_Datatype, MPI_DOUBLE_PRECISION, MPI_INTEGER, MPI_MIN, MPI_IN_PLACE, &
+  use mpi_f08, only: MPI_Comm, MPI_Datatype, MPI_DOUBLE_PRECISION, MPI_INTEGER, MPI_MAX, MPI_MIN, MPI_IN_PLACE, &
       MPI_Comm_rank, MPI_Comm_size, MPI_Type_contiguous, MPI_Type_commit, MPI_Type_free, &
       MPI_Allgather, MPI_Allgatherv, MPI_Allreduce, MPI_Alltoall, MPI_Alltoallv
 #endif
-  use rrq16_mod, only: RRQ16_LAP3DDLPN, RRQ16_LAP3DDLPNN, RRQ16_HELM3DDLPN
   use iso_c_binding, only: c_loc, c_f_pointer
   use omp_lib, only: omp_get_wtime
   implicit none
@@ -40,7 +39,7 @@ module rrq
     ! outside |x-center|^2 < r2, except those that lie on the patch.
     real(r64), allocatable :: ball(:,:)
     integer(int64) :: npair=0                        ! patch-target pairs this rank evaluates, for the matrix's size
-    character(:), allocatable :: message             ! why an order-8 plan failed, on the rank with the GPU
+    character(:), allocatable :: message             ! why there is no plan, if known. From a GPU, on its rank only
     integer, private :: np=0,nt=0,nv=0,nin=0,nout=0  ! the caller's patches and targets, the sizes of sigma and pot
     logical, private :: helm=.false.                 ! complex sigma, pot and A
     type(comm_t), private :: comm
@@ -58,11 +57,14 @@ module rrq
   end type
 contains
 
-  ! Collective. info is the same on every rank. The nodes per patch choose the order:
-  !   136  order 16, FP64, on every device. Edges have 16 samples, or all 464 with the refined panels.
-  !    36  order 8, on CUDA and Metal. Edges have 8 samples, or none and then follow from the nodes. The plan holds the
-  !        geometry and no list of patch-target pairs. On CUDA bits=32 takes the sums in FP32 and near and self in FP64.
-  !        Metal has only bits=32, with all in FP32.
+  ! Collective. info is the same on every rank. The caller chooses
+  !   order      by the nodes per patch: 136 is order 16, 36 is order 8, 10 is order 4
+  !   device     'cpu:12', 'metal:0' or 'cuda:0'
+  !   precision  bits=64 or 32
+  !   layers     any sum of kernels from one family: Laplace, Helmholtz or Stokes
+  ! rrq_table in rrq_device.f90 lists the combinations that run. All others return info=-2 or -5, and never run as
+  ! something else. Edges have 16 samples at order 16, or all 464 with the refined panels, 8 at order 8 and 4 at order 4.
+  ! They may have none on the CPU and at order 8, and then follow from the nodes.
   subroutine rrq_create(plan,layers,patches,targets,info,comm,device,bits)
     type(rrq_plan), intent(inout), target :: plan
     type(rrq_layer), intent(in) :: layers(:)
@@ -71,14 +73,15 @@ contains
     integer, intent(out) :: info
     integer, intent(in), optional :: comm            ! an MPI communicator, comm%mpi_val with mpi_f08
     character(*), intent(in), optional :: device     ! 'cpu:12', 'metal:0' or 'cuda:0', the same kind on every rank
-    integer, intent(in), optional :: bits            ! precision of the sums, 64 unless given. 32 for order 8 only
+    integer, intent(in), optional :: bits            ! precision of the sums, 64 unless given
     character(64) :: text
     character(8) :: name
     integer, allocatable :: ranks(:,:),owner(:),here(:),on(:),last(:),at(:),ids(:)
     integer(int64), allocatable :: ptr(:)
     integer(int64) :: c
     real(r64), allocatable :: all_balls(:,:),x(:,:),xs(:,:),xr(:,:)
-    real(r64) :: factor,farthest
+    real(r64) :: factor,farthest,small
+    logical :: listed
     type(route_t) :: tr
     integer :: b,first,i,k,me,mine(7),n,ne,np,nt,number,nv,p,ptot,r,t,w
     call rrq_destroy(plan)
@@ -124,13 +127,17 @@ contains
     nv=maxval(ranks(6,:)); ne=maxval(ranks(7,:)); ptot=sum(ranks(4,:)); b=64; if(present(bits))b=bits
     if(info==0)then
       if(any(ranks(4,:)>0.and.(ranks(6,:)/=nv.or.ranks(7,:)/=ne)))info=-2
-      select case(nv)
-      case(136); if(b/=64)info=-2
-      case(36)
-        if(all(name/=['cuda ','metal']).or.all(ne/=[0,8]).or.all(b/=[32,64]))info=-2
-        if(name=='metal'.and.b/=32)then; info=-2; plan%message='order 8 on Metal is in FP32 and needs bits=32'; end if
-      case default; info=-2
-      end select
+      if(info==0)then
+        info=rrq_supported(nv,name,b,layers%kernel); if(info/=0)plan%message=rrq_refusal(nv,name,b,info)
+      end if
+      if(info==0)then                                ! samples per edge
+        select case(nv)
+        case(136); if(all(ne/=[16,464]).and..not.(ne==0.and.name=='cpu'))info=-2
+        case(36); if(all(ne/=[0,8]))info=-2
+        case(10); if(all(ne/=[0,4]))info=-2
+        end select
+        if(info/=0)plan%message='samples per edge: 16 or 464 at order 16, 8 at order 8, 4 at order 4'
+      end if
     end if
     if(info==0.and.nv==136)call rrq_reference(name,info)
     if(info==0.and.plan%nt>0)then; if(any(targets%patch<0.or.targets%patch>ptot))info=-1; end if
@@ -138,14 +145,11 @@ contains
     ! The local ball of each patch, by one rule for all devices. Targets inside it are mid, near or self. The far sum
     ! takes the others.
     !   center   the mean of the patch's nodes
-    !   radius   1.75 sqrt(area), or 2.00 sqrt(area) if a layer is Laplace DLPn or DLPnn or Helmholtz DLPn.
-    !            On a thin patch, at least 1.4 times the distance to its farthest vertex.
-    !            For order 8, 2.50 sqrt(area).
+    !   radius   rrq_radius times sqrt(area), the largest of the layers. On a thin patch, at least 1.4 times the distance
+    !            to its farthest vertex.
     allocate(plan%ball(4,plan%np))
     if(info==0)then
-      factor=1.75_r64
-      if(any(layers%kernel==RRQ16_LAP3DDLPN.or.layers%kernel==RRQ16_LAP3DDLPNN.or.layers%kernel==RRQ16_HELM3DDLPN))factor=2
-      if(nv==36)factor=2.5_r64
+      factor=maxval(rrq_radius(nv,layers%kernel,.false.))
       !$omp parallel do private(i,farthest) reduction(min:info)
       do p=1,plan%np
         plan%ball(:3,p)=sum(patches%sx(:,:,p),2)/nv
@@ -159,6 +163,20 @@ contains
 #endif
     if(info/=0)return
     plan%nv=nv; plan%nin=rrq_nin(k); plan%nout=rrq_nout(k); plan%helm=rrq_helm(k)
+    allocate(x(3,plan%nt),on(plan%nt)); if(plan%nt>0)then; x=targets%tx; on=targets%patch; end if
+    allocate(all_balls(4,ptot)); if(n==1)all_balls=plan%ball
+#ifdef RRQ_MPI
+    if(n>1)call MPI_Allgatherv(plan%ball,4*plan%np,MPI_DOUBLE_PRECISION,all_balls,4*ranks(4,:), &
+        [(4*sum(ranks(4,:r-1)),r=1,n)],MPI_DOUBLE_PRECISION,plan%comm%id)
+#endif
+
+    ! Order 4: that radius is for targets off the surface. A patch keeps it as far as such targets reach, and takes a
+    ! smaller one if all are on the surface.
+    small=maxval(rrq_radius(nv,layers%kernel,.true.)); first=sum(ranks(4,:me-1))
+    if(small<factor)then
+      call rrq_surface_balls_r64(plan%comm,ranks(4,:),first,small,patches,x,on,rrq_group(k)==7,targets%tnx,all_balls)
+      plan%ball(4,:)=all_balls(4,first+1:first+plan%np)
+    end if
 
     ! Which rank, from 1 to n, evaluates each patch. Fixed before the run. A hard-coded split over several devices goes here.
     owner=[(1,p=1,ptot)]                             ! one GPU: the whole mesh on rank 0
@@ -185,15 +203,10 @@ contains
         call send(plan%comm,s,9*ne,patches%sxbd,m%sxbd,np); call send(plan%comm,s,9*ne,patches%sxbd_deriv,m%sxbd_deriv,np)
       end if
 
-      ! Send each target once to every rank with a patch it is local to. For this, every rank gets all balls. For order 8,
-      ! send all targets to the GPU, which finds the pairs itself.
-      allocate(all_balls(4,ptot)); if(n==1)all_balls=plan%ball
-#ifdef RRQ_MPI
-      if(n>1)call MPI_Allgatherv(plan%ball,4*plan%np,MPI_DOUBLE_PRECISION,all_balls,4*ranks(4,:), &
-          [(4*sum(ranks(4,:r-1)),r=1,n)],MPI_DOUBLE_PRECISION,plan%comm%id)
-#endif
-      allocate(x(3,plan%nt),on(plan%nt)); if(plan%nt>0)then; x=targets%tx; on=targets%patch; end if
-      if(nv==136)then; call local(x,on,all_balls,ptr,ids)
+      ! Send each target once to every rank with a patch it is local to. For this, every rank gets all balls. At order 8
+      ! on a GPU, send all targets, and the GPU finds the pairs itself.
+      listed=name=='cpu'.or.nv==136
+      if(listed)then; call local(x,on,all_balls,ptr,ids)
       else; ids=[(t,t=1,plan%nt)]; ptr=[1_int64,(1_int64+plan%nt,p=1,ptot)]; end if      ! all of them under patch 1
       allocate(tr%item(size(ids)),tr%send_count(n)); last=[(0,t=1,plan%nt)]; k=0
       do r=1,n
@@ -233,7 +246,7 @@ contains
       if(w==8)then; allocate(d%tnx(3,nt)); d%tnx(:,tr%slot)=xr(6:,:); end if
       on(tr%slot)=on
       plan%pot_route=route_t(tr%slot,tr%item,tr%recv_count,tr%send_count)
-      if(nv==136)then; call local(d%tx,on,d%ball,d%local_start,d%local_targets)
+      if(listed)then; call local(d%tx,on,d%ball,d%local_start,d%local_targets)
       else; d%local_start=[(1_int64,p=1,np+1)]; allocate(d%local_targets(0)); end if     ! the GPU counts, below
     end associate
     if(nt>0)then
@@ -369,6 +382,87 @@ contains
     call rrq_cuda_destroy(plan%cuda)
 #endif
     plan=blank                                       ! frees everything else
+  end subroutine
+
+  ! Shrinks the balls of all patches, given for targets off the surface, to those for targets on it, where a patch has no
+  ! others. For order 4, use the smaller ball:
+  !   radius   small times sqrt(area), and at least the Bernstein ellipses of the edges at 2.15
+  ! A target y inside the old ball and outside the small one is on the surface for this patch if on(t)>0 and it lies on
+  ! the patch continued as a quadric. With d=y-x0 from the centroid node, n the normal there and Q fitted to the nodes:
+  !   |n.d-d.Q.d| <= 0.0003 sqrt(area)+e,     e = 8 K |d|^3 + 2 |d.Q.d|^3/|d|^2
+  ! K |d|^3 is the rms misfit at the nodes continued as a cubic. 8 times that holds the targets of 1:1:3 ellipsoids. The
+  ! last term is twice what a sphere adds to its quadric. So a target on another sheet nearby is off. For Stokes traction, the target's normal must also be the quadric's, up to
+  ! an angle of 0.01+4e/|d|. If any target is off, the ball reaches the farthest of those. The caller's far sum uses
+  ! the same ball.
+  subroutine rrq_surface_balls_r64(c,count,first,small,patches,x,on,traction,tnx,ball)
+    type(comm_t), intent(in) :: c
+    integer, intent(in) :: count(:),first,on(:)      ! patches of each rank and before this one, the patch under each target
+    real(r64), intent(in) :: small,x(:,:)
+    type(rrq_patches), intent(in) :: patches         ! this rank's
+    logical, intent(in) :: traction
+    real(r64), intent(in), allocatable :: tnx(:,:)
+    real(r64), intent(inout) :: ball(:,:)            ! (4, all patches), the same on every rank
+    real(r64), allocatable :: mine(:,:),all(:,:),r2(:)       ! radius squared, x0, n, Q, K and 0.0003 sqrt(area)
+    integer(int64), allocatable :: ptr(:)
+    integer, allocatable :: ids(:)
+    real(r64) :: a,d(3),e(3,2),g(3),q,s,b(3),m(3,3),h(size(patches%sx,2)),uv(2,size(patches%sx,2)),v(3)
+    integer(int64) :: j
+    integer :: i,np,p,t
+    np=size(ball,2); allocate(mine(18,count(c%rank+1)),all(18,np))
+    !$omp parallel do private(a,b,d,e,g,h,i,m,q,uv,v)
+    do p=1,size(mine,2)
+      associate(sx=>patches%sx(:,:,p),n=>patches%snx(:,1,p),vert=>patches%r_vert(:,:,p),c0=>ball(:3,first+p))
+        a=sum(patches%sw(:,p)); q=small*sqrt(a)
+        do i=1,3
+          g=vert(:,mod(i,3)+1)-vert(:,i); q=max(q,0.25_r64*(2.15_r64+1/2.15_r64)*norm2(g)+norm2(vert(:,i)+g/2-c0))
+        end do
+        ! Heights h=n.d over the tangent plane and coordinates uv in it, then the least squares for h=b.(u^2,uv,v^2).
+        g=patches%rts(:,1,p); e(:,1)=g-n*dot_product(n,g); e(:,1)=e(:,1)/norm2(e(:,1)); e(:,2)=cross(n,e(:,1)); m=0; b=0
+        do i=1,size(h)
+          d=(sx(:,i)-sx(:,1))/sqrt(a); h(i)=dot_product(n,d); uv(:,i)=matmul(d,e)
+          v=[uv(1,i)**2,uv(1,i)*uv(2,i),uv(2,i)**2]; b=b+h(i)*v; m=m+spread(v,2,3)*spread(v,1,3)
+        end do
+        g=cross(m(:,2),m(:,3))
+        b=[dot_product(b,g),dot_product(b,cross(m(:,3),m(:,1))),dot_product(b,cross(m(:,1),m(:,2)))]/dot_product(m(:,1),g)
+        h=h-b(1)*uv(1,:)**2-b(2)*uv(1,:)*uv(2,:)-b(3)*uv(2,:)**2
+        m=matmul(matmul(e,reshape([b(1),b(2)/2,b(2)/2,b(3)],[2,2])),transpose(e))/sqrt(a)
+        mine(:,p)=[q**2,sx(:,1),n,m,sqrt(sum(h**2)/sum(sum(uv**2,1)**3))/a,0.0003_r64*sqrt(a)]
+      end associate
+    end do
+    all=0; if(c%n==1)all=mine
+#ifdef RRQ_MPI
+    if(c%n>1)call MPI_Allgatherv(mine,size(mine),MPI_DOUBLE_PRECISION,all,18*count,[(18*sum(count(:i-1)),i=1,c%n)], &
+        MPI_DOUBLE_PRECISION,c%id)
+#endif
+    r2=min(ball(4,:),all(1,:)); call local(x,on,ball,ptr,ids)
+    !$omp parallel do schedule(dynamic,16) private(a,d,g,j,q,s,t)
+    do p=1,np
+      associate(y=>all(:,p))
+        do j=ptr(p),ptr(p+1)-1
+          t=ids(j); a=sum((x(:,t)-ball(:3,p))**2); if(a<r2(p).or.on(t)==p)cycle
+          if(on(t)>0)then
+            d=x(:,t)-y(2:4); g=matmul(reshape(y(8:16),[3,3]),d); q=dot_product(d,g); s=norm2(d)
+            q=8*y(17)*s**3+2*abs(q)**3/s**2-abs(dot_product(y(5:7),d)-q)       ! e less the height over the quadric
+            if(q+y(18)>=0)then
+              if(.not.traction)cycle
+              s=0.01_r64+4*(q+abs(dot_product(y(5:7),d)-dot_product(d,g)))/s; g=y(5:7)-2*g
+              if(norm2(cross(g,tnx(:,t)))<=s*norm2(g))cycle
+            end if
+          end if
+          r2(p)=a*(1+1e-8_r64)                       ! clear of rounding in the caller's far sum
+        end do
+      end associate
+    end do
+#ifdef RRQ_MPI
+    if(c%n>1)call MPI_Allreduce(MPI_IN_PLACE,r2,np,MPI_DOUBLE_PRECISION,MPI_MAX,c%id)
+#endif
+    ball(4,:)=min(ball(4,:),r2)
+  contains
+    pure function cross(a,b) result(w)
+      real(r64), intent(in) :: a(3),b(3)
+      real(r64) :: w(3)
+      w=[a(2)*b(3)-a(3)*b(2),a(3)*b(1)-a(1)*b(3),a(1)*b(2)-a(2)*b(1)]
+    end function
   end subroutine
 
   ! The targets local to each ball: |x-c|^2 < r2, plus those with on(t)=p, which lie on patch p. Those of ball p are

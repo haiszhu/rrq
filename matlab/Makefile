@@ -1,43 +1,47 @@
-# Apple Silicon. Run make mex, or make mex CPU_ONLY=1.
-include ../test/rrq16/Makefile.rrq16
+# Run make mex, or make mex CPU_ONLY=1 to omit Metal or CUDA.
+include ../src/Makefile
 .DEFAULT_GOAL := mex
-
-MESH := $(OUT)/mesh
-MESH_SRC := src/rrq_device.f90 src/rrq_cpu.f90
-ifneq ($(CPU_ONLY),1)
-MESH_SRC += $(addprefix src/apple_metal/,rrq16_metal.f90 rrq16_sources.f90 rrq8_metal.f90 rrq8_tables.f90 rrq_metal.f90)
-MESH_FLAGS := -DRRQ_METAL
-METAL := src/apple_metal/rrq16_metal src/apple_metal/rrq8_metal $(LP)/apple_metal/lap3d_mid $(QA)/apple_metal/qa16_metal \
-    $(LQ)/linepot16/apple_metal/linepot16_metal $(LQ)/rootfinder16/apple_metal/rf16_metal \
-    $(LQ)/solidangle16/apple_metal/sa16_metal $(LQ)/ssqmoments16/apple_metal/ssq16_metal
-METAL_OBJ := $(addprefix $(MESH)/,$(addsuffix .m.o,$(METAL)) $(addsuffix .embed.o,$(METAL)))
-METAL_LIBS := -framework Metal -framework Foundation
+MATLAB_DIR := $(ROOT)/matlab
+MWRAP ?= $(or $(shell command -v mwrap),$(firstword $(wildcard $(HOME)/git/mwrap/mwrap $(HOME)/mwrap/mwrap)),mwrap)
+ifeq ($(PLATFORM),apple_arm64)
+MATLAB ?= $(lastword $(sort $(wildcard /Applications/MATLAB_R*.app)))
+MEX_EXT := mexmaca64
+MEX_LINK = clang++ -bundle -Wl,-undefined,dynamic_lookup
+MEX_LIBS = "$(shell $(FC) -print-libgcc-file-name)" -L"$(dir $(shell $(FC) -print-file-name=libgfortran.dylib))" \
+    -lgfortran -lquadmath -framework Accelerate
+else
+MATLAB ?= $(shell dirname "$$(dirname "$$(readlink -f "$$(command -v matlab)")")")
+MEX_EXT := mexa64
+MEX_LINK = $(FC) -shared -Wl,-z,defs -Wl,--version-script="$(MATLAB)/extern/lib/glnxa64/mexFunction.map"
+MEX_LIBS = $(BLAS_LIBS) -L"$(MATLAB)/bin/glnxa64" -lmex -lmx
+CPU_ONLY ?= $(if $(shell command -v $(NVCC)),0,1)
 endif
-MESH_SRC += src/rrq.f90 src/rrq_mex.f90
+MESH := $(OUT)/mesh
+DEVICE := $(if $(filter 1,$(CPU_ONLY)),cpu,$(GPU))
+MESH_LIB := $(OUT)/$(DEVICE)/librrq.a
+GATEWAY_FLAGS := -O2 -fPIC -DMATLAB_MEX_FILE -DMWF77_UNDERSCORE1 -I"$(MATLAB)/extern/include"
 
-.PHONY: rrq_mex
-mex: rrq_mex
+.PHONY: mex rrq_mex rrq16_mex rrq8_mex
+mex: rrq_mex rrq16_mex rrq8_mex
 
-rrq_mex: $(CORE_LIB) $(OBJ) $(METAL_OBJ) $(addprefix $(ROOT)/,$(MESH_SRC)) rrq.mw
-	@echo "Building rrq_mex for $(MATLAB)"
+rrq_mex: $(ROOT)/src/rrq_mex.f90 rrq.mw $(MESH_LIB)
+	@echo "Building rrq_mex for $(MATLAB) ($(DEVICE))"
 	@mkdir -p "$(MESH)"
 	@"$(MWRAP)" -c99complex -mex rrq_mex -mb rrq.mw
 	@"$(MWRAP)" -c99complex -mex rrq_mex -c "$(MESH)/gateway.c" rrq.mw
-	@$(CC) -O2 -DMATLAB_MEX_FILE -DMWF77_UNDERSCORE1 -I"$(MATLAB)/extern/include" \
-	    -c "$(MESH)/gateway.c" -o "$(MESH)/gateway.o"
-	@cd "$(MESH)" && $(FC) $(FFLAGS) -fopenmp -ffree-line-length-none $(MESH_FLAGS) \
-	    -I$(OUT) -I$(REF_DIR) -c $(addprefix $(ROOT)/,$(MESH_SRC))
-	@$(MEX_LINK) $(MESH)/gateway.o $(addprefix $(MESH)/,$(notdir $(MESH_SRC:.f90=.o))) \
-	    $(CORE_LIB) $(REF_LIB) $(OBJ) $(METAL_OBJ) $(METAL_LIBS) $(MEX_LIBS) -lgomp \
-	    -o "$(MESH)/rrq_mex.mexmaca64"
-	@mv "$(MESH)/rrq_mex.mexmaca64" "$(MATLAB_DIR)/"
+	@$(CC) $(GATEWAY_FLAGS) -c "$(MESH)/gateway.c" -o "$(MESH)/gateway.o"
+	@$(FC) $(FFLAGS) $(MESH_FLAGS) -I$(OUT)/$(DEVICE) -I$(OUT) -I$(REF_DIR) -J$(MESH) -c "$<" -o "$(MESH)/rrq_mex.o"
+	@$(MEX_LINK) $(MESH)/gateway.o $(MESH)/rrq_mex.o $(MESH_LIB) \
+	    $(if $(filter $(GPU),$(DEVICE)),$(GPU_LIBS)) $(MEX_LIBS) -lgomp -o "$(MESH)/rrq_mex.$(MEX_EXT)"
+	@mv "$(MESH)/rrq_mex.$(MEX_EXT)" "$(MATLAB_DIR)/"
 
-$(MESH)/%.m.o: $(ROOT)/%.m Makefile
-	@mkdir -p "$(@D)"
-	@$(CC) -O2 -fobjc-arc -MMD -MP -c "$<" -o "$@"
-
-$(MESH)/%.embed.o: $(ROOT)/%.S $(wildcard $(addsuffix *.metal,$(dir $(addprefix $(ROOT)/,$(METAL))))) Makefile
-	@mkdir -p "$(@D)"
-	@$(CC) -I"$(<D)" -c "$<" -o "$@"
-
--include $(patsubst %.o,%.d,$(filter %.m.o,$(METAL_OBJ)))
+rrq16_mex rrq8_mex: %_mex: $(ROOT)/src/%_mex.f90 %.mw $(CORE_LIB) $(OBJ)
+	@echo "Building $@ for $(MATLAB)"
+	@"$(MWRAP)" -c99complex -mex $@ -mb $*.mw
+	@"$(MWRAP)" -c99complex -mex $@ -c "$(OUT)/$@.c" $*.mw
+	@$(CC) $(GATEWAY_FLAGS) \
+	    -c "$(OUT)/$@.c" -o "$(OUT)/$@_gateway.o"
+	@$(FC) $(FFLAGS) -J$(OUT) -I$(OUT) -I$(REF_DIR) -c "$<" -o "$(OUT)/$@.o"
+	@$(MEX_LINK) "$(OUT)/$@_gateway.o" "$(OUT)/$@.o" $(CORE_LIB) $(REF_LIB) $(OBJ) \
+	    $(MEX_LIBS) -o "$(OUT)/$@.$(MEX_EXT)"
+	@mv "$(OUT)/$@.$(MEX_EXT)" "$(MATLAB_DIR)/"

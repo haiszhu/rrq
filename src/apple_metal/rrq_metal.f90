@@ -19,9 +19,6 @@ module rrq_metal
   end type
   type(rrq8_reference_tables), save, target :: ref8          ! built once per run
   type(rrq8_metal_tables), save :: tables8
-  ! No Laplace DLPnn.
-  integer, parameter :: kernels(12)=[RRQ16_LAP3DDLP,RRQ16_LAP3DSLP,RRQ16_LAP3DSLPN,RRQ16_LAP3DDLPN, &
-      RRQ16_HELM3DDLP,RRQ16_HELM3DSLP,RRQ16_HELM3DSLPN,RRQ16_HELM3DDLPN,RRQ16_STO3DDLP,RRQ16_STO3DSLP,RRQ16_STO3DSLPN,RRQ16_STO3DDLPN]
   ! The sum of these chooses the layers of a Stokes plan.
   integer(c_int), parameter :: stokes(RRQ16_STO3DDLP:RRQ16_STO3DDLPN)= &
       [RRQ16_STOKES_DLP,RRQ16_STOKES_SLP,RRQ16_STOKES_SLPN,RRQ16_STOKES_DLPN]
@@ -30,6 +27,7 @@ module rrq_metal
   integer(c_int), parameter :: layer8(13)=[RRQ8_DLP,RRQ8_SLPN,RRQ8_SLP,RRQ8_DLPN,-1, &
       RRQ8_HELM_DLP,RRQ8_HELM_SLP,RRQ8_HELM_SLPN,RRQ8_HELM_DLPN,RRQ8_STO_DLP,RRQ8_STO_SLP,RRQ8_STO_SLPN,RRQ8_STO_DLPN]
 contains
+  ! rrq_table in rrq_device.f90 has the kernels for each order and precision. rrq checks them before it calls this.
   subroutine rrq_metal_create_r64(d,number,layers,rank_data,info,message)
     type(rrq_metal_plan), intent(inout) :: d
     integer, intent(in) :: number                            ! which GPU
@@ -43,7 +41,6 @@ contains
     integer(c_int) :: mask
     integer :: l
     info=-4; if(number/=0)return                             ! the Metal plans always open the default GPU
-    info=-5; do l=1,size(layers); if(all(layers(l)%kernel/=kernels))return; end do
     if(size(rank_data%patches%sx,2)==36)then; call create8(d,layers,rank_data,info,message); return; end if
     info=-2; if(all(size(rank_data%patches%sxbd,2)/=[size(ref16%tgl),size(ref16%refine,1)]))return
     if(size(gpu_mid%nodes)/=size(a%base%mid_nodes))return    ! the plans have a fixed number of mid levels

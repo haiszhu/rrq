@@ -4,10 +4,10 @@ program lap3ddlp
   use iso_fortran_env, only: dp => real64, real128, int64, output_unit
   use ieee_arithmetic, only: ieee_is_finite
   use rrq16_mod, only: rrq16_reference, rrq16_reference_r64, rrq16_workspace, rrq16_apply_r64, RRQ16_LAP3DDLP
-  use patchgeom16, only: pg16_upsample_r64, pg16_bounds_r64, pg16_candidate_r64
-  use lp16_lap3d_mod, only: lp16_lap3ddlp_direct_r64
+  use patchgeom, only: pg_upsample_r64, pg_bounds_r64, pg_candidate_r64
+  use lp_lap3d_mod, only: lp_lap3ddlp_direct_r64
 #if RRQ_EDGE_ORDER == 24
-  use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64, lp16_lap3ddlp_closepanel_r64
+  use lp_lap3d_close_mod, only: lp_build_closepanel_precomp_r64, lp_lap3ddlp_closepanel_r64
 #endif
   implicit none
 
@@ -177,11 +177,11 @@ contains
     nm=int(ref%mid(direct_levels))
     nb=int(ref%levels(direct_levels))
     allocate(s%mx(3,nm),s%mn(3,nm),s%mw(nm),s%rho(nm))
-    call pg16_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:nm,:),ref%mid_w(:nm),s%mx,s%mn,s%mw,status)
+    call pg_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:nm,:),ref%mid_w(:nm),s%mx,s%mn,s%mw,status)
     if (status/=0) error stop 'Mid geometry failed'
-    call pg16_bounds_r64(s%mx,s%mw,int(ref%offsets(:nb+1)),int(ref%types(:nb)),s%centers(:,:nb),s%radii2(:nb),status)
+    call pg_bounds_r64(s%mx,s%mw,int(ref%offsets(:nb+1)),int(ref%types(:nb)),s%centers(:,:nb),s%radii2(:nb),status)
     if (status/=0) error stop 'Subregion bounds failed'
-    call pg16_candidate_r64(s%x,s%mw(:ref%mid(1)),s%center,s%radius2,status,s%centers(:,1),s%radii2(1))
+    call pg_candidate_r64(s%x,s%mw(:ref%mid(1)),s%center,s%radius2,status,s%centers(:,1),s%radii2(1))
     if (status/=0) error stop 'Candidate sphere failed'
   end subroutine
 
@@ -235,9 +235,9 @@ contains
       deriv(:,gl+1:,e)=matmul(deriv(:,:gl,e),transpose(ref%refine24(gl+1:,:)))
       edge(:,:,e)=edge(:,:,e)+spread(s%x(:,1),2,size(edge,2))
     end do
-    call lp16_build_closepanel_precomp_r64(s%x,s%normal,s%weight,vertex,gl,ref%nq24,edge,deriv, &
+    call lp_build_closepanel_precomp_r64(s%x,s%normal,s%weight,vertex,gl,ref%nq24,edge,deriv, &
          qhat,frame,md,if_lu,lu,pivots,fm,local_edge,local_deriv,basis,values)
-    call lp16_lap3ddlp_closepanel_r64(size(ids,kind=int64),tx(:,ids),pack(self,level==3), &
+    call lp_lap3ddlp_closepanel_r64(size(ids,kind=int64),tx(:,ids),pack(self,level==3), &
          s%x,s%normal,s%weight,vertex,gl,ref%nq24,edge,deriv,qhat,frame,md,if_lu,lu,pivots,fm, &
          local_edge,local_deriv,basis,values,ref%tgl24,ref%wgl24,ref%legmat24,ref%transform_hi24, &
          ref%transform_lo24,ref%wparam24,ref%refine24,contribution(1,:),sigma=s%sigma(1,:), &
@@ -255,7 +255,7 @@ contains
     if (size(ids)==0) return
     a=ref%mid(l-1)+1
     b=ref%mid(l)
-    call lp16_lap3ddlp_direct_r64(size(ids,kind=int64),tx(:,ids),b-a+1,s%mx(:,a:b),s%mn(:,a:b), &
+    call lp_lap3ddlp_direct_r64(size(ids,kind=int64),tx(:,ids),b-a+1,s%mx(:,a:b),s%mn(:,a:b), &
          s%mw(a:b),s%rho(a:b),contribution(1,:))
     pot(ids)=pot(ids)+contribution(1,:size(ids))
   end subroutine

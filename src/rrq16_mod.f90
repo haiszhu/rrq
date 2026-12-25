@@ -16,41 +16,50 @@ module rrq16_mod
   integer(int64), parameter :: segments(4)=[1,4,8,16], ne=gl*sum(segments)
   integer(int64), parameter :: gl24=24, ne24=gl24*sum(segments)
   integer(int64), parameter :: har_degree=20, n20=(har_degree+1)*(har_degree+2)/2
-  integer, parameter :: maxpanel=8
+  integer, parameter :: maxpanel=8, maxpair=1126
+  real(r64), parameter :: cuts(3)=[0.4614_r64,0.5459_r64,0.5792_r64]
   real(r64), parameter :: har_angle=40._r64, har_eta=0.20_r64
   real(r64), parameter :: har_normal_gap=2*sin(har_angle*acos(-1._r64)/360)
 
   type, public :: rrq16_reference
     real(r64) :: uv(2,nv), vr_w(nv)
+
     integer(int64) :: mid(0:4), levels(0:4), offsets(45), types(44)
     real(r64), allocatable :: mid_p(:,:), mid_w(:)
-    integer(c_int) :: neven(0:2), nodd(0:2), pair_a(307,0:2), pair_b(307,0:2)
+
+    integer(c_int) :: neven(0:3), nodd(0:3), pair_a(maxpair,0:3), pair_b(maxpair,0:3)
     real(r64), allocatable :: mid_p_even(:,:,:), mid_p_odd(:,:,:)
+
     integer(int64) :: nq(4)
     real(r64) :: tgl(gl), wgl(gl), dgl(gl,gl), legmat(gl,gl)
     real(r64) :: corners(3,nv), edge_p(3*gl,nv), edge_dp(3*gl,nv)
     real(r64) :: wparam(ne), refine(ne,gl)
     real(r64) :: transform_hi(gl,gl), transform_lo(gl,gl)
+
     real(r64) :: koorn_u(nv,nv), koorn_v(nv,nv)
+
     real(r64) :: koorn_u_even(72,72), koorn_u_odd(64,64)
     integer :: koorn_order(nv), koorn_pair_a(72), koorn_pair_b(72)
+
     real(r64) :: refxy(2,nv), zref_inv(nv,nv), dxi(nv,nv), deta(nv,nv), poly2(nv,6)
+
     integer(int64) :: nq24(4)
     real(r64) :: tgl24(gl24), wgl24(gl24), legmat24(gl24,gl24)
     real(r64) :: wparam24(ne24), refine24(ne24,gl24)
     real(r64) :: transform_hi24(gl24,gl24), transform_lo24(gl24,gl24)
     real(r64) :: edge_p24(3*gl24,nv), edge_dp24(3*gl24,nv)
+
     integer :: cycle_vertex(3,3), cycle_vr(nv,3)
-    real(r64) :: cycle_jac(2,2,3), child_uv(2,3,2), child_jac(2,2,2)
+    real(r64) :: cycle_jac(2,2,3), child_uv(2,3,2*size(cuts)), child_jac(2,2,2*size(cuts))
     real(r64), allocatable :: transfer(:,:,:)
     real(r64), allocatable :: har_fit(:,:)
     real(r64), allocatable :: har_cycle(:,:)
-    real(r64), allocatable :: har_restrict(:,:,:)
     real(r64) :: har_edge_p(3*gl24+3,n20)
     real(r64) :: har_edge_dp(3*gl24,n20)
   end type rrq16_reference
 
   type, public :: rrq16_workspace
+
     real(r64), allocatable :: har_sx(:,:,:), har_snx(:,:,:)
     real(r64), allocatable :: har_sw(:,:)
     real(r64), allocatable :: har_rts(:,:,:), har_rps(:,:,:)
@@ -58,21 +67,22 @@ module rrq16_mod
     real(r64), allocatable :: har_sxbd(:,:,:,:), har_sxbd_deriv(:,:,:,:)
     real(r64), allocatable :: har_P(:,:)
 
-    real(r64) :: src(nv,9)
+    real(r64) :: src(nv,12)
     real(r64), allocatable :: geo(:,:)
     real(r64), allocatable :: mid_sx(:,:), mid_snx(:,:), mid_sw(:)
     real(r64) :: centers(3,14), radii2(14)
     integer, allocatable :: group(:)
     integer(int64), allocatable :: ids(:)
     integer(int64) :: ptr(0:4)
-    real(r64), allocatable :: rho(:)
-    complex(r64), allocatable :: zrho(:), zpotbuf(:)
+    real(r64), allocatable :: rho(:,:)
+    complex(r64), allocatable :: zpotbuf(:)
     real(r64), allocatable :: txbuf(:,:), potbuf(:)
     real(r64), allocatable :: tnxbuf(:,:)
     real(r64), allocatable :: gradbuf(:,:)
     real(r64), allocatable :: hessbuf(:,:)
     real(r64), allocatable :: Kbuf(:), Abuf(:,:)
     complex(r64), allocatable :: helm_rows(:)
+
     real(r64), allocatable :: edge(:,:,:), deriv(:,:,:)
     real(r64), allocatable :: md(:,:), lu(:,:,:), fm(:,:)
     real(r64), allocatable :: fit_rhs(:,:,:)
@@ -89,9 +99,8 @@ contains
     use koorn_geom_mod, only: get_vioreanu_nodes, get_vioreanu_wts, koorn_pols, koorn_pols_batch_r64
     use lap3d_close_mod, only: simplex_precomp_r64
     use lq_kernel_mod, only: bary_rows_r64
-    use patchgeom16, only: pg16_child_r64
     use line_ssq_moments, only: rsqrt_pow_integrals_prepare_gl_transform_r64
-    use lp16_vr16_reference_mod, only: lp16_vr16_reference_r64
+    use lp_vr_reference_mod, only: lp_vr_reference_r64
     type(rrq16_reference), intent(out) :: ref
     integer, intent(out) :: info
 
@@ -110,16 +119,17 @@ contains
     real(r64), allocatable :: tri(:,:,:), mid_uv(:,:), basis(:,:)
     real(r64) :: wt(n1), u01(gl), w01(gl), side, fac, z(2)
     integer :: ncell, ntri, parent, q, ic, jc, ix(64), iy(64), count_cell(0:7,0:7)
+
     integer, parameter :: l4_keep(39)=[1,2,3,4,7,8,9,10,11,13,14,16,17,27,32,33,34,35,37,40, &
          41,42,43,44,46,47,48,49,50,52,53,55,58,59,60,61,62,63,64]
     real(r64) :: tri2(2,n1,4)
     integer(int64) :: row, region, nlevel
-    integer :: lev, nn, offset, ii, jj, kpair, i1, i2, j1, j2, mirror(598)
-    real(r64) :: xy(2,598), same, swapped
+    integer :: lev, nn, offset, ii, jj, kpair, i1, i2, j1, j2, mirror(2220)
+    real(r64) :: xy(2,2220), same, swapped
 
     integer :: branch,axis,r
     real(r64) :: d24(g,g), bary24(g), t24(ne24), edge_uv(2,nr)
-    real(r64) :: uv20(2,m), mapped(2,m), line_uv(2,g), xi(nd), span
+    real(r64) :: uv20(2,m), mapped(2,m), line_uv(2,g), xi(nd), span, cut
     real(r64) :: weights(g,nd), dweights(g,nd), line(g,m)
     real(r64), allocatable :: u20(:,:),v20(:,:),bt24(:,:)
     real(r64), allocatable :: vals(:,:),grad(:,:),project(:,:),design(:,:),rhs(:,:),work(:)
@@ -132,7 +142,7 @@ contains
     ref%koorn_u=u
     ref%koorn_v=v
 
-    ref%mid=[0,171,769,2989,9224]
+    ref%mid=[0,171,939,3159,9394]
     ref%levels=[0,1,4,14,44]
     allocate(ref%mid_p(ref%mid(4),nv),ref%mid_w(ref%mid(4)), &
              tri(2,n1,64),mid_uv(2,ref%mid(4)),stat=info)
@@ -150,6 +160,7 @@ contains
       ncell=2**(l-1)
       side=1._r64/ncell
       if (l>1) then
+
         parent=ntri
         ntri=4*parent
         do q=1,parent
@@ -170,12 +181,33 @@ contains
           tri(:,:,q)=tri(:,:,l4_keep(q))
         end do
       end if
+
       count_cell=0
       do q=1,ntri
         ix(q)=int(sum(tri(1,:,q))/n1/side)
         iy(q)=int(sum(tri(2,:,q))/n1/side)
         count_cell(ix(q),iy(q))=count_cell(ix(q),iy(q))+1
       end do
+      if (l==2) then
+
+        count_cell=0
+        do q=1,3
+          do j=1,gl
+            do i=1,gl
+              row=row+1
+              z=[u01(i),u01(j)]/2-u01(i)*u01(j)/6
+              do k=2,q
+                z=[1-z(1)-z(2),z(1)]
+              end do
+              mid_uv(:,row)=z
+              ref%mid_w(row)=w01(i)*w01(j)*(3-u01(i)-u01(j))/12*fac
+            end do
+          end do
+          region=region+1
+          ref%types(region)=1
+          ref%offsets(region+1)=row
+        end do
+      end if
       do jc=0,ncell-1
         do ic=0,ncell-1
           if (count_cell(ic,jc)/=2) cycle
@@ -226,10 +258,10 @@ contains
       deallocate(basis)
     end do
 
-    allocate(ref%mid_p_even(307,72,2),ref%mid_p_odd(291,64,2),stat=info)
+    allocate(ref%mid_p_even(maxpair,72,3),ref%mid_p_odd(maxpair,64,3),stat=info)
     if (info/=0) return
     info=-1
-    do lev=0,2
+    do lev=0,3
       if (lev==0) then
         nn=int(nv)
         xy(:,:nn)=ref%uv
@@ -263,9 +295,9 @@ contains
       end do
       ref%neven(lev)=kpair
     end do
-    if (any(ref%neven/=[72,90,307]).or.any(ref%nodd/=[64,81,291])) return
+    if (any(ref%neven/=[72,90,392,1126]).or.any(ref%nodd/=[64,81,376,1094])) return
 
-    do lev=1,2
+    do lev=1,3
       offset=int(ref%mid(lev-1))
       do jj=1,ref%neven(0)
         j1=ref%pair_a(jj,0)
@@ -314,11 +346,11 @@ contains
     ref%refine=transpose(bt)
 
     call rsqrt_pow_integrals_prepare_gl_transform_r64(gl,ref%tgl,ref%transform_hi,ref%transform_lo)
-    call lp16_vr16_reference_r64(ref%uv,ref%refxy,ref%zref_inv,ref%dxi,ref%deta,ref%poly2,info)
+    call lp_vr_reference_r64(ref%uv,ref%refxy,ref%zref_inv,ref%dxi,ref%deta,ref%poly2,info)
     if (info/=0) return
 
-    allocate(u20(m,m),v20(m,m),bt24(g,ne24),ref%transfer(n,n,2), &
-             ref%har_cycle(m,m),ref%har_restrict(m,m,2),ref%har_fit(m,ndata),stat=info)
+    allocate(u20(m,m),v20(m,m),bt24(g,ne24),ref%transfer(n,n,2*size(cuts)), &
+             ref%har_cycle(m,m),ref%har_fit(m,ndata),stat=info)
     if (info/=0) return
     call simplex_precomp_r64(gl24,har_degree,n20,ref%tgl24,ref%wgl24,d24,bary24,ref%legmat24,u20,v20)
     call rsqrt_pow_integrals_prepare_gl_transform_r64(gl24,ref%tgl24,ref%transform_hi24,ref%transform_lo24)
@@ -355,8 +387,10 @@ contains
     call koorn_pols_batch_r64(n20,mapped,har_degree,n20,v20)
     call dgemm('N','N',m,m,m,1._r64,u20,m,v20,m,0._r64,ref%har_cycle,m)
 
-    do branch=1,2
-      ref%child_uv(:,:,branch)=pg16_child_r64(vertex,int(branch,c_int))
+    do branch=1,2*size(cuts)
+      cut=cuts((branch+1)/2)
+      ref%child_uv(:,:,branch)=vertex
+      ref%child_uv(:,merge(3,1,mod(branch,2)==1),branch)=(1-cut)*vertex(:,3)+cut*vertex(:,1)
       associate(child=>ref%child_uv(:,:,branch),jac=>ref%child_jac(:,:,branch))
         jac(:,1)=child(:,2)-child(:,1)
         jac(:,2)=child(:,3)-child(:,1)
@@ -365,11 +399,6 @@ contains
         end do
         call koorn_pols_batch_r64(nv,mapped(:,:n),degree,nv,v)
         call dgemm('N','N',n,n,n,1._r64,v,n,u,n,0._r64,ref%transfer(1,1,branch),n)
-        do i=1,m
-          mapped(:,i)=child(:,1)+uv20(1,i)*jac(:,1)+uv20(2,i)*jac(:,2)
-        end do
-        call koorn_pols_batch_r64(n20,mapped,har_degree,n20,v20)
-        call dgemm('N','N',m,m,m,1._r64,u20,m,v20,m,0._r64,ref%har_restrict(1,1,branch),m)
       end associate
     end do
     deallocate(u20,v20)
@@ -382,6 +411,7 @@ contains
     end do
     edge_uv(:,3*g+1:)=vertex
     call koorn_pols_batch_r64(3*gl24+3,edge_uv,har_degree,n20,ref%har_edge_p)
+
     call dgemm('N','N',3*g,n,n,1._r64,ref%har_edge_p,nr,u,n,0._r64,ref%edge_p24,3*g)
     do e=1,3
       a=(e-1)*g+1
@@ -454,33 +484,130 @@ contains
     end do
   end subroutine rrq16_reference_r64
 
+  pure integer function nearest_cut(ref,tri)
+    type(rrq16_reference), intent(in) :: ref
+    real(r64), intent(in) :: tri(2,3)
+    real(r64) :: a(2),b(2),d(2),l(3),gap(size(cuts))
+    integer :: i
+    a=tri(:,2)-tri(:,1)
+    b=tri(:,3)-tri(:,1)
+    gap=1
+    do i=1,int(nv)
+      d=ref%uv(:,i)-tri(:,1)
+      l(2:3)=[d(1)*b(2)-d(2)*b(1),a(1)*d(2)-a(2)*d(1)]/(a(1)*b(2)-a(2)*b(1))
+      l(1)=1-l(2)-l(3)
+      if (minval(l)>=0) gap=min(gap,abs(l(1)-cuts*(l(1)+l(3))))
+    end do
+    nearest_cut=maxloc(gap,dim=1)
+  end function
+
+  subroutine mid_geometry(ref,work,l1,l2,sx,snx,rts,rps,info)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    type(rrq16_reference), intent(in) :: ref
+    type(rrq16_workspace), intent(inout) :: work
+    integer, intent(in) :: l1, l2
+    real(r64), intent(in) :: sx(3,nv), snx(3,nv), rts(3,nv), rps(3,nv)
+    integer, intent(out) :: info
+    external :: dgemm
+    real(r64) :: even(12,72), odd(12,64), x(12), cross(3), center(3), d(3), orient, jac, area, r2
+    integer :: i, j, k, l, sign_b, first_node, last_node
+
+    info=0
+    if (.not.allocated(work%rho)) allocate(work%geo(12,ref%mid(3)),work%mid_sx(3,ref%mid(3)), &
+         work%mid_snx(3,ref%mid(3)),work%mid_sw(ref%mid(3)),work%rho(3,ref%mid(3)),stat=info)
+    if (info/=0) return
+
+    orient=0
+    do i=1,int(nv)
+      x(1:9)=[sx(:,i)-sx(:,1),rts(:,i),rps(:,i)]
+      work%src(i,1:9)=x(1:9)
+      cross=[x(5)*x(9)-x(6)*x(8),x(6)*x(7)-x(4)*x(9),x(4)*x(8)-x(5)*x(7)]
+      orient=orient+dot_product(cross,snx(:,i))
+    end do
+    info=-1
+    if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
+    orient=sign(1._r64,orient)
+
+    do j=1,ref%neven(0)
+      even(:,j)=work%src(ref%pair_a(j,0),:)
+      if (j>ref%nodd(0)) cycle
+      x=work%src(ref%pair_b(j,0),:)
+      odd(:,j)=even(:,j)-x
+      even(:,j)=even(:,j)+x
+    end do
+    do l=l1,l2
+      k=ref%neven(l)
+      call dgemm('N','T',12,k,72,1._r64,even,12,ref%mid_p_even(1,1,l),maxpair,0._r64,work%geo,12)
+      call dgemm('N','T',12,ref%nodd(l),64,1._r64,odd,12,ref%mid_p_odd(1,1,l),maxpair,0._r64,work%geo(1,k+1),12)
+      do j=1,k
+        do sign_b=1,merge(-1,1,j<=ref%nodd(l)),-2
+          i=int(ref%mid(l-1))+merge(ref%pair_a(j,l),ref%pair_b(j,l),sign_b==1)
+          x=work%geo(:,j)
+          if (j<=ref%nodd(l)) x=x+sign_b*work%geo(:,k+j)
+          cross=[x(5)*x(9)-x(6)*x(8),x(6)*x(7)-x(4)*x(9),x(4)*x(8)-x(5)*x(7)]
+          jac=sqrt(sum(cross*cross))
+          if (jac<=0.or..not.ieee_is_finite(jac)) return
+          work%mid_sx(:,i)=sx(:,1)+x(1:3)
+          work%mid_snx(:,i)=cross*(orient/jac)
+          work%mid_sw(i)=ref%mid_w(i)*jac
+          work%rho(:,i)=x(10:12)
+        end do
+      end do
+    end do
+
+    info=-2
+    do k=int(ref%levels(l1-1))+1,int(ref%levels(l2))
+      first_node=int(ref%offsets(k))+1
+      last_node=int(ref%offsets(k+1))
+      area=0
+      center=0
+      do i=first_node,last_node
+        area=area+work%mid_sw(i)
+        center=center+work%mid_sw(i)*work%mid_sx(:,i)
+      end do
+      if (area<=0.or..not.ieee_is_finite(area)) return
+      center=center/area
+      if (.not.all(ieee_is_finite(center))) return
+      work%centers(:,k)=center
+      r2=0
+      do i=first_node,last_node
+        d=work%mid_sx(:,i)-center
+        r2=max(r2,dot_product(d,d))
+      end do
+      if (ref%types(k)==1) area=0.5_r64*area
+      work%radii2(k)=merge(1.5_r64,1.4_r64,k>ref%levels(1).and.k<=ref%levels(2))**2*max(r2,area)
+      if (.not.ieee_is_finite(work%radii2(k))) return
+    end do
+    info=0
+  end subroutine mid_geometry
+
   subroutine rrq16_apply_r64(ikernel, m, tx, self, sx, snx, sw, rts, rps, &
                              nin, nout, ref, work, timeinfo, info, &
                              sigma, pot, zsigma, zpot, rpars, zpars, tnx, &
                              r_vert, sxbd, sxbd_deriv)
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-    use lp16_lap3d_mod, only: lp16_lap3ddlp_direct_r64, lp16_lap3dslpn_direct_r64, lp16_lap3dslp_direct_r64, &
-         lp16_lap3ddlpn_direct_r64, lp16_lap3ddlpnn_direct_r64
-    use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64, lp16_lap3ddlp_closepanel_r64
-    use lp16_sto3d_mod, only: lp16_sto3ddlp_direct_r64, lp16_sto3dslp_direct_r64, lp16_sto3dslpn_direct_r64, &
-         lp16_sto3ddlpn_direct_r64
-    use lp16_sto3d_close_mod, only: lp16_sto3ddlp_closepanel_r64, lp16_sto3dslp_closepanel_r64, &
-         lp16_sto3dslpn_closepanel_r64, lp16_sto3ddlpn_closepanel_r64
-    use lp16_helm3d_mod, only: lp16_helm3ddlp_direct_r64, lp16_helm3dslp_direct_r64, &
-         lp16_helm3dslpn_direct_r64, lp16_helm3ddlpn_direct_r64
-    use lp16_helm3d_close_mod, only: lp16_helm3dsdlp_closepanel_r64, lp16_helm3ddlp_rmax_r64, &
-         lp16_helm3ddlp_split_apply_r64, lp16_helm3dslp_split_apply_r64, &
-         lp16_helm3dslpn_split_apply_r64, lp16_helm3dslpn_split_r64, &
-         lp16_helm3ddlpn_split_apply_r64, lp16_helm3ddlpn_split_r64
-    use qa16_lap3d_mod, only: qa16_lap3ddlp_build_matrix_r64, qa16_solid_harmonics_r64, &
-         qa16_lap3ddlp_build_edge_gradients_r64, qa16_lap3ddlp_pack_edge_basis_r64, qa16_lap3d_fit_density_r64, &
-         qa16_lap3dsdlp_line_integrand_r64, qa16_lap3dslpn_line_r64, qa16_lap3ddlp_line_derivatives_r64, &
-         qa16_lap3d_line_basis_r64, qa16_lap3dsdlp_line_moments_r64, qa16_lap3ddlp_line_derivative_moments_r64
-    use linepot16_lap3d_edge_weights_mod, only: linepot16_lap3ddlp_line_weights_r64
-    use quaternion_lu_mod, only: quaternion_factor, quaternion_solve
-    use linepot16_line_weights_mod, only: linepot16_build_ssq_weights_r64, &
-         linepot16_line3weights_uniform_refinement_r64
-    use solidangle16_mod, only: solidangle16_evaluate_solid_angle_integral_fast_r64
+    use lp_lap3d_mod, only: lp_lap3ddlp_direct_r64, lp_lap3dslpn_direct_r64, lp_lap3dslp_direct_r64, &
+         lp_lap3ddlpn_direct_r64, lp_lap3ddlpnn_direct_r64
+    use lp_lap3d_close_mod, only: lp_build_closepanel_precomp_r64, lp_lap3ddlp_closepanel_r64
+    use lp_sto3d_mod, only: lp_sto3ddlp_direct_r64, lp_sto3dslp_direct_r64, lp_sto3dslpn_direct_r64, &
+         lp_sto3ddlpn_direct_r64
+    use lp_sto3d_close_mod, only: lp_sto3ddlp_closepanel_r64, lp_sto3dslp_closepanel_r64, &
+         lp_sto3dslpn_closepanel_r64, lp_sto3ddlpn_closepanel_r64
+    use lp_helm3d_mod, only: lp_helm3ddlp_direct_r64, lp_helm3dslp_direct_r64, &
+         lp_helm3dslpn_direct_r64, lp_helm3ddlpn_direct_r64
+    use lp_helm3d_close_mod, only: lp_helm3dsdlp_closepanel_r64, lp_helm3ddlp_rmax_r64, &
+         lp_helm3ddlp_split_apply_r64, lp_helm3dslp_split_apply_r64, &
+         lp_helm3dslpn_split_apply_r64, lp_helm3dslpn_split_r64, &
+         lp_helm3ddlpn_split_apply_r64, lp_helm3ddlpn_split_r64
+    use quatapprox, only: qa_lap3ddlp_build_matrix_r64, qa_solid_harmonics_r64, &
+         qa_lap3ddlp_build_edge_gradients_r64, qa_lap3ddlp_pack_edge_basis_r64, qa_lap3d_fit_density_r64, &
+         qa_lap3dsdlp_line_integrand_r64, qa_lap3dslpn_line_r64, qa_lap3ddlp_line_derivatives_r64, &
+         qa_lap3d_line_basis_r64, qa_lap3dsdlp_line_moments_r64, qa_lap3ddlp_line_derivative_moments_r64
+    use linepot_lap3d_edge_weights_mod, only: linepot_lap3ddlp_line_weights_r64
+    use quatapprox, only: quaternion_factor, quaternion_solve
+    use linepot_line_weights_mod, only: linepot_build_ssq_weights_r64, &
+         linepot_line3weights_uniform_refinement_r64
+    use solidangle, only: solidangle_evaluate_solid_angle_integral_fast_r64
     integer, intent(in) :: ikernel, nin, nout
     integer(int64), intent(in) :: m
     real(r64), intent(in) :: tx(3,m)
@@ -534,23 +661,22 @@ contains
 
     integer :: npanel, ipanel, level, depth(maxpanel)
     integer :: cut_edge(maxpanel-1,maxpanel), branch(maxpanel-1,maxpanel)
-    integer :: longest(maxpanel)
+    real(r64) :: leaf_uv(2,3,maxpanel), tri(2,3)
+    integer :: longest(maxpanel), first_child
     real(r64), target :: centered(3,n)
     real(r64) :: du(3,3), dv(3,3), corner(3,3), corner_normal(3,3), chord2(3), gap2(3)
-    real(r64) :: normal_ratio(maxpanel), eta(maxpanel), height, center(3), r2
+    real(r64) :: normal_ratio(maxpanel), eta(maxpanel), height
     real(r64) :: samples(n,9), child_jac(2,2), u(3), v(3), cross(3), area, orient
     real(r64), pointer, contiguous :: px(:,:), pnx(:,:), pw(:)
     real(r64), pointer, contiguous :: pts(:,:), pps(:,:), psigma(:,:)
     real(r64), target :: sigma_leaf(nv,2)
     real(r64) :: sigma_tmp(nv)
     real(r64), target :: sigma3_leaf(3,n)
-    real(r64), pointer, contiguous :: rho3(:,:)
 
-    integer :: nmid, first_node, last_node
-    real(r64) :: rt(3), rp(3), jac, d(3)
+    real(r64) :: d(3)
     integer(int64) :: it, ib, counts(0:4), cursor(0:4)
     integer(int64) :: nl3
-    integer :: pass, nlevel, first_row
+    integer :: pass, nlevel
     integer(int64) :: first, nt, lo, hi, ns
 
     logical :: have_edge, have_deriv
@@ -588,6 +714,7 @@ contains
     helm_slp=ikernel==RRQ16_HELM3DSLP
     helm_slpn=ikernel==RRQ16_HELM3DSLPN
     helm=ikernel==RRQ16_HELM3DDLP.or.helm_slp.or.helm_slpn.or.helm_dlpn
+
     order=merge(1,merge(2,0,dlpnn),dlpn)
     info=-3
     if (helm) then
@@ -608,6 +735,7 @@ contains
 
     npanel=1
     depth(1)=0
+    leaf_uv(:,:,1)=reshape([0,0,1,0,0,1],[2,3])
     centered=sx-spread(sx(:,1),2,n)
     px=>centered
     pts=>rts
@@ -615,6 +743,7 @@ contains
     info=-1
     i=1
     do while (npanel<maxpanel)
+
       do b=1,min(npanel,2)
         p=merge(i,npanel,b==1)
         if (npanel>1) then
@@ -629,7 +758,7 @@ contains
           u=du(:,idx)
           v=dv(:,idx)
           cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
-          area=norm2(cross)
+          area=sqrt(sum(cross*cross))
           if (.not.ieee_is_finite(area).or.area<=0) return
           corner_normal(:,idx)=cross/area
         end do
@@ -645,7 +774,7 @@ contains
         u=corner(:,2)-corner(:,1)
         v=corner(:,3)-corner(:,1)
         cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
-        area=norm2(cross)
+        area=sqrt(sum(cross*cross))
         if (.not.ieee_is_finite(area).or.area<=0) return
         cross=cross/area
         height=0
@@ -693,8 +822,11 @@ contains
       npanel=npanel+1
       cut_edge(:level-1,npanel)=cut_edge(:level-1,i)
       branch(:level-1,npanel)=branch(:level-1,i)
-      do b=1,2
-        p=merge(i,npanel,b==1)
+      tri=leaf_uv(:,ref%cycle_vertex(:,e),i)
+      first_child=2*nearest_cut(ref,tri)-1
+      do b=first_child,first_child+1
+        p=merge(i,npanel,b==first_child)
+        leaf_uv(:,:,p)=spread(tri(:,1),2,3)+matmul(tri(:,2:3)-spread(tri(:,1),2,2),ref%child_uv(:,:,b))
         depth(p)=level
         cut_edge(level,p)=e
         branch(level,p)=b
@@ -711,6 +843,7 @@ contains
     end do
 
     if (npanel>1) then
+
       orient=0
       do idx=1,n
         u=rts(:,idx)
@@ -722,11 +855,12 @@ contains
       orient=sign(1._r64,orient)
 
       do i=1,npanel
+
         do idx=1,n
           u=work%har_rts(:,idx,i)
           v=work%har_rps(:,idx,i)
           cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
-          area=norm2(cross)
+          area=sqrt(sum(cross*cross))
           if (.not.ieee_is_finite(area).or.area<=0) return
           work%har_sx(:,idx,i)=work%har_sx(:,idx,i)+sx(:,1)
           work%har_snx(:,idx,i)=cross*(orient/area)
@@ -775,6 +909,7 @@ contains
       else
         sigma_leaf(:,1)=sigma(1,:)
       end if
+
       do level=1,depth(ipanel)
         e=cut_edge(level,ipanel)
         b=branch(level,ipanel)
@@ -789,31 +924,14 @@ contains
 
     associate(sx=>px, snx=>pnx, sw=>pw, rts=>pts, rps=>pps, sigma=>psigma)
 
-      if (.not.allocated(work%geo)) then
-        allocate(work%geo(ref%mid(3),9),work%mid_sx(3,ref%mid(3)),work%mid_snx(3,ref%mid(3)), &
-                 work%mid_sw(ref%mid(3)),stat=info)
-        if (info/=0) then
-          if (allocated(work%geo)) deallocate(work%geo)
-          if (allocated(work%mid_sx)) deallocate(work%mid_sx)
-          if (allocated(work%mid_snx)) deallocate(work%mid_snx)
-          if (allocated(work%mid_sw)) deallocate(work%mid_sw)
-          return
-        end if
+      work%src(:,10:12)=0
+      if (stokes) then
+        work%src(:,10:12)=transpose(sigma)
+      else if (helm) then
+        work%src(:,10:11)=sigma_leaf
+      else
+        work%src(:,10)=sigma(1,:)
       end if
-
-      orient=0
-      do idx=1,int(nv)
-        rt=rts(:,idx)
-        rp=rps(:,idx)
-        work%src(idx,1:3)=sx(:,idx)-sx(:,1)
-        work%src(idx,4:6)=rt
-        work%src(idx,7:9)=rp
-        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        orient=orient+dot_product(cross,snx(:,idx))
-      end do
-      info=-1
-      if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
-      orient=sign(1._r64,orient)
 
       nlevel=2
       counts=0
@@ -822,46 +940,8 @@ contains
         if (.not.stokes.or.sto_dlpn.or.counts(3)<l3_near) exit
         nlevel=3
       end if
-      info=-1
-      first_row=merge(1,int(ref%mid(2))+1,pass==1)
-      nmid=int(ref%mid(nlevel))
-      call dgemm('N','N',nmid-first_row+1,9,int(nv),1._r64,ref%mid_p(first_row,1),size(ref%mid_p,1), &
-                 work%src,int(nv),0._r64,work%geo(first_row,1),size(work%geo,1))
-      do i=first_row,nmid
-        work%mid_sx(:,i)=sx(:,1)+work%geo(i,1:3)
-        rt=work%geo(i,4:6)
-        rp=work%geo(i,7:9)
-        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        jac=norm2(cross)
-        if (jac<=0.or..not.ieee_is_finite(jac)) return
-        work%mid_snx(:,i)=cross*(orient/jac)
-        work%mid_sw(i)=ref%mid_w(i)*jac
-      end do
-
-      info=-2
-      do k=merge(1,int(ref%levels(2))+1,pass==1),int(ref%levels(nlevel))
-        first_node=int(ref%offsets(k))+1
-        last_node=int(ref%offsets(k+1))
-        area=0
-        center=0
-        do i=first_node,last_node
-          area=area+work%mid_sw(i)
-          center=center+work%mid_sw(i)*work%mid_sx(:,i)
-        end do
-        if (area<=0.or..not.ieee_is_finite(area)) return
-        center=center/area
-        if (.not.all(ieee_is_finite(center))) return
-        work%centers(:,k)=center
-        r2=0
-        do i=first_node,last_node
-          d=work%mid_sx(:,i)-center
-          r2=max(r2,dot_product(d,d))
-        end do
-        if (ref%types(k)==1) area=0.5_r64*area
-        work%radii2(k)=1.4_r64**2*max(r2,area)
-        if (.not.ieee_is_finite(work%radii2(k))) return
-      end do
-      info=0
+      call mid_geometry(ref,work,merge(1,3,pass==1),nlevel,sx,snx,rts,rps,info)
+      if (info/=0) return
 
       if (pass==2) then
         near: do it=1,m
@@ -892,6 +972,7 @@ contains
         if (npanel==1.and.self(it)) then
           l=4
         else
+
           levels: do l=1,2
             do ib=ref%levels(l-1)+1,ref%levels(l)
               d=tx(:,it)-work%centers(:,ib)
@@ -977,21 +1058,6 @@ contains
       end if
 
       if (work%ptr(2)+nl3/=0) then
-        ns=maxval(ref%mid(1:nlevel)-ref%mid(0:nlevel-1))
-        if (helm.and..not.allocated(work%zrho)) then
-          allocate(work%zrho(ns),stat=info)
-          if (info/=0) return
-        end if
-        if (helm) ns=2*ns
-        if (stokes) ns=3*ns
-        if (allocated(work%rho)) then
-          if (size(work%rho,kind=int64)<ns) deallocate(work%rho)
-        end if
-        if (.not.allocated(work%rho)) then
-          allocate(work%rho(ns),stat=info)
-          if (info/=0) return
-        end if
-
         do l=1,nlevel
           first=work%ptr(l-1)+1
           nt=work%ptr(l)-work%ptr(l-1)
@@ -1005,26 +1071,23 @@ contains
             work%txbuf(:,j)=tx(:,work%ids(first+j-1))
           end do
           if (stokes) then
-            rho3(1:3,1:ns)=>work%rho
-            call dgemm('N','T',3,int(ns),n,1._r64,sigma,3,ref%mid_p(lo,1),size(ref%mid_p,1), &
-                       0._r64,rho3,3)
             if (traction) then
               do j=1,nt
                 work%tnxbuf(:,j)=tnx(:,work%ids(first+j-1))
               end do
             end if
             if (sto_dlpn) then
-              call lp16_sto3ddlpn_direct_r64(nt,work%txbuf(:,:nt),work%tnxbuf(:,:nt),ns, &
-                   work%mid_sx(:,lo:hi),work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),rho3,work%gradbuf(:,:nt))
+              call lp_sto3ddlpn_direct_r64(nt,work%txbuf(:,:nt),work%tnxbuf(:,:nt),ns, &
+                   work%mid_sx(:,lo:hi),work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(:,lo:hi),work%gradbuf(:,:nt))
             else if (sto_slpn) then
-              call lp16_sto3dslpn_direct_r64(nt,work%txbuf(:,:nt),work%tnxbuf(:,:nt),ns, &
-                   work%mid_sx(:,lo:hi),work%mid_sw(lo:hi),rho3,work%gradbuf(:,:nt))
+              call lp_sto3dslpn_direct_r64(nt,work%txbuf(:,:nt),work%tnxbuf(:,:nt),ns, &
+                   work%mid_sx(:,lo:hi),work%mid_sw(lo:hi),work%rho(:,lo:hi),work%gradbuf(:,:nt))
             else if (sto_slp) then
-              call lp16_sto3dslp_direct_r64(nt,work%txbuf(:,:nt),ns,work%mid_sx(:,lo:hi), &
-                   work%mid_sw(lo:hi),rho3,work%gradbuf(:,:nt))
+              call lp_sto3dslp_direct_r64(nt,work%txbuf(:,:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_sw(lo:hi),work%rho(:,lo:hi),work%gradbuf(:,:nt))
             else
-              call lp16_sto3ddlp_direct_r64(nt,work%txbuf(:,:nt),ns,work%mid_sx(:,lo:hi), &
-                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),rho3,work%gradbuf(:,:nt))
+              call lp_sto3ddlp_direct_r64(nt,work%txbuf(:,:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(:,lo:hi),work%gradbuf(:,:nt))
             end if
             do j=1,nt
               id=work%ids(first+j-1)
@@ -1033,16 +1096,13 @@ contains
             cycle
           end if
           if (helm) then
-            call dgemm('N','N',int(ns),2,n,1._r64,ref%mid_p(lo,1),size(ref%mid_p,1), &
-                       sigma_leaf,n,0._r64,work%rho,int(ns))
-            work%zrho(:ns)=cmplx(work%rho(:ns),work%rho(ns+1:2*ns),r64)
             if (helm_slpn.or.helm_dlpn) then
               if (helm_dlpn) then
-                call lp16_helm3ddlpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                     work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,work%zrho(:ns),zgrad(:,:nt))
+                call lp_helm3ddlpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                     work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,cmplx(work%rho(1,lo:hi),work%rho(2,lo:hi),r64),zgrad(:,:nt))
               else
-                call lp16_helm3dslpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                     work%mid_sw(lo:hi),zk,work%zrho(:ns),zgrad(:,:nt))
+                call lp_helm3dslpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                     work%mid_sw(lo:hi),zk,cmplx(work%rho(1,lo:hi),work%rho(2,lo:hi),r64),zgrad(:,:nt))
               end if
               do j=1,nt
                 id=work%ids(first+j-1)
@@ -1051,11 +1111,11 @@ contains
               cycle
             end if
             if (helm_slp) then
-              call lp16_helm3dslp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                   work%mid_sw(lo:hi),zk,work%zrho(:ns),work%zpotbuf(:nt))
+              call lp_helm3dslp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_sw(lo:hi),zk,cmplx(work%rho(1,lo:hi),work%rho(2,lo:hi),r64),work%zpotbuf(:nt))
             else
-              call lp16_helm3ddlp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,work%zrho(:ns),work%zpotbuf(:nt))
+              call lp_helm3ddlp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,cmplx(work%rho(1,lo:hi),work%rho(2,lo:hi),r64),work%zpotbuf(:nt))
             end if
             do j=1,nt
               id=work%ids(first+j-1)
@@ -1063,11 +1123,9 @@ contains
             end do
             cycle
           end if
-          call dgemv('N',int(ns),int(nv),1._r64,ref%mid_p(lo,1),size(ref%mid_p,1), &
-                     sigma(1,1),1,0._r64,work%rho,1)
           if (dlpnn) then
-            call lp16_lap3ddlpnn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                 work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1:ns),work%hessbuf(:,:nt))
+            call lp_lap3ddlpnn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                 work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1,lo:hi),work%hessbuf(:,:nt))
             do j=1,nt
               pot(:,work%ids(first+j-1))=pot(:,work%ids(first+j-1))+work%hessbuf(:,j)
             end do
@@ -1075,11 +1133,11 @@ contains
           end if
           if (slpn.or.dlpn) then
             if (dlpn) then
-              call lp16_lap3ddlpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1:ns),work%gradbuf(:,:nt))
+              call lp_lap3ddlpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1,lo:hi),work%gradbuf(:,:nt))
             else
-              call lp16_lap3dslpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                   work%mid_sw(lo:hi),work%rho(1:ns),work%gradbuf(:,:nt))
+              call lp_lap3dslpn_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                   work%mid_sw(lo:hi),work%rho(1,lo:hi),work%gradbuf(:,:nt))
             end if
             do j=1,nt
               pot(:,work%ids(first+j-1))=pot(:,work%ids(first+j-1))+work%gradbuf(:,j)
@@ -1087,11 +1145,11 @@ contains
             cycle
           end if
           if (slp) then
-            call lp16_lap3dslp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                 work%mid_sw(lo:hi),work%rho(1:ns),work%potbuf(1:nt))
+            call lp_lap3dslp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                 work%mid_sw(lo:hi),work%rho(1,lo:hi),work%potbuf(1:nt))
           else
-            call lp16_lap3ddlp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
-                 work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1:ns),work%potbuf(1:nt))
+            call lp_lap3ddlp_direct_r64(nt,work%txbuf(:,1:nt),ns,work%mid_sx(:,lo:hi), &
+                 work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),work%rho(1,lo:hi),work%potbuf(1:nt))
           end if
           do j=1,nt
             pot(1,work%ids(first+j-1))=pot(1,work%ids(first+j-1))+work%potbuf(j)
@@ -1190,6 +1248,7 @@ contains
         work%edge(:,:,:)=sxbd
         work%deriv(:,:,:)=sxbd_deriv
       else
+
         if (have_edge) then
           work%edge(:,:g,:)=sxbd
           do e=1,3
@@ -1242,10 +1301,10 @@ contains
       frame=[reshape(R,[9]),c,alpha]
 
       sxt=alpha*matmul(R,sx-spread(c,2,n))
-      call qa16_lap3ddlp_build_matrix_r64(sxt,work%md)
+      call qa_lap3ddlp_build_matrix_r64(sxt,work%md)
 
       allocate(f((nterms+1)**2,n))
-      call qa16_solid_harmonics_r64(nv,sxt,f)
+      call qa_solid_harmonics_r64(nv,sxt,f)
       do l=1,nterms
         do p=1,l
           work%fm(:,l*(l-1)/2+p)=aimag(f(l*l+l+p+1,:))
@@ -1268,13 +1327,13 @@ contains
       work%local_deriv=alpha*matmul(R,dbx)
 
       allocate(fbd(3,ncoeff,nbd))
-      call qa16_lap3ddlp_build_edge_gradients_r64(3*gl,work%local_edge,fbd)
-      call qa16_lap3ddlp_pack_edge_basis_r64(3*gl,fbd,work%edge_basis)
+      call qa_lap3ddlp_build_edge_gradients_r64(3*gl,work%local_edge,fbd)
+      call qa_lap3ddlp_pack_edge_basis_r64(3*gl,fbd,work%edge_basis)
 
       deallocate(fbd)
       if (helm.or.stokes) then
         allocate(f((nterms+1)**2,nbd))
-        call qa16_solid_harmonics_r64(3*gl,work%local_edge,f)
+        call qa_solid_harmonics_r64(3*gl,work%local_edge,f)
         do l=1,nterms
           k=l*(l+1)/2
           work%edge_values(:,k:k+l)=transpose(real(f(l*l+1:l*l+l+1,:),r64))
@@ -1284,6 +1343,7 @@ contains
       end if
 
       orientation=sign(1._r64,dot_product(frame(3:9:3),qhat))
+      if (npanel>1) orientation=orient
       qhat=orientation*qhat
 
       rot=reshape(frame(:9),[3,3])
@@ -1317,20 +1377,21 @@ contains
           work%selfbuf(j)=self(id)
           if (traction) work%tnxbuf(:,j)=tnx(:,id)
         end do
+
         if (sto_slpn) then
-          call lp16_sto3dslpn_closepanel_r64(nclose,work%txbuf(:,:nclose),work%tnxbuf(:,:nclose), &
+          call lp_sto3dslpn_closepanel_r64(nclose,work%txbuf(:,:nclose),work%tnxbuf(:,:nclose), &
                work%selfbuf(:nclose),sx,orientation*snx,sw,vertex,gl,ref%nq,work%edge,work%deriv, &
                qhat,frame,work%md,.true.,work%lu,pivots,work%fm,work%local_edge,work%local_deriv, &
                work%edge_basis,work%edge_values,ref%tgl,ref%wgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
                ref%wparam,ref%refine,work%gradbuf(:,:nclose),sigma,forward_lu=.true.,har_leaf=npanel>1)
         else if (sto_slp) then
-          call lp16_sto3dslp_closepanel_r64(nclose,work%txbuf(:,:nclose),work%selfbuf(:nclose), &
+          call lp_sto3dslp_closepanel_r64(nclose,work%txbuf(:,:nclose),work%selfbuf(:nclose), &
                sx,orientation*snx,sw,vertex,gl,ref%nq,work%edge,work%deriv,qhat,frame,work%md,.true.,work%lu,pivots, &
                work%fm,work%local_edge,work%local_deriv,work%edge_basis,work%edge_values, &
                ref%tgl,ref%wgl,ref%legmat,ref%transform_hi,ref%transform_lo,ref%wparam,ref%refine, &
                work%gradbuf(:,:nclose),sigma,forward_lu=.true.,har_leaf=npanel>1)
         else if (sto_dlpn) then
-          call lp16_sto3ddlpn_closepanel_r64(nclose,work%txbuf(:,:nclose),work%tnxbuf(:,:nclose), &
+          call lp_sto3ddlpn_closepanel_r64(nclose,work%txbuf(:,:nclose),work%tnxbuf(:,:nclose), &
                work%selfbuf(:nclose),sx,orientation*snx,sw,vertex,gl,ref%nq,work%edge,work%deriv, &
                qhat,frame,work%md,.true.,work%lu,pivots,work%fm,work%local_edge,work%local_deriv, &
                work%edge_basis,work%edge_values,ref%tgl,ref%wgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
@@ -1344,7 +1405,8 @@ contains
           end do
           cycle panels
         end if
-        call lp16_sto3ddlp_closepanel_r64(nclose,work%txbuf(:,:nclose),work%selfbuf(:nclose), &
+
+        call lp_sto3ddlp_closepanel_r64(nclose,work%txbuf(:,:nclose),work%selfbuf(:nclose), &
              sx,snx,sw,vertex,gl,ref%nq,work%edge,work%deriv,qhat,frame,work%md,.true.,work%lu,pivots, &
              work%fm,work%local_edge,work%local_deriv,work%edge_basis,work%edge_values, &
              ref%tgl,ref%wgl,ref%legmat,ref%transform_hi,ref%transform_lo,ref%wparam,ref%refine, &
@@ -1356,15 +1418,17 @@ contains
         cycle panels
       end if
       if (helm) then
+
         allocate(close_tx(3,nclose),stat=info)
         if (info/=0) return
         do j=1,nclose
           close_tx(:,j)=tx(:,work%ids(work%ptr(2)+j))
         end do
-        use_qr=abs(zk)*lp16_helm3ddlp_rmax_r64(nclose,close_tx,sx)<=qr_cutoff
+        use_qr=abs(zk)*lp_helm3ddlp_rmax_r64(nclose,close_tx,sx)<=qr_cutoff
         if (.not.use_qr) deallocate(close_tx)
 
         if (use_qr) then
+
           nc=int(nclose)
           phase_rows=merge(4*nc,nc,helm_dlpn)
           nphase=merge(phase_rows,2*phase_rows,aimag(zk)==0._r64)
@@ -1373,16 +1437,17 @@ contains
                    qr_work(n*qr_samples),stat=info)
           if (info/=0) return
           if (helm_dlpn) then
-            call lp16_helm3ddlpn_split_apply_r64(nclose,close_tx,sx,snx,sw,zk,zsigma_leaf,phase,smooth)
+            call lp_helm3ddlpn_split_apply_r64(nclose,close_tx,sx,snx,sw,zk,zsigma_leaf,phase,smooth)
           else if (helm_slpn) then
-            call lp16_helm3dslpn_split_apply_r64(nclose,close_tx,sx,sw,zk,zsigma_leaf,phase,smooth)
+            call lp_helm3dslpn_split_apply_r64(nclose,close_tx,sx,sw,zk,zsigma_leaf,phase,smooth)
           else if (helm_slp) then
-            call lp16_helm3dslp_split_apply_r64(nclose,close_tx,sx,sw,zk,zsigma_leaf,phase,smooth)
+            call lp_helm3dslp_split_apply_r64(nclose,close_tx,sx,sw,zk,zsigma_leaf,phase,smooth)
           else
-            call lp16_helm3ddlp_split_apply_r64(nclose,close_tx,sx,snx,sw,zk,zsigma_leaf,phase,smooth)
+            call lp_helm3ddlp_split_apply_r64(nclose,close_tx,sx,snx,sw,zk,zsigma_leaf,phase,smooth)
           end if
           deallocate(close_tx)
           if (helm_dlpn) then
+
             diameter=maxval(norm2(vertex-cshift(vertex,1,dim=2),dim=1))
             do i=1,qr_samples
               idx=1+mod(i-1,nphase/nc)*nc+int((i-0.5_r64)*nc/qr_samples)
@@ -1416,12 +1481,14 @@ contains
           end do
           deallocate(qr_basis)
         else
+
           nfit=n
           fit=>work%fit_rhs
           fit(:,:,1)=transpose(ref%koorn_v)
           fit(:,:,2:4)=0
         end if
         if (helm_slp.or.helm_slpn) then
+
           call dgemm('N','N',3,n,3,orientation,rot,3,snx,3,0._r64,normal,3)
           do i=1,3
             do k=1,n
@@ -1432,6 +1499,7 @@ contains
         end if
         call quaternion_solve(n,nfit,work%lu,pivots,fit)
         if (helm_slpn) then
+
           cm(1:n,1:nfit,1:7)=>work%fit_map
           do i=1,nfit
             idx=i
@@ -1449,6 +1517,7 @@ contains
         else
           do i=1,4
             if ((helm_slp.or.helm_dlpn).and..not.use_qr) then
+
               fit_start=(i-1)*n+1
               do k=1,n
                 work%fit_map(fit_start:fit_start+n-1,k)=fit(ref%koorn_order(k),:,i)
@@ -1459,6 +1528,7 @@ contains
           end do
         end if
         if (helm_slp) then
+
           do i=1,4
             fit_start=(i-1)*n+1
             call dgemm('T','T',nfit,n,n,-1._r64,work%fit_map(fit_start,1),4*n,work%fm,n, &
@@ -1470,7 +1540,7 @@ contains
           end do
         end if
       else
-        call qa16_lap3d_fit_density_r64(work%md,density,.not.(slp.or.slpn),npanel==1,slp, &
+        call qa_lap3d_fit_density_r64(work%md,density,.not.(slp.or.slpn),npanel==1,slp, &
              alpha*matmul(rot,vertex-spread(origin,2,3)),sxt,ref%refxy,ref%poly2,ref%zref_inv,ref%dxi,ref%deta, &
              work%fm,work%lu,pivots,d_slp,a,info)
         if (info/=0) return
@@ -1479,7 +1549,7 @@ contains
     if (helm) then
       if (.not.allocated(line_basis)) allocate(line_basis(nbd,2*(ncoeff-1)-(degree+1),2),stat=info)
       if (info/=0) return
-      call qa16_lap3d_line_basis_r64(3*gl,work%local_deriv,work%edge_basis,work%edge_values,line_basis)
+      call qa_lap3d_line_basis_r64(3*gl,work%local_deriv,work%edge_basis,work%edge_values,line_basis)
     end if
 
     do first=work%ptr(2)+1,work%ptr(4),close_batch
@@ -1494,23 +1564,25 @@ contains
                w1(g,3,nclose),w3(g,3,nclose),w5(g,3,nclose),weff1(g,3,nclose), &
                weff3(g,3,nclose),weff5(g,3,nclose),omega(nclose),txt(3,nclose),stat=info)
       if (info/=0) return
+
       max_power=2*order+1
       if (order>0) allocate(correction(order,3,nclose),stat=info)
       if (info/=0) return
-      call linepot16_build_ssq_weights_r64(nclose,work%txbuf(:,:nclose),gl,3_int64,ref%nq, &
+      call linepot_build_ssq_weights_r64(nclose,work%txbuf(:,:nclose),gl,3_int64,ref%nq, &
            work%edge(:,:g,:),ref%tgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
            rfc,troot,w1,w3,w5,weff1,weff3,weff5,max_power=max_power,correction=correction)
 
-      call linepot16_line3weights_uniform_refinement_r64(nclose,work%txbuf(:,:nclose),gl,3_int64, &
+      call linepot_line3weights_uniform_refinement_r64(nclose,work%txbuf(:,:nclose),gl,3_int64, &
            rfc,ref%nq,work%edge(:,:g,:),work%edge,ref%wparam,ref%refine,w1,w3,w5,weff1,weff3,weff5, &
            max_power=max_power)
 
       endpoints(:,1,:)=vertex(:,[3,1,2])
       endpoints(:,2,:)=vertex
       omega=0
-      call solidangle16_evaluate_solid_angle_integral_fast_r64(nclose,work%txbuf(:,:nclose),gl,3_int64, &
+      call solidangle_evaluate_solid_angle_integral_fast_r64(nclose,work%txbuf(:,:nclose),gl,3_int64, &
            ref%nq,work%edge,work%deriv,ref%wparam,endpoints,qhat,ref%tgl,ref%wgl,ref%legmat, &
            ref%transform_hi,ref%transform_lo,rfc,troot,omega,ssq_w1=w1)
+
       where (work%selfbuf(:nclose).and.(npanel==1.or.omega < -pi)) omega=omega+2*pi
 
       txt=alpha*matmul(rot,work%txbuf(:,:nclose)-spread(origin,2,nclose))
@@ -1519,28 +1591,29 @@ contains
         lambda=sqrt((1-ref%tgl**2)*ref%wgl)*[((-1)**k,k=1,g)]
         allocate(weights(nbd,6*order-2,nclose),gradomega(3,nclose),hessomega(6,nclose),stat=info)
         if (info/=0) return
-        call linepot16_lap3ddlp_line_weights_r64(nclose,order,work%txbuf(:,:nclose),work%edge,work%local_deriv, &
+        call linepot_lap3ddlp_line_weights_r64(nclose,order,work%txbuf(:,:nclose),work%edge,work%local_deriv, &
              rot,alpha,ref%tgl,lambda,swap,troot,correction,w1,w3,w5,weights,gradomega,hessomega,info)
         if (info/=0) return
       end if
 
       if (.not.helm) then
+
         allocate(values(nout,nclose),stat=info)
         if (info/=0) return
         if (order>0) then
-          call qa16_lap3ddlp_line_derivatives_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
+          call qa_lap3ddlp_line_derivatives_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
                work%edge_basis,a,order,weights,omega,gradomega,values,hessomega)
         else if (slpn) then
-          call qa16_lap3dslpn_line_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
+          call qa_lap3dslpn_line_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
                work%edge_basis,a,reshape(w1,[nbd,int(nclose)]),omega,values)
         else
           allocate(g1(nbd,nclose),gas(nclose),stat=info)
           if (info/=0) return
           if (slp) then
-            call qa16_lap3dsdlp_line_integrand_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
+            call qa_lap3dsdlp_line_integrand_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
                  work%edge_basis,a,g1,gas,d_slp)
           else
-            call qa16_lap3dsdlp_line_integrand_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
+            call qa_lap3dsdlp_line_integrand_r64(nclose,txt,3*gl,work%local_edge,work%local_deriv, &
                  work%edge_basis,a,g1,gas)
           end if
         end if
@@ -1577,20 +1650,22 @@ contains
         deallocate(values)
         if (allocated(g1)) deallocate(g1,gas)
       else
+
         nt=nclose
         nrow=merge(4,1,helm_dlpn)*int(nt)
         allocate(moments(nrow,n,4),stat=info)
         if (info/=0) return
         if (helm_dlpn) then
-          call qa16_lap3ddlp_line_derivative_moments_r64(nt,order,txt,3*gl,work%local_edge,work%local_deriv, &
+
+          call qa_lap3ddlp_line_derivative_moments_r64(nt,order,txt,3*gl,work%local_edge,work%local_deriv, &
                line_basis,weights,omega,gradomega,hessomega,moments(:3*nt,:,:),moments(3*nt+1:,:,:),apply=.true._c_bool)
         else if (helm_slp) then
           allocate(chi(nt,n,4),stat=info)
           if (info/=0) return
-          call qa16_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+          call qa_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                line_basis,reshape(w1,[nbd,int(nt)]),omega,moments,chi,apply=.true._c_bool)
         else
-          call qa16_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+          call qa_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                line_basis,reshape(w1,[nbd,int(nt)]),omega,moments,apply=.true._c_bool)
         end if
 
@@ -1598,10 +1673,12 @@ contains
           factor=-orientation*alpha/(4*pi)
           call dgemm('N','N',nrow,nfit,4*n,factor,moments,nrow,work%fit_map,4*n,0._r64,work%modal_rows,nrow)
           modal(1:nt,1:4,1:nfit)=>work%modal_rows
+
           modal(:,4,:)=modal(:,4,:)/alpha
         else if (helm_slpn) then
           factor=1._r64/(4*pi)
           nrow=3*int(nt)
+
           nb=int(nt)
           wp(1:nb,1:n,1:2)=>work%slpn_work(:,:,1:2)
           p7(1:nb,1:nfit,1:7)=>work%slpn_work(:,:,3:9)
@@ -1665,6 +1742,7 @@ contains
               qr_weight(:nt)=cmplx(qr_left(lo:hi,i),qr_left(phase_rows+lo:phase_rows+hi,i),r64)
             end if
             if (helm_dlpn) then
+
               if (npart==1) then
                 dl_scalar(:nt)=modal(:,4,i+1)
               else
@@ -1690,6 +1768,7 @@ contains
               end if
             end do
           end do
+
           do component=1,3
             idx=(component-1)*nc
             zgrad(component,:nt)=rot(1,component)*qr_grad(:nt,1)+rot(2,component)*qr_grad(:nt,2)+ &
@@ -1731,6 +1810,7 @@ contains
                          ref%koorn_u_odd,64,0._r64,rows(1,73),nrow)
               packed(1:nrow,1:n)=>work%modal_rows
             end if
+
             do col=1,64
               packed(:,ref%koorn_pair_a(col))=rows(:,col)+rows(:,72+col)
               packed(:,ref%koorn_pair_b(col))=rows(:,col)-rows(:,72+col)
@@ -1740,16 +1820,16 @@ contains
             end do
             if (helm_dlpn) then
               nrow=nout*int(nt)
-              call lp16_helm3ddlpn_split_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,rot,packed,zrows)
+              call lp_helm3ddlpn_split_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,rot,packed,zrows)
             else if (helm_slpn) then
-              call lp16_helm3dslpn_split_r64(nt,work%txbuf(:,:nt),sx,sw,zk,rot,packed,zrows)
+              call lp_helm3dslpn_split_r64(nt,work%txbuf(:,:nt),sx,sw,zk,rot,packed,zrows)
             else
-              call lp16_helm3dsdlp_closepanel_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,alaps=packed,as=zrows)
+              call lp_helm3dsdlp_closepanel_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,alaps=packed,as=zrows)
             end if
           else
             call dgemm('N','N',nrow,n,n,1._r64,work%modal_rows,size(work%modal_rows,1),ref%koorn_u,n,0._r64,rows,nrow)
             if (orientation<0) rows=-rows
-            call lp16_helm3dsdlp_closepanel_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,alapd=rows,ad=zrows)
+            call lp_helm3dsdlp_closepanel_r64(nt,work%txbuf(:,:nt),sx,snx,sw,zk,alapd=rows,ad=zrows)
           end if
           call zgemv('N',nrow,n,(1._r64,0._r64),zrows,nrow,zsigma_leaf,1,(0._r64,0._r64),work%zpotbuf,1)
           deallocate(rows)
@@ -1779,25 +1859,25 @@ contains
                               r_vert, sxbd, sxbd_deriv)
 #ifndef RRQ16_APPLY_ONLY
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-    use qa16_lap3d_mod, only: pack_pair => qa16_pack_pair, fit_trace3 => qa16_fit_trace3, &
-         sto_slpn_traces => qa16_sto_slpn_traces
-    use lp16_sto3d_mod, only: lp16_sto3ddlp_paired_matrix_r64, lp16_sto3dslp_paired_matrix_r64, &
-         lp16_sto3dslpn_paired_matrix_r64, lp16_sto3ddlpn_paired_matrix_r64
-    use lp16_helm3d_mod, only: lp16_helm3ddlp_paired_matrix_r64, lp16_helm3dslp_paired_matrix_r64, &
-         lp16_helm3dslpn_paired_matrix_r64, lp16_helm3ddlpn_paired_matrix_r64
-    use lp16_lap3d_mod, only: lp16_lap3ddlp_paired_matrix_r64, lp16_lap3dslpn_paired_matrix_r64, &
-         lp16_lap3dslp_paired_matrix_r64, lp16_lap3ddlpn_paired_matrix_r64, &
-         lp16_lap3ddlpnn_paired_matrix_r64
-    use lp16_lap3d_close_mod, only: lp16_build_closepanel_precomp_r64
-    use lp16_helm3d_close_mod, only: lp16_helm3dsdlp_closepanel_r64, lp16_helm3dslpn_split_r64, &
-         lp16_helm3ddlpn_split_r64
-    use qa16_lap3d_mod, only: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, &
-         qa16_lap3d_line_basis_r64, qa16_lap3dsdlp_line_moments_r64, qa16_lap3ddlp_line_derivative_moments_r64
-    use linepot16_lap3d_edge_weights_mod, only: linepot16_lap3ddlp_line_weights_r64
-    use quaternion_lu_mod, only: quaternion_factor, quaternion_solve
-    use linepot16_line_weights_mod, only: linepot16_build_ssq_weights_r64, &
-         linepot16_line3weights_uniform_refinement_r64
-    use solidangle16_mod, only: solidangle16_evaluate_solid_angle_integral_fast_r64
+    use quatapprox, only: pack_pair => qa_pack_pair, fit_trace3 => qa_fit_trace3, &
+         sto_slpn_traces => qa_sto_slpn_traces
+    use lp_sto3d_mod, only: lp_sto3ddlp_paired_matrix_r64, lp_sto3dslp_paired_matrix_r64, &
+         lp_sto3dslpn_paired_matrix_r64, lp_sto3ddlpn_paired_matrix_r64
+    use lp_helm3d_mod, only: lp_helm3ddlp_paired_matrix_r64, lp_helm3dslp_paired_matrix_r64, &
+         lp_helm3dslpn_paired_matrix_r64, lp_helm3ddlpn_paired_matrix_r64
+    use lp_lap3d_mod, only: lp_lap3ddlp_paired_matrix_r64, lp_lap3dslpn_paired_matrix_r64, &
+         lp_lap3dslp_paired_matrix_r64, lp_lap3ddlpn_paired_matrix_r64, &
+         lp_lap3ddlpnn_paired_matrix_r64
+    use lp_lap3d_close_mod, only: lp_build_closepanel_precomp_r64
+    use lp_helm3d_close_mod, only: lp_helm3dsdlp_closepanel_r64, lp_helm3dslpn_split_r64, &
+         lp_helm3ddlpn_split_r64
+    use quatapprox, only: qa_lap3ddlp_edge_translate_r64, qa_lap3dslp_edge_translate_r64, &
+         qa_lap3d_line_basis_r64, qa_lap3dsdlp_line_moments_r64, qa_lap3ddlp_line_derivative_moments_r64
+    use linepot_lap3d_edge_weights_mod, only: linepot_lap3ddlp_line_weights_r64
+    use quatapprox, only: quaternion_factor, quaternion_solve
+    use linepot_line_weights_mod, only: linepot_build_ssq_weights_r64, &
+         linepot_line3weights_uniform_refinement_r64
+    use solidangle, only: solidangle_evaluate_solid_angle_integral_fast_r64
 #endif
     integer, intent(in) :: ikernel, nin, nout
     integer(int64), intent(in) :: m
@@ -1836,16 +1916,16 @@ contains
 
     integer :: npanel, ipanel, level, depth(maxpanel)
     integer :: cut_edge(maxpanel-1,maxpanel), branch(maxpanel-1,maxpanel)
-    integer :: longest(maxpanel)
+    real(r64) :: leaf_uv(2,3,maxpanel), tri(2,3)
+    integer :: longest(maxpanel), first_child
     real(r64), target :: centered(3,n)
     real(r64) :: du(3,3), dv(3,3), corner(3,3), corner_normal(3,3), chord2(3), gap2(3)
-    real(r64) :: normal_ratio(maxpanel), eta(maxpanel), height, center(3), r2
+    real(r64) :: normal_ratio(maxpanel), eta(maxpanel), height, r2
     real(r64) :: samples(n,9), child_jac(2,2), u(3), v(3), cross(3), area, orient
     real(r64), pointer, contiguous :: px(:,:), pnx(:,:), pw(:)
     real(r64), pointer, contiguous :: pts(:,:), pps(:,:)
 
-    integer :: nmid, first_node, last_node
-    real(r64) :: rt(3), rp(3), jac, d(3)
+    real(r64) :: d(3)
     integer(int64) :: it, ib, counts(4), cursor(4)
     integer(int64) :: first, nt, lo, hi, ns, icol
     integer :: odd_start, nrow, row, mid_components
@@ -1912,6 +1992,7 @@ contains
     dlpn=ikernel==RRQ16_LAP3DDLPN.or.helm_dlpn
     dlpnn=ikernel==RRQ16_LAP3DDLPNN
     helm=ikernel==RRQ16_HELM3DDLP.or.ikernel==RRQ16_HELM3DSLP.or.ikernel==RRQ16_HELM3DSLPN.or.helm_dlpn
+
     order=merge(1,merge(2,0,dlpnn),dlpn)
     info=-3
     if (helm) then
@@ -1927,11 +2008,13 @@ contains
       if (nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn).or..not.present(A).or.present(zA)) return
     end if
     info=0
+
     mid_components=merge(2*nout,nout,helm)
     if (stokes) mid_components=merge(9,6,sto_dlpn)
 
     npanel=1
     depth(1)=0
+    leaf_uv(:,:,1)=reshape([0,0,1,0,0,1],[2,3])
     centered=sx-spread(sx(:,1),2,n)
     px=>centered
     pts=>rts
@@ -1939,6 +2022,7 @@ contains
     info=-1
     i=1
     do while (npanel<maxpanel)
+
       do b=1,min(npanel,2)
         p=merge(i,npanel,b==1)
         if (npanel>1) then
@@ -1953,7 +2037,7 @@ contains
           u=du(:,idx)
           v=dv(:,idx)
           cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
-          area=norm2(cross)
+          area=sqrt(sum(cross*cross))
           if (.not.ieee_is_finite(area).or.area<=0) return
           corner_normal(:,idx)=cross/area
         end do
@@ -1969,7 +2053,7 @@ contains
         u=corner(:,2)-corner(:,1)
         v=corner(:,3)-corner(:,1)
         cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
-        area=norm2(cross)
+        area=sqrt(sum(cross*cross))
         if (.not.ieee_is_finite(area).or.area<=0) return
         cross=cross/area
         height=0
@@ -2017,8 +2101,11 @@ contains
       npanel=npanel+1
       cut_edge(:level-1,npanel)=cut_edge(:level-1,i)
       branch(:level-1,npanel)=branch(:level-1,i)
-      do b=1,2
-        p=merge(i,npanel,b==1)
+      tri=leaf_uv(:,ref%cycle_vertex(:,e),i)
+      first_child=2*nearest_cut(ref,tri)-1
+      do b=first_child,first_child+1
+        p=merge(i,npanel,b==first_child)
+        leaf_uv(:,:,p)=spread(tri(:,1),2,3)+matmul(tri(:,2:3)-spread(tri(:,1),2,2),ref%child_uv(:,:,b))
         depth(p)=level
         cut_edge(level,p)=e
         branch(level,p)=b
@@ -2035,6 +2122,7 @@ contains
     end do
 
     if (npanel>1) then
+
       orient=0
       do idx=1,n
         u=rts(:,idx)
@@ -2046,11 +2134,12 @@ contains
       orient=sign(1._r64,orient)
 
       do i=1,npanel
+
         do idx=1,n
           u=work%har_rts(:,idx,i)
           v=work%har_rps(:,idx,i)
           cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
-          area=norm2(cross)
+          area=sqrt(sum(cross*cross))
           if (.not.ieee_is_finite(area).or.area<=0) return
           work%har_sx(:,idx,i)=work%har_sx(:,idx,i)+sx(:,1)
           work%har_snx(:,idx,i)=cross*(orient/area)
@@ -2120,70 +2209,9 @@ contains
 
     associate(sx=>px, snx=>pnx, sw=>pw, rts=>pts, rps=>pps)
 
-      nmid=int(ref%mid(2))
-      if (.not.allocated(work%geo)) then
-        allocate(work%geo(ref%mid(3),9),work%mid_sx(3,ref%mid(3)),work%mid_snx(3,ref%mid(3)), &
-                 work%mid_sw(ref%mid(3)),stat=info)
-        if (info/=0) then
-          if (allocated(work%geo)) deallocate(work%geo)
-          if (allocated(work%mid_sx)) deallocate(work%mid_sx)
-          if (allocated(work%mid_snx)) deallocate(work%mid_snx)
-          if (allocated(work%mid_sw)) deallocate(work%mid_sw)
-          return
-        end if
-      end if
-
-      orient=0
-      do idx=1,int(nv)
-        rt=rts(:,idx)
-        rp=rps(:,idx)
-        work%src(idx,1:3)=sx(:,idx)-sx(:,1)
-        work%src(idx,4:6)=rt
-        work%src(idx,7:9)=rp
-        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        orient=orient+dot_product(cross,snx(:,idx))
-      end do
-      info=-1
-      if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
-      orient=sign(1._r64,orient)
-
-      call dgemm('N','N',nmid,9,int(nv),1._r64,ref%mid_p,size(ref%mid_p,1),work%src,int(nv), &
-                 0._r64,work%geo,size(work%geo,1))
-      do i=1,nmid
-        work%mid_sx(:,i)=sx(:,1)+work%geo(i,1:3)
-        rt=work%geo(i,4:6)
-        rp=work%geo(i,7:9)
-        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        jac=norm2(cross)
-        if (jac<=0.or..not.ieee_is_finite(jac)) return
-        work%mid_snx(:,i)=cross*(orient/jac)
-        work%mid_sw(i)=ref%mid_w(i)*jac
-      end do
-
-      info=-2
-      do k=1,int(ref%levels(2))
-        first_node=int(ref%offsets(k))+1
-        last_node=int(ref%offsets(k+1))
-        area=0
-        center=0
-        do i=first_node,last_node
-          area=area+work%mid_sw(i)
-          center=center+work%mid_sw(i)*work%mid_sx(:,i)
-        end do
-        if (area<=0.or..not.ieee_is_finite(area)) return
-        center=center/area
-        if (.not.all(ieee_is_finite(center))) return
-        work%centers(:,k)=center
-        r2=0
-        do i=first_node,last_node
-          d=work%mid_sx(:,i)-center
-          r2=max(r2,dot_product(d,d))
-        end do
-        if (ref%types(k)==1) area=0.5_r64*area
-        work%radii2(k)=1.4_r64**2*max(r2,area)
-        if (.not.ieee_is_finite(work%radii2(k))) return
-      end do
-      info=0
+      work%src(:,10:12)=0
+      call mid_geometry(ref,work,1,2,sx,snx,rts,rps,info)
+      if (info/=0) return
 
       if (allocated(work%group)) then
         if (size(work%group,kind=int64)<m) deallocate(work%group,work%ids)
@@ -2202,6 +2230,7 @@ contains
         if (npanel==1.and.self(it)) then
           l=4
         else
+
           levels: do l=1,2
             do ib=ref%levels(l-1)+1,ref%levels(l)
               d=tx(:,it)-work%centers(:,ib)
@@ -2265,49 +2294,49 @@ contains
 
             nrow=mid_components*int(nt)
             if (sto_dlp) then
-              call lp16_sto3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_sto3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (sto_slp) then
-              call lp16_sto3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_sto3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (sto_slpn) then
-              call lp16_sto3dslpn_paired_matrix_r64(nt,work%txbuf,work%tnxbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_sto3dslpn_paired_matrix_r64(nt,work%txbuf,work%tnxbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (sto_dlpn) then
-              call lp16_sto3ddlpn_paired_matrix_r64(nt,work%txbuf,work%tnxbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_sto3ddlpn_paired_matrix_r64(nt,work%txbuf,work%tnxbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (helm_dlpn) then
-              call lp16_helm3ddlpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_helm3ddlpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (helm.and.slpn) then
-              call lp16_helm3dslpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_helm3dslpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (helm.and.slp) then
-              call lp16_helm3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_helm3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (helm) then
-              call lp16_helm3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_helm3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),zk,ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (dlpnn) then
-              call lp16_lap3ddlpnn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_lap3ddlpnn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (dlpn) then
-              call lp16_lap3ddlpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_lap3ddlpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (slpn) then
-              call lp16_lap3dslpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi),work%mid_sw(lo:hi), &
+              call lp_lap3dslpn_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi),work%mid_sw(lo:hi), &
                    ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
             else if (slp) then
-              call lp16_lap3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi),work%mid_sw(lo:hi), &
+              call lp_lap3dslp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi),work%mid_sw(lo:hi), &
                    ref%pair_a(:,l),ref%pair_b(:,l),ref%neven(l),ref%nodd(l),work%Kbuf)
             else
-              call lp16_lap3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
+              call lp_lap3ddlp_paired_matrix_r64(nt,work%txbuf,ns,work%mid_sx(:,lo:hi), &
                    work%mid_snx(:,lo:hi),work%mid_sw(lo:hi),ref%pair_a(:,l),ref%pair_b(:,l), &
                    ref%neven(l),ref%nodd(l),work%Kbuf)
             end if
@@ -2317,6 +2346,7 @@ contains
                        ref%mid_p_odd(1,1,l),size(ref%mid_p_odd,1),0._r64,work%Abuf(1,odd_start),size(work%Abuf,1))
 
             if (npanel>1.or.helm.or.stokes) then
+
               do icol=1,ref%nodd(0)
                 work%modal_rows(:nrow,ref%pair_a(icol,0))=work%Abuf(:nrow,icol)+work%Abuf(:nrow,odd_start+icol-1)
                 work%modal_rows(:nrow,ref%pair_b(icol,0))=work%Abuf(:nrow,icol)-work%Abuf(:nrow,odd_start+icol-1)
@@ -2456,10 +2486,12 @@ contains
           return
         end if
       end if
+
       if (.not.allocated(work%fit_rhs)) then
         allocate(work%fit_rhs(n,n,4),stat=info)
         if (info/=0) return
       end if
+
       fit_cols=n
       if (slp) fit_cols=2*n
       if (slpn) fit_cols=3*n
@@ -2489,6 +2521,7 @@ contains
         work%edge(:,:,:)=sxbd
         work%deriv(:,:,:)=sxbd_deriv
       else
+
         if (have_edge) then
           work%edge(:,:g,:)=sxbd
           do e=1,3
@@ -2523,11 +2556,12 @@ contains
         end do
       end if
 
-      call lp16_build_closepanel_precomp_r64(sx,snx,sw,vertex,gl,ref%nq,work%edge,work%deriv, &
+      call lp_build_closepanel_precomp_r64(sx,snx,sw,vertex,gl,ref%nq,work%edge,work%deriv, &
            qhat,frame,work%md,if_lu,work%lu,pivots,work%fm,work%local_edge,work%local_deriv, &
            work%edge_basis,work%edge_values)
 
       orientation=sign(1._r64,dot_product(frame(3:9:3),qhat))
+      if (npanel>1) orientation=orient
       qhat=orientation*qhat
       rot=reshape(frame(:9),[3,3])
       origin=frame(10:12)
@@ -2555,6 +2589,7 @@ contains
       call quaternion_solve(n,n,work%lu,pivots,work%fit_rhs)
       if (sto_dlp.or.traction) then
         sto_map(1:n,1:4,1:fit_cols)=>work%fit_map
+
         do col=1,n
           associate(fit=>work%fit_rhs(col,:,:))
             sto_map(:,:,col)=fit
@@ -2590,6 +2625,7 @@ contains
         normal=orientation*snx
       end if
       if (sto_dlp.or.sto_dlpn) then
+
         do idx=1,n,3
           trace_a=0
           do b=1,min(3,n-idx+1)
@@ -2607,6 +2643,7 @@ contains
         end do
       end if
       if (sto_slpn) then
+
         do col=1,n
           modal_fit(:,:,col)=transpose(sto_map(:,:,ref%koorn_order(col)))
           do i=1,3
@@ -2617,7 +2654,9 @@ contains
         if (info/=0) return
       end if
       if (traction) then
+
         call dgemm('N','T',n,3,n,1._r64,ref%koorn_u,n,normal,3,0._r64,normal_modes,n)
+
         call dgemm('N','N',4*n,1,3*n,-1._r64,work%fit_map(1,n+1),4*n,normal_modes,3*n,0._r64,trace_rhs,4*n)
         do idx=1,merge(n+1,1,sto_slpn)
           col=idx-1
@@ -2645,6 +2684,7 @@ contains
           else
             h=n+3*(col-1)
             trace_grad=modal_grad(:,:,h+1:h+3)
+
             do b=1,3
               ip=mod(b,3)+1
               im=mod(b+1,3)+1
@@ -2668,6 +2708,7 @@ contains
               kappa(k)=grad_v(1,1)+grad_v(2,2)+grad_v(3,3)
               cycle
             end if
+
             phi=ref%koorn_v(k,ref%koorn_order(col))
             vector=alpha*matmul(modal_grad(k,:,col),rot)
             grad_s=vector-dot_product(source_normal,vector)*source_normal
@@ -2681,11 +2722,13 @@ contains
           end do
         end do
         if (sto_dlpn) then
+
           do col=1,n
             work%fit_rhs(col,:,1)=ref%koorn_u(ref%koorn_order(col),:)
           end do
           call dgemm('N','N',3*n,n,n,1._r64,sto_grad,3*n,work%fit_rhs(1,1,1),n,0._r64,dgrad,3*n)
           call dgemm('N','N',ntrace,n,n,1._r64,sto_edge,ntrace,work%fit_rhs(1,1,1),n,0._r64,dedge,ntrace)
+
           do col=1,n
             do k=1,n
               grad_s=dgrad(3*k-2:3*k,col)
@@ -2694,6 +2737,7 @@ contains
               end do
             end do
           end do
+
           maue_w=0
           modal_val=0
           do i=1,3
@@ -2723,6 +2767,7 @@ contains
           end do
         end if
       else if (slp.or.sto_slp.or.dlpn.or.dlpnn) then
+
         do i=1,4
           fit_start=(i-1)*n+1
           do k=1,n
@@ -2735,6 +2780,7 @@ contains
         end do
       end if
       if (slpn.or.sto_slp) then
+
         if (sto_slp) then
           cm(1:n,1:n,1:7)=>work%fit_map(:,2*n+1:)
         else
@@ -2753,6 +2799,7 @@ contains
         end do
       end if
       if (slp.or.sto_slp) then
+
         coupling(1:n,1:n,1:4)=>work%md(:,1:n)
         do i=1,4
           call dgemm('T','T',n,n,n,1._r64,work%fit_map((i-1)*n+1,1),4*n,work%fm,n, &
@@ -2774,9 +2821,11 @@ contains
             coupling(col,k,4)=sc*d(3)+d(1)*vector(2)-d(2)*vector(1)
           end do
         end do
+
         do i=1,4
           call dgemm('N','T',n,n,n,1._r64,ref%koorn_u,n,coupling(:,:,i),n,0._r64,work%lu(1,1,i),n)
         end do
+
         qp(1:n,1:n,1:8)=>work%md(:,1:2*n)
         ql(1:n,1:n,1:4)=>work%md(:,2*n+1:3*n)
         qr(1:n,1:n,1:4)=>work%md(:,3*n+1:4*n)
@@ -2811,6 +2860,7 @@ contains
       end if
 
       if (sto_dlp.or.traction) then
+
         qp(1:n,1:n,1:8)=>work%fit_map(:,n+1:3*n)
         call pack_pair(n,n,4*n,n,work%fit_map(2*n+1,1),work%fit_map(3*n+1,1),qp(:,:,1),qp(:,:,4))
         call pack_pair(n,n,4*n,n,work%fit_map(n+1,1),work%fit_map(1,1),qp(:,:,2),qp(:,:,3))
@@ -2829,7 +2879,7 @@ contains
       if (.not.stokes.and.work%ptr(4)>work%ptr(2)) then
         if (.not.allocated(line_basis)) allocate(line_basis(nbd,2*(ncoeff-1)-(degree+1),2),stat=info)
         if (info/=0) return
-        call qa16_lap3d_line_basis_r64(3*gl,work%local_deriv,work%edge_basis,work%edge_values,line_basis)
+        call qa_lap3d_line_basis_r64(3*gl,work%local_deriv,work%edge_basis,work%edge_values,line_basis)
       end if
 
       do first=work%ptr(2)+1,work%ptr(4),close_batch
@@ -2846,27 +2896,30 @@ contains
                  w1(g,3,nt),w3(g,3,nt),w5(g,3,nt),weff1(g,3,nt), &
                  weff3(g,3,nt),weff5(g,3,nt),omega(nt),txt(3,nt),stat=info)
         if (info/=0) return
+
         max_power=2*order+1
         if (stokes) max_power=merge(5,3,sto_dlpn)
         if (max_power>1) allocate(correction((max_power-1)/2,3,nt),stat=info)
         if (info/=0) return
-        call linepot16_build_ssq_weights_r64(nt,txc(:,:nt),gl,3_int64,ref%nq, &
+        call linepot_build_ssq_weights_r64(nt,txc(:,:nt),gl,3_int64,ref%nq, &
              work%edge(:,:g,:),ref%tgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
              rfc,troot,w1,w3,w5,weff1,weff3,weff5,max_power=max_power,correction=correction)
 
-        call linepot16_line3weights_uniform_refinement_r64(nt,txc(:,:nt),gl,3_int64, &
+        call linepot_line3weights_uniform_refinement_r64(nt,txc(:,:nt),gl,3_int64, &
              rfc,ref%nq,work%edge(:,:g,:),work%edge,ref%wparam,ref%refine,w1,w3,w5,weff1,weff3,weff5, &
              max_power=max_power)
 
         endpoints(:,1,:)=vertex(:,[3,1,2])
         endpoints(:,2,:)=vertex
         omega=0
-        call solidangle16_evaluate_solid_angle_integral_fast_r64(nt,txc(:,:nt),gl,3_int64, &
+        call solidangle_evaluate_solid_angle_integral_fast_r64(nt,txc(:,:nt),gl,3_int64, &
              ref%nq,work%edge,work%deriv,ref%wparam,endpoints,qhat,ref%tgl,ref%wgl,ref%legmat, &
              ref%transform_hi,ref%transform_lo,rfc,troot,omega,ssq_w1=w1)
+
         where (selfc(:nt).and.(npanel==1.or.omega < -pi)) omega=omega+2*pi
 
         if (.not.stokes) then
+
           txt=alpha*matmul(rot,txc(:,:nt)-spread(origin,2,nt))
           nrow=nout*int(nt)
           if (helm_dlpn) nrow=4*int(nt)
@@ -2877,29 +2930,32 @@ contains
             lambda=sqrt((1-ref%tgl**2)*ref%wgl)*[((-1)**k,k=1,g)]
             allocate(weights(nbd,6*order-2,nt),gradomega(3,nt),hessomega(6,nt),stat=info)
             if (info/=0) return
-            call linepot16_lap3ddlp_line_weights_r64(nt,order,txc(:,:nt),work%edge,work%local_deriv, &
+            call linepot_lap3ddlp_line_weights_r64(nt,order,txc(:,:nt),work%edge,work%local_deriv, &
                  rot,alpha,ref%tgl,lambda,swap,troot,correction,w1,w3,w5,weights,gradomega,hessomega,info)
             if (info/=0) return
             if (helm_dlpn) then
-              call qa16_lap3ddlp_line_derivative_moments_r64(nt,order,txt,3*gl,work%local_edge,work%local_deriv, &
+
+              call qa_lap3ddlp_line_derivative_moments_r64(nt,order,txt,3*gl,work%local_edge,work%local_deriv, &
                    line_basis,weights,omega,gradomega,hessomega,moments(:3*nt,:,:),moments(3*nt+1:,:,:))
             else
-              call qa16_lap3ddlp_line_derivative_moments_r64(nt,order,txt,3*gl,work%local_edge,work%local_deriv, &
+              call qa_lap3ddlp_line_derivative_moments_r64(nt,order,txt,3*gl,work%local_edge,work%local_deriv, &
                    line_basis,weights,omega,gradomega,hessomega,moments)
             end if
             deallocate(weights,gradomega,hessomega)
           else if (slp) then
             allocate(chi(nt,n,4),stat=info)
             if (info/=0) return
-            call qa16_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+            call qa_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                  line_basis,reshape(w1,[nbd,int(nt)]),omega,moments,chi)
           else
-            call qa16_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+            call qa_lap3dsdlp_line_moments_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                  line_basis,reshape(w1,[nbd,int(nt)]),omega,moments)
           end if
         else
+
           swap=rfc==4 .and. aimag(troot)/=0
           need_f0=any(swap)
+
           if (sto_dlpn) w3_edge=w3
           where (spread(rfc==4.and..not.swap.and.abs(real(troot,r64))>1,1,g)) w3=w1
           if (need_f0) lambda=sqrt((1-ref%tgl**2)*ref%wgl)*[((-1)**k,k=1,g)]
@@ -2928,6 +2984,7 @@ contains
                 if (.not.swap(e,j)) cycle
                 h=(e-1)*g
                 w3(:,e,j)=w1(:,e,j)
+
                 z=troot(e,j)
                 rz=0
                 tz=0
@@ -2954,6 +3011,7 @@ contains
                   f0_weights(h+1:h+g,component,j)=aimag(ell*projection(component))
                 end do
                 if (sto_dlp.or.traction) then
+
                   rz=matmul(rz,rot)/alpha
                   tz=matmul(tz,rot)/alpha
                   moment=moment*alpha**3/aimag(z)
@@ -2968,6 +3026,7 @@ contains
                   root_ell(:,e,j)=ell
                 end if
                 if (sto_dlpn) then
+
                   an=work%tnxbuf(:,j)
                   iz=1/(z-ref%tgl)
                   k=maxloc(abs(ell),dim=1)
@@ -2997,6 +3056,7 @@ contains
                   do b=1,3
                     ip=mod(b,3)+1
                     im=mod(b+1,3)+1
+
                     root_f(:,b,e,j)=projection*cz(b)+m5*eta_z*raz*cp(b)*rz &
                          +moment*((an(ip)*tz(im)-an(im)*tz(ip))*rz-an(b)*cz)
                     root_f(ip,b,e,j)=root_f(ip,b,e,j)+moment*raz*tz(im)
@@ -3012,11 +3072,13 @@ contains
           if (sto_slp) then
             allocate(chi(nt,n,4),stat=info)
             if (info/=0) return
-            call qa16_lap3dslp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
+
+            call qa_lap3dslp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv, &
                  work%edge_basis,work%edge_values,reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]), &
                  omega,moments,chi,f0_weights)
           else
-            call qa16_lap3ddlp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv,work%edge_basis, &
+
+            call qa_lap3ddlp_edge_translate_r64(nt,txt,3*gl,work%local_edge,work%local_deriv,work%edge_basis, &
                  reshape(w1,[nbd,int(nt)]),reshape(w3,[nbd,int(nt)]),omega,moments,f0_weights)
           end if
         end if
@@ -3026,6 +3088,7 @@ contains
           nb=int(nt)
           allocate(fields(nb,n,10),knodal(nb,n,4),wk(merge(nrow,3*nb,sto_dlp),3*n),stat=info)
           if (info/=0) return
+
           do i=1,8,2
             call pack_pair(nb,n,nb,nb,moments(:,:,moment_pair(i)),moments(:,:,moment_pair(i+1)), &
                            fields(:,:,9),fields(:,:,10))
@@ -3052,6 +3115,7 @@ contains
         if (sto_slpn) then
           allocate(edge_op(3*nb,2*g),stat=info)
           if (info/=0) return
+
           do k=1,n
             idx=3*k-3
             do j=1,nt
@@ -3064,8 +3128,10 @@ contains
               wk(row+1:row+3,idx+3)=[pv(2),-pv(1),sc]
             end do
           end do
+
           call dgemm('N','N',3*nb,3*n,3*n,1._r64,wk,3*nb,maue_w,3*n,0._r64,packed,3*nb)
         else if (sto_dlpn) then
+
           allocate(edge_op(3*nb,2*g),hgrad(3*nb,n),stat=info)
           if (info/=0) return
           do k=1,n
@@ -3116,6 +3182,7 @@ contains
           end do
           deallocate(wg,hgrad)
         else if (sto_dlp) then
+
           allocate(edge_op(nrow,g),stat=info)
           if (info/=0) return
           do k=1,n
@@ -3147,13 +3214,14 @@ contains
           do e=1,3
             h=(e-1)*g
             if (sto_dlp) then
+
               do j=1,nt
                 row=6*(int(j)-1)
                 do k=1,g
                   r=work%edge(:,k,e)-txc(:,j)
                   d=work%deriv(:,k,e)
                   cross=[r(2)*d(3)-r(3)*d(2),r(3)*d(1)-r(1)*d(3),r(1)*d(2)-r(2)*d(1)]
-                  cross=cross*(w3(k,e,j)/norm2(r)**3)
+                  cross=cross*(w3(k,e,j)/sqrt(sum(r*r))**3)
                   edge_op(row+1,k)=r(1)*cross(1)
                   edge_op(row+2,k)=0.5_r64*(r(1)*cross(2)+r(2)*cross(1))
                   edge_op(row+3,k)=0.5_r64*(r(1)*cross(3)+r(3)*cross(1))
@@ -3168,6 +3236,7 @@ contains
               end do
               call dgemm('N','N',nrow,n,g,1._r64,edge_op,nrow,sto_edge(h+1,1),ntrace,1._r64,packed,nrow)
             else if (sto_dlpn) then
+
               allocate(edge_f(3*nb,g,3),stat=info)
               if (info/=0) return
               do k=1,g
@@ -3208,13 +3277,14 @@ contains
               call dgemm('N','N',3*nb,3*n,2*g,1._r64,edge_op,3*nb,modal_val(2*h+1,1),2*ntrace,1._r64,packed,3*nb)
               deallocate(edge_f)
             else
+
               do k=1,g
                 edge_col=2*(k-1)
                 d=work%deriv(:,k,e)
                 do j=1,nt
                   row=3*(int(j)-1)
                   r=work%edge(:,k,e)-txc(:,j)
-                  factor=w3(k,e,j)*dot_product(r,work%tnxbuf(:,j))/norm2(r)**3
+                  factor=w3(k,e,j)*dot_product(r,work%tnxbuf(:,j))/sqrt(sum(r*r))**3
                   cross=[r(2)*d(3)-r(3)*d(2),r(3)*d(1)-r(1)*d(3),r(1)*d(2)-r(2)*d(1)]
                   edge_op(row+1:row+3,edge_col+1)=factor*cross
                   edge_op(row+1:row+3,edge_col+2)=-factor*r
@@ -3223,6 +3293,7 @@ contains
                   edge_op(row+1:row+3,edge_col+2)=edge_op(row+1:row+3,edge_col+2)+aimag(root_ell(k,e,j)*root_edge(4:6,e,j))
                 end do
               end do
+
               call dgemm('N','N',3*nb,3*n,2*g,1._r64,edge_op,3*nb,sto_edge(2*h+1,1),2*ntrace,1._r64,packed,3*nb)
             end if
           end do
@@ -3230,11 +3301,13 @@ contains
           if (allocated(root_f)) deallocate(root_de,root_f,root_fp)
           deallocate(edge_op)
         else if (dlpn.or.dlpnn) then
+
           factor=-orientation*alpha/(4*pi)
           if (dlpnn) factor=-orientation*alpha**2/(4*pi)
           call dgemm('N','N',nrow,n,4*n,factor,moments,nrow,work%fit_map,4*n, &
                      0._r64,work%modal_rows,nrow)
         else if (slp.or.sto_slp) then
+
           nb=int(nt)
           row=nrow-nb+1
           factor=1._r64/(4*pi*alpha)
@@ -3244,6 +3317,7 @@ contains
                      1._r64,work%modal_rows(row,1),nrow)
         end if
         if (slpn.or.sto_slp) then
+
           factor=1._r64/(4*pi)
           nb=int(nt)
           wp(1:nb,1:n,1:2)=>work%slpn_work(:,:,1:2)
@@ -3280,12 +3354,15 @@ contains
         end if
 
         if (sto_dlpn) then
+
         else if (slp.or.slpn.or.dlpn.or.dlpnn.or.stokes) then
           packed(1:nrow,1:n)=>work%modal_rows
+
           if (helm_dlpn) packed(3*nt+1:,:)=packed(3*nt+1:,:)/alpha
           call dgemm('N','N',nrow,72,72,1._r64,packed,nrow,ref%koorn_u_even,72,0._r64,rows,nrow)
           call dgemm('N','N',nrow,64,64,1._r64,packed(:,73:n),nrow,ref%koorn_u_odd,64,0._r64,rows(1,73),nrow)
           if (helm.or.npanel>1.or.dlpnn.or.stokes) then
+
             do col=1,64
               packed(:,ref%koorn_pair_a(col))=rows(:,col)+rows(:,72+col)
               packed(:,ref%koorn_pair_b(col))=rows(:,col)-rows(:,72+col)
@@ -3300,6 +3377,7 @@ contains
           call dgemm('N','N',nrow,n,n,1._r64,work%modal_rows,nrow, &
                      ref%koorn_u,n,0._r64,rows,nrow)
         end if
+
         if (sto_slpn) then
           do k=1,n
             source_normal=normal(:,k)
@@ -3338,21 +3416,22 @@ contains
         if (helm_dlpn) then
           nrow=nout*int(nt)
           zrows(1:nrow,1:n)=>work%helm_rows
-          call lp16_helm3ddlpn_split_r64(nt,txc(:,:nt),sx,snx,sw,zk,rot,packed,zrows)
+          call lp_helm3ddlpn_split_r64(nt,txc(:,:nt),sx,snx,sw,zk,rot,packed,zrows)
         else if (helm.and.slpn) then
           zrows(1:nrow,1:n)=>work%helm_rows
-          call lp16_helm3dslpn_split_r64(nt,txc(:,:nt),sx,sw,zk,rot,packed,zrows)
+          call lp_helm3dslpn_split_r64(nt,txc(:,:nt),sx,sw,zk,rot,packed,zrows)
         else if (helm.and.slp) then
           zrows(1:nrow,1:n)=>work%helm_rows
-          call lp16_helm3dsdlp_closepanel_r64(nt,txc(:,:nt),sx,snx,sw,zk,alaps=packed,as=zrows)
+          call lp_helm3dsdlp_closepanel_r64(nt,txc(:,:nt),sx,snx,sw,zk,alaps=packed,as=zrows)
         else if (helm) then
           if (orientation<0) rows=-rows
           zrows(1:nrow,1:n)=>work%helm_rows
-          call lp16_helm3dsdlp_closepanel_r64(nt,txc(:,:nt),sx,snx,sw,zk,alapd=rows,ad=zrows)
+          call lp_helm3dsdlp_closepanel_r64(nt,txc(:,:nt),sx,snx,sw,zk,alapd=rows,ad=zrows)
         end if
 
         if (helm) then
           if (npanel>1) then
+
             rows(:nrow,:)=real(zrows,r64)
             call dgemm('N','N',nrow,n,n,1._r64,rows,size(rows,1),work%har_P,n, &
                        0._r64,work%modal_rows,size(work%modal_rows,1))
@@ -3372,6 +3451,7 @@ contains
           rows=work%modal_rows(:nrow,:)
         end if
         if (sto_slp) then
+
           if (npanel>1) then
             allocate(fields(3,3*nb,n),stat=info)
             if (info/=0) return
@@ -3404,6 +3484,7 @@ contains
             deallocate(fields)
           end if
         else if (traction) then
+
           factor=1._r64/(4*pi)
           if (sto_dlpn) factor=factor*orientation
           do col=1,n
@@ -3456,6 +3537,7 @@ contains
             end do
           end do
         else if (dlpnn) then
+
           do col=1,n
             do j=1,nt
               id=6*(work%ids(first+j-1)-1)
@@ -3475,6 +3557,7 @@ contains
             end do
           end do
         else if (slp.and.npanel==1) then
+
           do col=1,64
             do j=1,nt
               id=work%ids(first+j-1)
@@ -3496,6 +3579,7 @@ contains
             end do
           end do
         else if ((slpn.or.dlpn).and.npanel==1) then
+
           do col=1,64
             col_a=ref%koorn_pair_a(col)
             col_b=ref%koorn_pair_b(col)

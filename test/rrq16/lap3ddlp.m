@@ -100,7 +100,7 @@ for patch = 1:npatch
   outside(local{patch}) = false;
   ids = find(outside);
   if isempty(ids), continue; end
-  ud = lp16_lap3ddlp_direct_r64(numel(ids),tx(:,ids),136,sx(:,:,patch),snx(:,:,patch), ...
+  ud = lp_lap3ddlp_direct_r64(numel(ids),tx(:,ids),136,sx(:,:,patch),snx(:,:,patch), ...
       sw(:,patch),sigma(:,patch));
   far(ids) = far(ids)+ud;
   if toc(shown) >= 1

@@ -4,9 +4,9 @@ program sto3d
   use ieee_arithmetic, only: ieee_is_finite
   use rrq16_mod, only: rrq16_reference, rrq16_workspace, rrq16_reference_r64, rrq16_apply_r64, rrq16_matrix_r64, &
        RRQ16_STO3DDLP, RRQ16_STO3DSLP, RRQ16_STO3DSLPN, RRQ16_STO3DDLPN
-  use patchgeom16, only: pg16_upsample_r64, pg16_bounds_r64, pg16_candidate_r64
-  use lp16_sto3d_mod, only: lp16_sto3ddlp_direct_r64, lp16_sto3dslp_direct_r64, &
-       lp16_sto3dslpn_direct_r64, lp16_sto3ddlpn_direct_r64
+  use patchgeom, only: pg_upsample_r64, pg_bounds_r64, pg_candidate_r64
+  use lp_sto3d_mod, only: lp_sto3ddlp_direct_r64, lp_sto3dslp_direct_r64, &
+       lp_sto3dslpn_direct_r64, lp_sto3ddlpn_direct_r64
   implicit none
   integer, parameter :: grid=8, nv=136, gl=16, np=12*grid**2, nt=nv*np
   type panel
@@ -117,13 +117,13 @@ program sto3d
       txc(:,:m)=tx(:,ids)
       select case(kernel)
       case(RRQ16_STO3DDLP)
-        call lp16_sto3ddlp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%x,s%sw,s%sigma,val(:,:m))
+        call lp_sto3ddlp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%x,s%sw,s%sigma,val(:,:m))
       case(RRQ16_STO3DSLP)
-        call lp16_sto3dslp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%sw,s%sigma,val(:,:m))
+        call lp_sto3dslp_direct_r64(m,txc(:,:m),int(nv,int64),s%x,s%sw,s%sigma,val(:,:m))
       case(RRQ16_STO3DSLPN)
-        call lp16_sto3dslpn_direct_r64(m,txc(:,:m),txc(:,:m),int(nv,int64),s%x,s%sw,s%sigma,val(:,:m))
+        call lp_sto3dslpn_direct_r64(m,txc(:,:m),txc(:,:m),int(nv,int64),s%x,s%sw,s%sigma,val(:,:m))
       case(RRQ16_STO3DDLPN)
-        call lp16_sto3ddlpn_direct_r64(m,txc(:,:m),txc(:,:m),int(nv,int64),s%x,s%x,s%sw,s%sigma,val(:,:m))
+        call lp_sto3ddlpn_direct_r64(m,txc(:,:m),txc(:,:m),int(nv,int64),s%x,s%x,s%sw,s%sigma,val(:,:m))
       end select
       far(:,ids)=far(:,ids)+val(:,:m)
     end associate
@@ -180,11 +180,11 @@ contains
     integer, parameter :: n1=171
     real(dp) :: x(3,n1), normal(3,n1), w(n1), c(3,1), rad(1), center(3), r2, d(3)
     integer :: j, status
-    call pg16_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:n1,:),ref%mid_w(:n1),x,normal,w,status)
+    call pg_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:n1,:),ref%mid_w(:n1),x,normal,w,status)
     if (status/=0) error stop 'L1 geometry failed'
-    call pg16_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,status)
+    call pg_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,status)
     if (status/=0) error stop 'L1 bounds failed'
-    call pg16_candidate_r64(s%x,w,center,r2,status,c(:,1),rad(1))
+    call pg_candidate_r64(s%x,w,center,r2,status,c(:,1),rad(1))
     if (status/=0) error stop 'Candidate sphere failed'
     do j=1,nt
       d=tx(:,j)-center

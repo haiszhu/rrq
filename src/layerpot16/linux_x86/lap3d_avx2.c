@@ -295,32 +295,37 @@ void paired_matrix(int64_t m, const double *tx, int64_t n, const double *sx, con
     }
 }
 
-void lp16_lap3ddlp_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
+int lp16_lap3ddlp_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
         const double *sn, const double *sw, const int *pair_a, const int *pair_b, int neven, int nodd, double *k)
 {
     paired_matrix(m,tx,n,sx,sn,sw,pair_a,pair_b,neven,nodd,k,1,0);
+    return 0;
 }
 
-void lp16_lap3dslp_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
+int lp16_lap3dslp_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
         const double *sw, const int *pair_a, const int *pair_b, int neven, int nodd, double *k)
 {
     paired_matrix(m,tx,n,sx,NULL,sw,pair_a,pair_b,neven,nodd,k,1,1);
+    return 0;
 }
 
-void lp16_lap3dslpn_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
+int lp16_lap3dslpn_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
         const double *sw, const int *pair_a, const int *pair_b, int neven, int nodd, double *k)
 {
     paired_matrix(m,tx,n,sx,NULL,sw,pair_a,pair_b,neven,nodd,k,3,1);
+    return 0;
 }
 
-void lp16_lap3ddlpn_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
+int lp16_lap3ddlpn_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
         const double *sn, const double *sw, const int *pair_a, const int *pair_b, int neven, int nodd, double *k)
 {
     paired_matrix(m,tx,n,sx,sn,sw,pair_a,pair_b,neven,nodd,k,3,0);
+    return 0;
 }
 
-void lp16_lap3ddlpnn_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
+int lp16_lap3ddlpnn_paired_matrix_r64(int64_t m, const double *tx, int64_t n, const double *sx,
         const double *sn, const double *sw, const int *pair_a, const int *pair_b, int neven, int nodd, double *k)
 {
     paired_matrix(m,tx,n,sx,sn,sw,pair_a,pair_b,neven,nodd,k,6,0);
+    return 0;
 }

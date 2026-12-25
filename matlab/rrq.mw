@@ -2,15 +2,15 @@
 % RRQ_CREATE  A plan for the local part (mid, near and self) of a whole mesh, by src/rrq.f90 without MPI.
 %   kernel, coef, zk   the layers to add up, one entry each. zk is for Helmholtz, else 0
 %   patches            sx, snx, sw, rts, rps, r_vert, sxbd, sxbd_deriv as for rrq16_apply_r64, the patch number last.
-%                      136 nodes per patch are order 16 on any device. 36 are order 8 on 'cuda:0' or 'metal:0', with 8
-%                      samples per edge, or without sxbd and sxbd_deriv
+%                      136 nodes per patch are order 16 and 36 are order 8, on any device. 10 are order 4, on Apple CPUs.
+%                      16, 8 or 4 samples per edge, or none on the CPU and at order 8: leave out sxbd and sxbd_deriv
 %   targets            tx(3,nt), patch(nt) with the patch each lies on or 0, and tnx(3,nt) for Stokes traction
 %   device             'cpu:1' runs serially, 'cpu:12' on 12 OpenMP threads, 'cuda:0' or 'metal:0' on GPU 0
 %   precision          'double', or for order 8 'single': on CUDA the sums in FP32, near and self in FP64. On Metal all in
 %                      FP32, and order 8 has only this
 % The far sum covers patch p's targets with sum((tx-ball(1:3,p)).^2,1) >= ball(4,p), except those on the patch.
-% Free the plan with rrq_destroy. At most 32 exist at once. info is as in src/rrq_device.f90, and message says why an
-% order-8 plan failed. If info is not asked for, a failure is an error.
+% Free the plan with rrq_destroy. At most 32 exist at once. info is as in src/rrq_device.f90, and message says why there
+% is no plan. If info is not asked for, a failure is an error.
 if nargin < 6, device = 'cpu'; end
 if nargin < 7, precision = 'double'; end
 bits = 32*(1+strcmp(validatestring(precision,{'double','single'}),'double'));

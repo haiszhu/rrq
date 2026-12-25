@@ -24,16 +24,13 @@ module rrq_cuda
       integer(c_int), value :: device
     end function
   end interface
-  ! All but Laplace DLPnn.
-  integer, parameter :: kernels(12)=[RRQ16_LAP3DDLP,RRQ16_LAP3DSLP,RRQ16_LAP3DSLPN,RRQ16_LAP3DDLPN, &
-      RRQ16_HELM3DDLP,RRQ16_HELM3DSLP,RRQ16_HELM3DSLPN,RRQ16_HELM3DDLPN, &
-      RRQ16_STO3DDLP,RRQ16_STO3DSLP,RRQ16_STO3DSLPN,RRQ16_STO3DDLPN]
   ! The sum of these chooses the layers of a Stokes plan.
   integer(c_int), parameter :: stokes(RRQ16_STO3DDLP:RRQ16_STO3DDLPN)= &
       [RRQ16_STOKES_DLP,RRQ16_STOKES_SLP,RRQ16_STOKES_SLPN,RRQ16_STOKES_DLPN]
   integer(c_int), parameter :: helmholtz(RRQ16_HELM3DDLP:RRQ16_HELM3DDLPN)= &
       [RRQ16_HELMHOLTZ_DLP,RRQ16_HELMHOLTZ_SLP,RRQ16_HELMHOLTZ_SLPN,RRQ16_HELMHOLTZ_DLPN]
 contains
+  ! rrq_table in rrq_device.f90 has the kernels for each order and precision. rrq checks them before it calls this.
   subroutine rrq_cuda_create_r64(d,number,bits,layers,rank_data,info,message)
     type(rrq_cuda_plan), intent(inout) :: d
     integer, intent(in) :: number,bits                       ! which GPU, and the precision for order 8
@@ -47,7 +44,6 @@ contains
     integer(c_int) :: mask
     integer :: l
     info=-4; if(cudaSetDevice(number)/=0)return              ! the plan uses the current GPU of this rank
-    info=-5; do l=1,size(layers); if(all(layers(l)%kernel/=kernels))return; end do
     if(size(rank_data%patches%sx,2)==36)then; call create8(d,bits,layers,rank_data,info,message); return; end if
     info=-2; if(all(size(rank_data%patches%sxbd,2)/=[size(ref16%tgl),size(ref16%refine,1)]))return
     if(size(gpu_mid%nodes)/=size(a%base%mid_nodes))return    ! the plans have a fixed number of mid levels

@@ -141,14 +141,15 @@ end subroutine
 
 subroutine rrq16_candidate_r64(ikernel,sx,rts,rps,center,r2,info)
   use rrq16_mex_state
-  use rrq16_mod, only: RRQ16_LAP3DDLPN, RRQ16_LAP3DDLPNN, RRQ16_HELM3DDLPN
-  use patchgeom16, only: pg16_bounds_r64, pg16_candidate_r64
+  use rrq16_mod, only: RRQ16_LAP3DDLPN, RRQ16_LAP3DDLPNN
+  use patchgeom, only: pg_bounds_r64, pg_candidate_r64
   implicit none
   integer, intent(in) :: ikernel
   real(real64), intent(in) :: sx(3,136),rts(3,136),rps(3,136)
   real(real64), intent(out) :: center(3),r2
   integer, intent(out) :: info
   integer, parameter :: n1=171
+  integer, parameter :: RRQ16_HELM3DDLPN=9  ! Also build with the Laplace-only rrq16_mod.
   real(real64) :: src(136,9),geo(n1,9),x(3,n1),w(n1),c(3,1),rad(1),u(3),v(3)
   integer :: j
   external :: dgemm
@@ -167,17 +168,17 @@ subroutine rrq16_candidate_r64(ikernel,sx,rts,rps,center,r2,info)
     v=geo(j,7:9)
     w(j)=ref%mid_w(j)*norm2([u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)])
   end do
-  call pg16_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,info)
+  call pg_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,info)
   if (info/=0) return
-  call pg16_candidate_r64(sx,w,center,r2,info,c(:,1),rad(1))
+  call pg_candidate_r64(sx,w,center,r2,info,c(:,1),rad(1))
   if (info/=0) return
   if (ikernel==RRQ16_LAP3DDLPN .or. ikernel==RRQ16_LAP3DDLPNN .or. ikernel==RRQ16_HELM3DDLPN) &
       r2=max(r2,2.00_real64**2*sum(w))
 end subroutine
 
-subroutine lp16_lap3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
+subroutine lp_lap3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
   use iso_fortran_env, only: real64, int64
-  use lp16_lap3d_mod, only: f => lp16_lap3ddlp_direct_r64
+  use lp_lap3d_mod, only: f => lp_lap3ddlp_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(n)
@@ -186,9 +187,9 @@ subroutine lp16_lap3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
   call f(m,tx,n,sx,snx,sw,sigma,ud)
 end subroutine
 
-subroutine lp16_helm3ddlp_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,ud)
+subroutine lp_helm3ddlp_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,ud)
   use iso_fortran_env, only: real64, int64
-  use lp16_helm3d_mod, only: f => lp16_helm3ddlp_direct_r64
+  use lp_helm3d_mod, only: f => lp_helm3ddlp_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
@@ -198,9 +199,9 @@ subroutine lp16_helm3ddlp_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,ud)
   call f(m,tx,n,sx,snx,sw,zk,sigma,ud)
 end subroutine
 
-subroutine lp16_sto3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
+subroutine lp_sto3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
   use iso_fortran_env, only: real64, int64
-  use lp16_sto3d_mod, only: f => lp16_sto3ddlp_direct_r64
+  use lp_sto3d_mod, only: f => lp_sto3ddlp_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(3,n)
@@ -209,9 +210,9 @@ subroutine lp16_sto3ddlp_direct_r64(m,tx,n,sx,snx,sw,sigma,ud)
   call f(m,tx,n,sx,snx,sw,sigma,ud)
 end subroutine
 
-subroutine lp16_sto3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
+subroutine lp_sto3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
   use iso_fortran_env, only: real64, int64
-  use lp16_sto3d_mod, only: f => lp16_sto3dslp_direct_r64
+  use lp_sto3d_mod, only: f => lp_sto3dslp_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n),sigma(3,n)
@@ -220,9 +221,9 @@ subroutine lp16_sto3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
   call f(m,tx,n,sx,sw,sigma,us)
 end subroutine
 
-subroutine lp16_sto3dslpn_direct_r64(m,tx,tnx,n,sx,sw,sigma,usn)
+subroutine lp_sto3dslpn_direct_r64(m,tx,tnx,n,sx,sw,sigma,usn)
   use iso_fortran_env, only: real64, int64
-  use lp16_sto3d_mod, only: f => lp16_sto3dslpn_direct_r64
+  use lp_sto3d_mod, only: f => lp_sto3dslpn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),tnx(3,m),sx(3,n),sw(n),sigma(3,n)
@@ -231,9 +232,9 @@ subroutine lp16_sto3dslpn_direct_r64(m,tx,tnx,n,sx,sw,sigma,usn)
   call f(m,tx,tnx,n,sx,sw,sigma,usn)
 end subroutine
 
-subroutine lp16_sto3ddlpn_direct_r64(m,tx,tnx,n,sx,snx,sw,sigma,udn)
+subroutine lp_sto3ddlpn_direct_r64(m,tx,tnx,n,sx,snx,sw,sigma,udn)
   use iso_fortran_env, only: real64, int64
-  use lp16_sto3d_mod, only: f => lp16_sto3ddlpn_direct_r64
+  use lp_sto3d_mod, only: f => lp_sto3ddlpn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),tnx(3,m),sx(3,n),snx(3,n),sw(n),sigma(3,n)
@@ -242,9 +243,9 @@ subroutine lp16_sto3ddlpn_direct_r64(m,tx,tnx,n,sx,snx,sw,sigma,udn)
   call f(m,tx,tnx,n,sx,snx,sw,sigma,udn)
 end subroutine
 
-subroutine lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
+subroutine lp_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
   use iso_fortran_env, only: real64, int64
-  use lp16_lap3d_mod, only: f => lp16_lap3dslp_direct_r64
+  use lp_lap3d_mod, only: f => lp_lap3dslp_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n),sigma(n)
@@ -253,9 +254,9 @@ subroutine lp16_lap3dslp_direct_r64(m,tx,n,sx,sw,sigma,us)
   call f(m,tx,n,sx,sw,sigma,us)
 end subroutine
 
-subroutine lp16_helm3dslp_direct_r64(m,tx,n,sx,sw,zk,sigma,us)
+subroutine lp_helm3dslp_direct_r64(m,tx,n,sx,sw,zk,sigma,us)
   use iso_fortran_env, only: real64, int64
-  use lp16_helm3d_mod, only: f => lp16_helm3dslp_direct_r64
+  use lp_helm3d_mod, only: f => lp_helm3dslp_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n)
@@ -265,9 +266,9 @@ subroutine lp16_helm3dslp_direct_r64(m,tx,n,sx,sw,zk,sigma,us)
   call f(m,tx,n,sx,sw,zk,sigma,us)
 end subroutine
 
-subroutine lp16_lap3dslpn_direct_r64(m,tx,n,sx,sw,sigma,gs)
+subroutine lp_lap3dslpn_direct_r64(m,tx,n,sx,sw,sigma,gs)
   use iso_fortran_env, only: real64, int64
-  use lp16_lap3d_mod, only: f => lp16_lap3dslpn_direct_r64
+  use lp_lap3d_mod, only: f => lp_lap3dslpn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n),sigma(n)
@@ -276,9 +277,9 @@ subroutine lp16_lap3dslpn_direct_r64(m,tx,n,sx,sw,sigma,gs)
   call f(m,tx,n,sx,sw,sigma,gs)
 end subroutine
 
-subroutine lp16_helm3dslpn_direct_r64(m,tx,n,sx,sw,zk,sigma,gs)
+subroutine lp_helm3dslpn_direct_r64(m,tx,n,sx,sw,zk,sigma,gs)
   use iso_fortran_env, only: real64, int64
-  use lp16_helm3d_mod, only: f => lp16_helm3dslpn_direct_r64
+  use lp_helm3d_mod, only: f => lp_helm3dslpn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),sw(n)
@@ -288,9 +289,9 @@ subroutine lp16_helm3dslpn_direct_r64(m,tx,n,sx,sw,zk,sigma,gs)
   call f(m,tx,n,sx,sw,zk,sigma,gs)
 end subroutine
 
-subroutine lp16_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma,gd)
+subroutine lp_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma,gd)
   use iso_fortran_env, only: real64, int64
-  use lp16_lap3d_mod, only: f => lp16_lap3ddlpn_direct_r64
+  use lp_lap3d_mod, only: f => lp_lap3ddlpn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(n)
@@ -299,9 +300,9 @@ subroutine lp16_lap3ddlpn_direct_r64(m,tx,n,sx,snx,sw,sigma,gd)
   call f(m,tx,n,sx,snx,sw,sigma,gd)
 end subroutine
 
-subroutine lp16_helm3ddlpn_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,gd)
+subroutine lp_helm3ddlpn_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,gd)
   use iso_fortran_env, only: real64, int64
-  use lp16_helm3d_mod, only: f => lp16_helm3ddlpn_direct_r64
+  use lp_helm3d_mod, only: f => lp_helm3ddlpn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n)
@@ -311,9 +312,9 @@ subroutine lp16_helm3ddlpn_direct_r64(m,tx,n,sx,snx,sw,zk,sigma,gd)
   call f(m,tx,n,sx,snx,sw,zk,sigma,gd)
 end subroutine
 
-subroutine lp16_lap3ddlpnn_direct_r64(m,tx,n,sx,snx,sw,sigma,hd)
+subroutine lp_lap3ddlpnn_direct_r64(m,tx,n,sx,snx,sw,sigma,hd)
   use iso_fortran_env, only: real64, int64
-  use lp16_lap3d_mod, only: f => lp16_lap3ddlpnn_direct_r64
+  use lp_lap3d_mod, only: f => lp_lap3ddlpnn_direct_r64
   implicit none
   integer(int64), intent(in) :: m,n
   real(real64), intent(in) :: tx(3,m),sx(3,n),snx(3,n),sw(n),sigma(n)

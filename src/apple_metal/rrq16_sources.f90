@@ -11,7 +11,7 @@
 integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,tnx,mask,wave) result(info) bind(C)
   use iso_fortran_env, only: int64
   use iso_c_binding
-  use patchgeom16
+  use patchgeom
   use rrq16_metal
   implicit none
   type(c_ptr), intent(out) :: plan
@@ -25,7 +25,7 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
   integer(c_int), pointer :: offsets(:),types(:),first(:),count(:)
   real(c_double), allocatable :: c(:,:),r2(:),centers(:,:,:),radii2(:,:),balls(:,:)
   integer(c_int), allocatable :: self0(:),nself(:)
-  type(pg16_batch) :: batch
+  type(pg_batch) :: batch
 
   ! The plan's lists: the mid rules of the levels a patch uses, one after
   ! another, and zero-based counts, offsets and target ids.
@@ -72,7 +72,7 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
         i=mid(level)+1
         z=mid(level+1)
         table(1:z-i+1,1:136)=>interp(136*mid(level)+1:136*mid(level+1))
-        call pg16_upsample_r64(sx(:,:,patch),u(:,:,patch),v(:,:,patch),table,weight(i:z),mid_sx(:,i:z,patch), &
+        call pg_upsample_r64(sx(:,:,patch),u(:,:,patch),v(:,:,patch),table,weight(i:z),mid_sx(:,i:z,patch), &
              mid_snx(:,i:z,patch),mid_sw(i:z,patch),k)
         if(k/=0)goto 1
       end do
@@ -95,13 +95,13 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
     nself=count
   end if
   do patch=1,npatch
-    call pg16_candidate_r64(sx(:,:,patch),mid_sw(:mid(2),patch),c(:,patch),r2(patch),k)
+    call pg_candidate_r64(sx(:,:,patch),mid_sw(:mid(2),patch),c(:,patch),r2(patch),k)
     if(k/=0)goto 1
     if(associated(ball))then
       c(:,patch)=ball(:3,patch)
       r2(patch)=ball(4,patch)
     end if
-    call pg16_bounds_r64(mid_sx(:,:,patch),mid_sw(:,patch),offsets,types,centers(:,:,patch),radii2(:,patch),k)
+    call pg_bounds_r64(mid_sx(:,:,patch),mid_sw(:,patch),offsets,types,centers(:,:,patch),radii2(:,patch),k)
     if(k/=0)goto 1
   end do
   ! The Stokes and Helmholtz DLPn take L1 and L2 only, as on the CPU: beside a coarse patch's corner the L3 and L4 sums
@@ -110,9 +110,9 @@ integer(c_int) function rrq16_local_plan(plan,a,du,dv,mid_weights,b,single,slp,t
   ! Groups of 136 consecutive targets:
   ! a group outside a source's candidate sphere is skipped whole.
   allocate(balls(4,ntarget/136+min(1,mod(ntarget,136))))
-  call pg16_target_balls_r64(tx,136,balls,k)
+  call pg_target_balls_r64(tx,136,balls,k)
   if(k/=0)goto 1
-  call pg16_build_batch_r64(tx,self0,nself,c,r2,levels,centers,radii2,batch,k,136,balls)
+  call pg_build_batch_r64(tx,self0,nself,c,r2,levels,centers,radii2,batch,k,136,balls)
   if(k/=0)goto 1
 
   allocate(counts(4,npatch),close_ptr(0:npatch))

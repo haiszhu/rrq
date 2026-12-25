@@ -4,7 +4,7 @@
 #include "rrq16_helmholtz.hpp"
 #include <cmath>
 #include "../layerpot16/linux_cuda/lp16_cuda.h"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/qa16_cuda.h"
+#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/launch.h"
 #include "../../external/LineQuaaadrature/src/rootfinder16/linux_cuda/rf16_cuda.h"
 #include "../../external/LineQuaaadrature/src/linepot16/linux_cuda/linepot16_cuda.h"
 #include "../../external/LineQuaaadrature/src/ssqmoments16/linux_cuda/ssq16_cuda.h"

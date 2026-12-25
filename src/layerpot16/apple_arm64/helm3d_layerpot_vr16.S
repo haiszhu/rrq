@@ -1,0 +1,969 @@
+// Arm FP64 sincos/exp coefficients and reductions. See the license in arm_math.h.
+// Copyright (c) 2019-2024, Arm Limited. SPDX-License-Identifier: MIT
+// Three independent NEON vectors (six sources); v28..31 hold four S/D sums.
+// Geometry scratch: inv[6], dot[6], phase[6], beta[6], scaled_inv[6].
+// scaled_inv = exp(-beta)*inv precedes D scaling, preserving finite extremes.
+// These deliberate call-local stores free the polynomial registers. No
+// compiler spills, calls, or full kernel matrix in the numerical loop.
+// x0=n (positive multiple of six), x1=m, x2=8*n SoA sources, x3=AoS targets, x4=kr,ki, x5=AoS 4*m results.
+.text
+
+// Derivative radial coefficients for one pair; leaves other sin/cos/F pairs live.
+.macro HELM_DERIV_COEFF sn,cs,fr,fi,off,g,h
+    ldr q3,[sp,#240+\off]
+    ldr q4,[sp,#288+\off]
+    ldr q5,[sp,#144+\off]
+    ldr q6,[sp,#336+\off]
+    ldr q7,[x6],#16
+    ldr q8,[x7],#16
+    fmul v7.2d,v7.2d,v6.2d
+    fmul v8.2d,v8.2d,v6.2d
+    fmul v7.2d,v7.2d,v5.2d
+    fmul v8.2d,v8.2d,v5.2d
+    fmul v7.2d,v7.2d,v5.2d
+    fmul v8.2d,v8.2d,v5.2d
+    fmul v9.2d,v7.2d,v\fr\().2d
+    fmls v9.2d,v8.2d,v\fi\().2d
+    fmul v10.2d,v7.2d,v\fi\().2d
+    fmla v10.2d,v8.2d,v\fr\().2d
+    ldr x15,[sp,#384]
+    add x14,x23,x15,lsl #1
+    add x14,x14,x15
+ .if \g
+    fneg v21.2d,v9.2d
+    fneg v22.2d,v10.2d
+    str q21,[x14,#\off]
+    add x14,x14,x15
+    str q22,[x14,#\off]
+ .else
+    add x14,x14,x15
+ .endif
+ .if \h
+    fmul v21.2d,v9.2d,v5.2d
+    fmul v22.2d,v10.2d,v5.2d
+    add x14,x14,x15
+    str q21,[x14,#\off]
+    add x14,x14,x15
+    str q22,[x14,#\off]
+    fmov v24.2d,#3.0
+    fmul v21.2d,v3.2d,v3.2d
+    fmul v22.2d,v4.2d,v4.2d
+    fmul v23.2d,v4.2d,v3.2d
+    fadd v23.2d,v23.2d,v23.2d
+    fmul v9.2d,v24.2d,v\fr\().2d
+    fmls v9.2d,v21.2d,v\cs\().2d
+    fmla v9.2d,v22.2d,v\cs\().2d
+    fmla v9.2d,v23.2d,v\sn\().2d
+    ldr q11,[sp,#544+\off]
+    fmul v10.2d,v24.2d,v11.2d
+    fmls v10.2d,v21.2d,v\sn\().2d
+    fabs v21.2d,v3.2d
+    fmov v24.2d,#0.25
+    fcmgt v24.2d,v24.2d,v21.2d
+    umov x12,v24.d[0]
+    umov x13,v24.d[1]
+    orr x12,x12,x13
+    cbz x12,Lbimag_done\@
+    and v21.16b,v24.16b,v3.16b
+    fmul v22.2d,v21.2d,v21.2d
+    ldr q25,[x26,#272]
+    dup v23.2d,v25.d[0]
+    fmla v23.2d,v22.2d,v25.d[1]
+    ldr q25,[x26,#288]
+    dup v26.2d,v25.d[0]
+    fmla v26.2d,v22.2d,v23.2d
+    dup v23.2d,v25.d[1]
+    fmla v23.2d,v22.2d,v26.2d
+    ldr q25,[x26,#304]
+    dup v26.2d,v25.d[0]
+    fmla v26.2d,v22.2d,v23.2d
+    dup v23.2d,v25.d[1]
+    fmla v23.2d,v22.2d,v26.2d
+    fmul v22.2d,v22.2d,v22.2d
+    fmul v21.2d,v21.2d,v22.2d
+    fmul v21.2d,v21.2d,v23.2d
+    bsl v24.16b,v21.16b,v10.16b
+    mov v10.16b,v24.16b
+Lbimag_done\@:
+    mov v21.16b,v\sn\().16b
+    fmla v21.2d,v4.2d,v\sn\().2d
+    fadd v22.2d,v11.2d,v11.2d
+    fadd v21.2d,v21.2d,v22.2d
+    fmla v10.2d,v4.2d,v21.2d
+    fmul v21.2d,v7.2d,v9.2d
+    fmls v21.2d,v8.2d,v10.2d
+    fmul v22.2d,v7.2d,v10.2d
+    fmla v22.2d,v8.2d,v9.2d
+    fmul v21.2d,v21.2d,v5.2d
+    fmul v22.2d,v22.2d,v5.2d
+    add x14,x14,x15
+    str q21,[x14,#\off]
+    add x14,x14,x15
+    str q22,[x14,#\off]
+ .endif
+.endm
+
+.macro HELM_CORE name,s,d,deriv=0,g=0,h=0
+.p2align 4
+.globl _\name
+_\name:
+ .if \deriv
+    sub sp,sp,#608
+    stp d8,d9,[sp]
+    lsl x12,x6,#3
+    str x12,[sp,#384]
+ .else
+    stp d8,d9,[sp,#-400]!
+ .endif
+    stp d10,d11,[sp,#16]
+    stp d12,d13,[sp,#32]
+    stp d14,d15,[sp,#48]
+    stp x19,x20,[sp,#64]
+    stp x21,x22,[sp,#80]
+    stp x23,x24,[sp,#96]
+    stp x25,x26,[sp,#112]
+    stp x27,x28,[sp,#128]
+    lsl x19,x0,#3
+ .if \deriv
+    mov x28,x1
+    mov x20,#1
+ .else
+    mov x28,x0
+    mov x20,x1
+ .endif
+    mov x21,x2
+    mov x22,x3
+    mov x23,x5
+    ldp x24,x25,[x4]
+    adrp x26,Lconstants@PAGE
+    add x26,x26,Lconstants@PAGEOFF
+    adrp x27,_lp16_arm_exp_table@PAGE
+    add x27,x27,_lp16_arm_exp_table@PAGEOFF
+Ltarget\@:
+    ldp x9,x10,[x22]
+    ldr x11,[x22,#16]
+    add x22,x22,#24
+    mov x0,x21
+    add x1,x0,x19
+    add x2,x1,x19
+    add x3,x2,x19
+    add x4,x3,x19
+    add x5,x4,x19
+    add x6,x5,x19
+    add x7,x6,x19
+ .if \deriv
+    mov x6,x3
+    add x7,x6,x19
+ .endif
+    mov x8,x28
+    movi v28.2d,#0
+    movi v29.2d,#0
+    movi v30.2d,#0
+    movi v31.2d,#0
+Lsource\@:
+    dup v3.2d,x9
+    dup v4.2d,x10
+    dup v5.2d,x11
+    ldr q6,[x0],#16
+    ldr q7,[x1],#16
+    ldr q8,[x2],#16
+    fsub v3.2d,v3.2d,v6.2d
+    fsub v4.2d,v4.2d,v7.2d
+    fsub v5.2d,v5.2d,v8.2d
+    fmul v0.2d,v3.2d,v3.2d
+    fmla v0.2d,v4.2d,v4.2d
+    fmla v0.2d,v5.2d,v5.2d
+ .if \deriv
+    str q3,[sp,#400]
+    str q4,[sp,#416]
+    str q5,[sp,#432]
+ .elseif \d
+    ldr q6,[x3],#16
+    ldr q7,[x4],#16
+    ldr q8,[x5],#16
+    fmul v12.2d,v3.2d,v6.2d
+    fmla v12.2d,v4.2d,v7.2d
+    fmla v12.2d,v5.2d,v8.2d
+ .endif
+    dup v3.2d,x9
+    dup v4.2d,x10
+    dup v5.2d,x11
+    ldr q6,[x0],#16
+    ldr q7,[x1],#16
+    ldr q8,[x2],#16
+    fsub v3.2d,v3.2d,v6.2d
+    fsub v4.2d,v4.2d,v7.2d
+    fsub v5.2d,v5.2d,v8.2d
+    fmul v1.2d,v3.2d,v3.2d
+    fmla v1.2d,v4.2d,v4.2d
+    fmla v1.2d,v5.2d,v5.2d
+ .if \deriv
+    str q3,[sp,#448]
+    str q4,[sp,#464]
+    str q5,[sp,#480]
+ .elseif \d
+    ldr q6,[x3],#16
+    ldr q7,[x4],#16
+    ldr q8,[x5],#16
+    fmul v13.2d,v3.2d,v6.2d
+    fmla v13.2d,v4.2d,v7.2d
+    fmla v13.2d,v5.2d,v8.2d
+ .endif
+    dup v3.2d,x9
+    dup v4.2d,x10
+    dup v5.2d,x11
+    ldr q6,[x0],#16
+    ldr q7,[x1],#16
+    ldr q8,[x2],#16
+    fsub v3.2d,v3.2d,v6.2d
+    fsub v4.2d,v4.2d,v7.2d
+    fsub v5.2d,v5.2d,v8.2d
+    fmul v2.2d,v3.2d,v3.2d
+    fmla v2.2d,v4.2d,v4.2d
+    fmla v2.2d,v5.2d,v5.2d
+ .if \deriv
+    str q3,[sp,#496]
+    str q4,[sp,#512]
+    str q5,[sp,#528]
+ .elseif \d
+    ldr q6,[x3],#16
+    ldr q7,[x4],#16
+    ldr q8,[x5],#16
+    fmul v14.2d,v3.2d,v6.2d
+    fmla v14.2d,v4.2d,v7.2d
+    fmla v14.2d,v5.2d,v8.2d
+ .endif
+    fsqrt v0.2d,v0.2d
+    fsqrt v1.2d,v1.2d
+    fsqrt v2.2d,v2.2d
+    fmov v27.2d,#1.0
+    dup v26.2d,x24
+    dup v25.2d,x25
+    fdiv v3.2d,v27.2d,v0.2d
+    fmul v6.2d,v0.2d,v25.2d
+    str q6,[sp,#288]
+    fmul v0.2d,v0.2d,v26.2d
+    str q0,[sp,#240]
+    fdiv v4.2d,v27.2d,v1.2d
+    fmul v7.2d,v1.2d,v25.2d
+    str q7,[sp,#304]
+    fmul v1.2d,v1.2d,v26.2d
+    str q1,[sp,#256]
+    fdiv v5.2d,v27.2d,v2.2d
+    fmul v8.2d,v2.2d,v25.2d
+    str q8,[sp,#320]
+    fmul v2.2d,v2.2d,v26.2d
+    str q2,[sp,#272]
+    str q3,[sp,#144]
+ .if \deriv
+    str q27,[sp,#336]
+ .else
+    str q3,[sp,#336]
+ .endif
+ .if (\d && (\deriv == 0))
+    str q12,[sp,#192]
+ .endif
+    str q4,[sp,#160]
+ .if \deriv
+    str q27,[sp,#352]
+ .else
+    str q4,[sp,#352]
+ .endif
+ .if (\d && (\deriv == 0))
+    str q13,[sp,#208]
+ .endif
+    str q5,[sp,#176]
+ .if \deriv
+    str q27,[sp,#368]
+ .else
+    str q5,[sp,#368]
+ .endif
+ .if (\d && (\deriv == 0))
+    str q14,[sp,#224]
+ .endif
+ .if \deriv
+    ldr x15,[sp,#384]
+    ldr q21,[sp,#144]
+    mov x14,x23
+    ldr q22,[sp,#400]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#0]
+    add x14,x14,x15
+    ldr q22,[sp,#416]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#0]
+    add x14,x14,x15
+    ldr q22,[sp,#432]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#0]
+    ldr q21,[sp,#160]
+    mov x14,x23
+    ldr q22,[sp,#448]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#16]
+    add x14,x14,x15
+    ldr q22,[sp,#464]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#16]
+    add x14,x14,x15
+    ldr q22,[sp,#480]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#16]
+    ldr q21,[sp,#176]
+    mov x14,x23
+    ldr q22,[sp,#496]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#32]
+    add x14,x14,x15
+    ldr q22,[sp,#512]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#32]
+    add x14,x14,x15
+    ldr q22,[sp,#528]
+    fmul v22.2d,v22.2d,v21.2d
+    str q22,[x14,#32]
+ .endif
+    fabs v24.2d,v0.2d
+    fabs v25.2d,v1.2d
+    fabs v26.2d,v2.2d
+    fmax v24.2d,v24.2d,v25.2d
+    fmax v24.2d,v24.2d,v26.2d
+    fmaxp d24,v24.2d
+    fmov d27,#0.25
+    fcmp d24,d27
+    b.lo Lsmall\@
+    ldr q27,[x26,#0]
+    dup v3.2d,v27.d[0]
+    fmla v3.2d,v0.2d,v27.d[1]
+    dup v4.2d,v27.d[0]
+    fmla v4.2d,v1.2d,v27.d[1]
+    dup v5.2d,v27.d[0]
+    fmla v5.2d,v2.2d,v27.d[1]
+    dup v24.2d,v27.d[0]
+    fsub v3.2d,v3.2d,v24.2d
+    fcvtzs v21.2d,v3.2d
+    fsub v4.2d,v4.2d,v24.2d
+    fcvtzs v22.2d,v4.2d
+    fsub v5.2d,v5.2d,v24.2d
+    fcvtzs v23.2d,v5.2d
+    ldr q27,[x26,#16]
+    fmls v0.2d,v3.2d,v27.d[0]
+    fmls v1.2d,v4.2d,v27.d[0]
+    fmls v2.2d,v5.2d,v27.d[0]
+    fmls v0.2d,v3.2d,v27.d[1]
+    fmls v1.2d,v4.2d,v27.d[1]
+    fmls v2.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#32]
+    fmls v0.2d,v3.2d,v27.d[0]
+    fmls v1.2d,v4.2d,v27.d[0]
+    fmls v2.2d,v5.2d,v27.d[0]
+    b Lpoly\@
+Lsmall\@:
+    movi v21.2d,#0
+    movi v22.2d,#0
+    movi v23.2d,#0
+Lpoly\@:
+    fmul v3.2d,v0.2d,v0.2d
+    fmul v6.2d,v3.2d,v0.2d
+    fmul v9.2d,v3.2d,v3.2d
+    fmul v4.2d,v1.2d,v1.2d
+    fmul v7.2d,v4.2d,v1.2d
+    fmul v10.2d,v4.2d,v4.2d
+    fmul v5.2d,v2.2d,v2.2d
+    fmul v8.2d,v5.2d,v2.2d
+    fmul v11.2d,v5.2d,v5.2d
+    ldr q27,[x26,#48]
+    dup v12.2d,v27.d[0]
+    fmla v12.2d,v3.2d,v27.d[1]
+    dup v13.2d,v27.d[0]
+    fmla v13.2d,v4.2d,v27.d[1]
+    dup v14.2d,v27.d[0]
+    fmla v14.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#64]
+    dup v15.2d,v27.d[0]
+    fmla v15.2d,v3.2d,v27.d[1]
+    dup v16.2d,v27.d[0]
+    fmla v16.2d,v4.2d,v27.d[1]
+    dup v17.2d,v27.d[0]
+    fmla v17.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#80]
+    dup v18.2d,v27.d[0]
+    fmla v18.2d,v3.2d,v27.d[1]
+    dup v19.2d,v27.d[0]
+    fmla v19.2d,v4.2d,v27.d[1]
+    dup v20.2d,v27.d[0]
+    fmla v20.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#96]
+    fmla v18.2d,v9.2d,v27.d[0]
+    fmla v19.2d,v10.2d,v27.d[0]
+    fmla v20.2d,v11.2d,v27.d[0]
+    fmla v15.2d,v9.2d,v18.2d
+    fmla v16.2d,v10.2d,v19.2d
+    fmla v17.2d,v11.2d,v20.2d
+    fmla v12.2d,v9.2d,v15.2d
+    fmla v13.2d,v10.2d,v16.2d
+    fmla v14.2d,v11.2d,v17.2d
+    fmla v0.2d,v6.2d,v12.2d
+    fmla v1.2d,v7.2d,v13.2d
+    fmla v2.2d,v8.2d,v14.2d
+    ldr q27,[x26,#112]
+    dup v12.2d,v27.d[0]
+    fmla v12.2d,v3.2d,v27.d[1]
+    dup v13.2d,v27.d[0]
+    fmla v13.2d,v4.2d,v27.d[1]
+    dup v14.2d,v27.d[0]
+    fmla v14.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#128]
+    dup v15.2d,v27.d[0]
+    fmla v15.2d,v3.2d,v27.d[1]
+    dup v16.2d,v27.d[0]
+    fmla v16.2d,v4.2d,v27.d[1]
+    dup v17.2d,v27.d[0]
+    fmla v17.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#144]
+    dup v18.2d,v27.d[0]
+    fmla v18.2d,v3.2d,v27.d[1]
+    dup v19.2d,v27.d[0]
+    fmla v19.2d,v4.2d,v27.d[1]
+    dup v20.2d,v27.d[0]
+    fmla v20.2d,v5.2d,v27.d[1]
+    fmla v15.2d,v9.2d,v18.2d
+    fmla v16.2d,v10.2d,v19.2d
+    fmla v17.2d,v11.2d,v20.2d
+    fmla v12.2d,v9.2d,v15.2d
+    fmla v13.2d,v10.2d,v16.2d
+    fmla v14.2d,v11.2d,v17.2d
+    fmov v6.2d,#-0.5
+    fmla v6.2d,v3.2d,v12.2d
+    fmov v12.2d,#1.0
+    fmla v12.2d,v3.2d,v6.2d
+    fmov v7.2d,#-0.5
+    fmla v7.2d,v4.2d,v13.2d
+    fmov v13.2d,#1.0
+    fmla v13.2d,v4.2d,v7.2d
+    fmov v8.2d,#-0.5
+    fmla v8.2d,v5.2d,v14.2d
+    fmov v14.2d,#1.0
+    fmla v14.2d,v5.2d,v8.2d
+    mov x12,#1
+    dup v27.2d,x12
+    cmtst v24.2d,v21.2d,v27.2d
+    add v25.2d,v21.2d,v27.2d
+    mov v26.16b,v24.16b
+    bsl v24.16b,v12.16b,v0.16b
+    bsl v26.16b,v0.16b,v12.16b
+    shl v21.2d,v21.2d,#62
+    ushr v21.2d,v21.2d,#63
+    shl v21.2d,v21.2d,#63
+    shl v25.2d,v25.2d,#62
+    ushr v25.2d,v25.2d,#63
+    shl v25.2d,v25.2d,#63
+    eor v0.16b,v24.16b,v21.16b
+    eor v12.16b,v26.16b,v25.16b
+    cmtst v24.2d,v22.2d,v27.2d
+    add v25.2d,v22.2d,v27.2d
+    mov v26.16b,v24.16b
+    bsl v24.16b,v13.16b,v1.16b
+    bsl v26.16b,v1.16b,v13.16b
+    shl v22.2d,v22.2d,#62
+    ushr v22.2d,v22.2d,#63
+    shl v22.2d,v22.2d,#63
+    shl v25.2d,v25.2d,#62
+    ushr v25.2d,v25.2d,#63
+    shl v25.2d,v25.2d,#63
+    eor v1.16b,v24.16b,v22.16b
+    eor v13.16b,v26.16b,v25.16b
+    cmtst v24.2d,v23.2d,v27.2d
+    add v25.2d,v23.2d,v27.2d
+    mov v26.16b,v24.16b
+    bsl v24.16b,v14.16b,v2.16b
+    bsl v26.16b,v2.16b,v14.16b
+    shl v23.2d,v23.2d,#62
+    ushr v23.2d,v23.2d,#63
+    shl v23.2d,v23.2d,#63
+    shl v25.2d,v25.2d,#62
+    ushr v25.2d,v25.2d,#63
+    shl v25.2d,v25.2d,#63
+    eor v2.16b,v24.16b,v23.16b
+    eor v14.16b,v26.16b,v25.16b
+ .if \d
+    ldr q3,[sp,#240]
+    mov v15.16b,v12.16b
+    fmla v15.2d,v3.2d,v0.2d
+    mov v18.16b,v0.16b
+    fmls v18.2d,v3.2d,v12.2d
+    fabs v24.2d,v3.2d
+    ldr q4,[sp,#256]
+    mov v16.16b,v13.16b
+    fmla v16.2d,v4.2d,v1.2d
+    mov v19.16b,v1.16b
+    fmls v19.2d,v4.2d,v13.2d
+    fabs v25.2d,v4.2d
+    ldr q5,[sp,#272]
+    mov v17.16b,v14.16b
+    fmla v17.2d,v5.2d,v2.2d
+    mov v20.16b,v2.16b
+    fmls v20.2d,v5.2d,v14.2d
+    fabs v26.2d,v5.2d
+    fmin v24.2d,v24.2d,v25.2d
+    fmin v24.2d,v24.2d,v26.2d
+    fminp d24,v24.2d
+    fmov d27,#0.25
+    fcmp d24,d27
+    b.hs Ldpoly_done\@
+    ldr q27,[x26,#160]
+    fmul v9.2d,v3.2d,v3.2d
+    dup v6.2d,v27.d[0]
+    fmla v6.2d,v9.2d,v27.d[1]
+    fmul v10.2d,v4.2d,v4.2d
+    dup v7.2d,v27.d[0]
+    fmla v7.2d,v10.2d,v27.d[1]
+    fmul v11.2d,v5.2d,v5.2d
+    dup v8.2d,v27.d[0]
+    fmla v8.2d,v11.2d,v27.d[1]
+    ldr q27,[x26,#176]
+    dup v21.2d,v27.d[0]
+    fmla v21.2d,v9.2d,v6.2d
+    mov v6.16b,v21.16b
+    dup v22.2d,v27.d[0]
+    fmla v22.2d,v10.2d,v7.2d
+    mov v7.16b,v22.16b
+    dup v23.2d,v27.d[0]
+    fmla v23.2d,v11.2d,v8.2d
+    mov v8.16b,v23.16b
+    dup v21.2d,v27.d[1]
+    fmla v21.2d,v9.2d,v6.2d
+    mov v6.16b,v21.16b
+    dup v22.2d,v27.d[1]
+    fmla v22.2d,v10.2d,v7.2d
+    mov v7.16b,v22.16b
+    dup v23.2d,v27.d[1]
+    fmla v23.2d,v11.2d,v8.2d
+    mov v8.16b,v23.16b
+    ldr q27,[x26,#192]
+    dup v21.2d,v27.d[0]
+    fmla v21.2d,v9.2d,v6.2d
+    mov v6.16b,v21.16b
+    dup v22.2d,v27.d[0]
+    fmla v22.2d,v10.2d,v7.2d
+    mov v7.16b,v22.16b
+    dup v23.2d,v27.d[0]
+    fmla v23.2d,v11.2d,v8.2d
+    mov v8.16b,v23.16b
+    dup v21.2d,v27.d[1]
+    fmla v21.2d,v9.2d,v6.2d
+    mov v6.16b,v21.16b
+    dup v22.2d,v27.d[1]
+    fmla v22.2d,v10.2d,v7.2d
+    mov v7.16b,v22.16b
+    dup v23.2d,v27.d[1]
+    fmla v23.2d,v11.2d,v8.2d
+    mov v8.16b,v23.16b
+    fmov v27.2d,#0.25
+    fmul v21.2d,v3.2d,v9.2d
+    fmul v21.2d,v21.2d,v6.2d
+    fabs v24.2d,v3.2d
+    fcmgt v24.2d,v27.2d,v24.2d
+    bsl v24.16b,v21.16b,v18.16b
+    mov v18.16b,v24.16b
+    fmul v22.2d,v4.2d,v10.2d
+    fmul v22.2d,v22.2d,v7.2d
+    fabs v24.2d,v4.2d
+    fcmgt v24.2d,v27.2d,v24.2d
+    bsl v24.16b,v22.16b,v19.16b
+    mov v19.16b,v24.16b
+    fmul v23.2d,v5.2d,v11.2d
+    fmul v23.2d,v23.2d,v8.2d
+    fabs v24.2d,v5.2d
+    fcmgt v24.2d,v27.2d,v24.2d
+    bsl v24.16b,v23.16b,v20.16b
+    mov v20.16b,v24.16b
+ .endif
+Ldpoly_done\@:
+ .if \deriv
+ .if \h
+    str q18,[sp,#544]
+    str q19,[sp,#560]
+    str q20,[sp,#576]
+ .endif
+ .endif
+    lsl x12,x25,#1
+    cbz x12,Lsum\@
+    ldr q3,[sp,#288]
+ .if \d
+    fmla v15.2d,v3.2d,v12.2d
+    fmla v18.2d,v3.2d,v0.2d
+ .endif
+    fneg v3.2d,v3.2d
+    ldr q4,[sp,#304]
+ .if \d
+    fmla v16.2d,v4.2d,v13.2d
+    fmla v19.2d,v4.2d,v1.2d
+ .endif
+    fneg v4.2d,v4.2d
+    ldr q5,[sp,#320]
+ .if \d
+    fmla v17.2d,v5.2d,v14.2d
+    fmla v20.2d,v5.2d,v2.2d
+ .endif
+    fneg v5.2d,v5.2d
+    ldr q27,[x26,#208]
+    dup v6.2d,v27.d[0]
+    fmla v6.2d,v3.2d,v27.d[1]
+    dup v7.2d,v27.d[0]
+    fmla v7.2d,v4.2d,v27.d[1]
+    dup v8.2d,v27.d[0]
+    fmla v8.2d,v5.2d,v27.d[1]
+    dup v24.2d,v27.d[0]
+    fsub v9.2d,v6.2d,v24.2d
+    fsub v10.2d,v7.2d,v24.2d
+    fsub v11.2d,v8.2d,v24.2d
+    ldr q27,[x26,#224]
+    fmls v3.2d,v9.2d,v27.d[0]
+    fmls v4.2d,v10.2d,v27.d[0]
+    fmls v5.2d,v11.2d,v27.d[0]
+    fmls v3.2d,v9.2d,v27.d[1]
+    fmls v4.2d,v10.2d,v27.d[1]
+    fmls v5.2d,v11.2d,v27.d[1]
+    fmul v9.2d,v3.2d,v3.2d
+    fmul v10.2d,v4.2d,v4.2d
+    fmul v11.2d,v5.2d,v5.2d
+    ldr q27,[x26,#240]
+    dup v21.2d,v27.d[0]
+    fmla v21.2d,v3.2d,v27.d[1]
+    dup v22.2d,v27.d[0]
+    fmla v22.2d,v4.2d,v27.d[1]
+    dup v23.2d,v27.d[0]
+    fmla v23.2d,v5.2d,v27.d[1]
+    ldr q27,[x26,#256]
+    fmla v21.2d,v9.2d,v27.d[0]
+    fmla v3.2d,v21.2d,v9.2d
+    fmla v22.2d,v10.2d,v27.d[0]
+    fmla v4.2d,v22.2d,v10.2d
+    fmla v23.2d,v11.2d,v27.d[0]
+    fmla v5.2d,v23.2d,v11.2d
+    umov x12,v6.d[0]
+    umov x13,v6.d[1]
+    and x12,x12,#127
+    and x13,x13,#127
+    ldr d24,[x27,x12,lsl #3]
+    ldr d25,[x27,x13,lsl #3]
+    ins v24.d[1],v25.d[0]
+    shl v6.2d,v6.2d,#45
+    add v24.2d,v24.2d,v6.2d
+    fmla v24.2d,v24.2d,v3.2d
+ .if \deriv
+    str q24,[sp,#336]
+ .else
+    ldr q25,[sp,#144]
+    fmul v25.2d,v24.2d,v25.2d
+    str q25,[sp,#336]
+ .endif
+    umov x12,v7.d[0]
+    umov x13,v7.d[1]
+    and x12,x12,#127
+    and x13,x13,#127
+    ldr d24,[x27,x12,lsl #3]
+    ldr d25,[x27,x13,lsl #3]
+    ins v24.d[1],v25.d[0]
+    shl v7.2d,v7.2d,#45
+    add v24.2d,v24.2d,v7.2d
+    fmla v24.2d,v24.2d,v4.2d
+ .if \deriv
+    str q24,[sp,#352]
+ .else
+    ldr q25,[sp,#160]
+    fmul v25.2d,v24.2d,v25.2d
+    str q25,[sp,#352]
+ .endif
+    umov x12,v8.d[0]
+    umov x13,v8.d[1]
+    and x12,x12,#127
+    and x13,x13,#127
+    ldr d24,[x27,x12,lsl #3]
+    ldr d25,[x27,x13,lsl #3]
+    ins v24.d[1],v25.d[0]
+    shl v8.2d,v8.2d,#45
+    add v24.2d,v24.2d,v8.2d
+    fmla v24.2d,v24.2d,v5.2d
+ .if \deriv
+    str q24,[sp,#368]
+ .else
+    ldr q25,[sp,#176]
+    fmul v25.2d,v24.2d,v25.2d
+    str q25,[sp,#368]
+ .endif
+Lsum\@:
+ .if \deriv
+    HELM_DERIV_COEFF 0,12,15,18,0,\g,\h
+    HELM_DERIV_COEFF 1,13,16,19,16,\g,\h
+    HELM_DERIV_COEFF 2,14,17,20,32,\g,\h
+    add x23,x23,#48
+ .else
+    ldr q5,[x6],#16
+    ldr q6,[x7],#16
+    ldr q3,[sp,#336]
+ .if \s
+    fmul v7.2d,v3.2d,v12.2d
+    fmul v8.2d,v3.2d,v0.2d
+    fmla v28.2d,v5.2d,v7.2d
+    fmls v28.2d,v6.2d,v8.2d
+    fmla v29.2d,v5.2d,v8.2d
+    fmla v29.2d,v6.2d,v7.2d
+ .endif
+ .if \d
+    ldr q4,[sp,#192]
+    ldr q9,[sp,#144]
+    fmul v9.2d,v9.2d,v9.2d
+    fmul v9.2d,v3.2d,v9.2d
+    fmul v4.2d,v9.2d,v4.2d
+    fmul v9.2d,v4.2d,v15.2d
+    fmul v10.2d,v4.2d,v18.2d
+    fmla v30.2d,v5.2d,v9.2d
+    fmls v30.2d,v6.2d,v10.2d
+    fmla v31.2d,v5.2d,v10.2d
+    fmla v31.2d,v6.2d,v9.2d
+ .endif
+    ldr q5,[x6],#16
+    ldr q6,[x7],#16
+    ldr q3,[sp,#352]
+ .if \s
+    fmul v7.2d,v3.2d,v13.2d
+    fmul v8.2d,v3.2d,v1.2d
+    fmla v28.2d,v5.2d,v7.2d
+    fmls v28.2d,v6.2d,v8.2d
+    fmla v29.2d,v5.2d,v8.2d
+    fmla v29.2d,v6.2d,v7.2d
+ .endif
+ .if \d
+    ldr q4,[sp,#208]
+    ldr q9,[sp,#160]
+    fmul v9.2d,v9.2d,v9.2d
+    fmul v9.2d,v3.2d,v9.2d
+    fmul v4.2d,v9.2d,v4.2d
+    fmul v9.2d,v4.2d,v16.2d
+    fmul v10.2d,v4.2d,v19.2d
+    fmla v30.2d,v5.2d,v9.2d
+    fmls v30.2d,v6.2d,v10.2d
+    fmla v31.2d,v5.2d,v10.2d
+    fmla v31.2d,v6.2d,v9.2d
+ .endif
+    ldr q5,[x6],#16
+    ldr q6,[x7],#16
+    ldr q3,[sp,#368]
+ .if \s
+    fmul v7.2d,v3.2d,v14.2d
+    fmul v8.2d,v3.2d,v2.2d
+    fmla v28.2d,v5.2d,v7.2d
+    fmls v28.2d,v6.2d,v8.2d
+    fmla v29.2d,v5.2d,v8.2d
+    fmla v29.2d,v6.2d,v7.2d
+ .endif
+ .if \d
+    ldr q4,[sp,#224]
+    ldr q9,[sp,#176]
+    fmul v9.2d,v9.2d,v9.2d
+    fmul v9.2d,v3.2d,v9.2d
+    fmul v4.2d,v9.2d,v4.2d
+    fmul v9.2d,v4.2d,v17.2d
+    fmul v10.2d,v4.2d,v20.2d
+    fmla v30.2d,v5.2d,v9.2d
+    fmls v30.2d,v6.2d,v10.2d
+    fmla v31.2d,v5.2d,v10.2d
+    fmla v31.2d,v6.2d,v9.2d
+ .endif
+ .endif
+    subs x8,x8,#6
+    b.ne Lsource\@
+ .if \deriv == 0
+    faddp d28,v28.2d
+    faddp d29,v29.2d
+    faddp d30,v30.2d
+    faddp d31,v31.2d
+    stp d28,d29,[x23]
+    stp d30,d31,[x23,#16]
+    add x23,x23,#32
+ .endif
+    subs x20,x20,#1
+    b.ne Ltarget\@
+    ldp x19,x20,[sp,#64]
+    ldp x21,x22,[sp,#80]
+    ldp x23,x24,[sp,#96]
+    ldp x25,x26,[sp,#112]
+    ldp x27,x28,[sp,#128]
+    ldp d10,d11,[sp,#16]
+    ldp d12,d13,[sp,#32]
+    ldp d14,d15,[sp,#48]
+ .if \deriv
+    ldp d8,d9,[sp]
+    add sp,sp,#608
+ .else
+    ldp d8,d9,[sp],#400
+ .endif
+    ret
+.endm
+HELM_CORE lp16_helm3dsd_neon6,1,1
+HELM_CORE lp16_helm3ds_neon6,1,0
+HELM_CORE lp16_helm3dd_neon6,0,1
+// Coefficient ABI: x0=source stride, x1=positive count divisible by6, x2=5-field
+// sources, x3=one target, x4=complex k, x5=9-field output, x6=output stride.
+HELM_CORE lp16_helmn_gcoeff6,0,1,1,1,0
+HELM_CORE lp16_helmn_hcoeff6,0,1,1,0,1
+HELM_CORE lp16_helmn_ghcoeff6,0,1,1,1,1
+.const
+.p2align 4
+Lconstants:
+    .quad 0x4338000000000000
+    .quad 0x3fe45f306dc9c882
+    .quad 0x3ff921fb50000000
+    .quad 0x3e5110b460000000
+    .quad 0x3c91a62633145c07
+    .quad 0x0000000000000000
+    .quad 0xbfc555555555547b
+    .quad 0x3f81111111108a4d
+    .quad 0xbf2a01a019936f27
+    .quad 0x3ec71de37a97d93e
+    .quad 0xbe5ae633919987c6
+    .quad 0x3de60e277ae07cec
+    .quad 0xbd69e9540300a100
+    .quad 0x0000000000000000
+    .quad 0x3fa555555555554c
+    .quad 0xbf56c16c16c1521f
+    .quad 0x3efa01a019cbf62a
+    .quad 0xbe927e4f812b681e
+    .quad 0x3e21ee9f152a57cd
+    .quad 0xbda8fb131098404b
+    .quad 0x3e90cfeb60f94b0e
+    .quad 0xbe208db48ebe51c7
+    .quad 0xbef71de3a556c734
+    .quad 0x3f53813813813814
+    .quad 0xbfa1111111111111
+    .quad 0x3fd5555555555555
+    .quad 0x4338000000000000
+    .quad 0x40671547652b82fe
+    .quad 0x3f762e42fefa39ef
+    .quad 0x3c0abc9e3b39803f
+    .quad 0x3fdffffffffffd43
+    .quad 0x3fc55555c75adbb2
+    .quad 0x3fa55555da646206
+    .quad 0x0000000000000000
+
+    .quad 0x3e54b121b26de639
+    .quad 0xbde1a8380fb9f0d4
+    .quad 0xbec0cfeb60f94b0e
+    .quad 0x3f21566abc011567
+    .quad 0xbf73813813813814
+    .quad 0x3fb1111111111111
+
+// Physical Sn/Dn contraction: x0=even count,x1=9-field coefficients,x2=normal SoA,x3=12 doubles.
+// v0..11: complex Sn/Dn sums; v18..20:u; v21..26:coefficients; v27..29:n; v30:u.n.
+.text
+.macro HELM_DERIV_SUM name,g,h
+.p2align 4
+.globl _\name
+_\name:
+    stp d8,d9,[sp,#-64]!
+    stp d10,d11,[sp,#16]
+    stp d12,d13,[sp,#32]
+    stp d14,d15,[sp,#48]
+    lsl x12,x0,#3
+    mov x13,x2
+    add x14,x13,x12
+    add x15,x14,x12
+    mov x2,x3
+    mov x3,x1
+    add x4,x3,x12
+    add x5,x4,x12
+    add x6,x5,x12
+    add x7,x6,x12
+    add x8,x7,x12
+    add x9,x8,x12
+    add x10,x9,x12
+    add x11,x10,x12
+    movi v0.2d,#0
+    movi v1.2d,#0
+    movi v2.2d,#0
+    movi v3.2d,#0
+    movi v4.2d,#0
+    movi v5.2d,#0
+    movi v6.2d,#0
+    movi v7.2d,#0
+    movi v8.2d,#0
+    movi v9.2d,#0
+    movi v10.2d,#0
+    movi v11.2d,#0
+Lderiv_sum\@:
+    ldr q18,[x3],#16
+    ldr q19,[x4],#16
+    ldr q20,[x5],#16
+ .if \g
+    ldr q21,[x6],#16
+    ldr q22,[x7],#16
+    fmla v0.2d,v21.2d,v18.2d
+    fmla v1.2d,v22.2d,v18.2d
+    fmla v2.2d,v21.2d,v19.2d
+    fmla v3.2d,v22.2d,v19.2d
+    fmla v4.2d,v21.2d,v20.2d
+    fmla v5.2d,v22.2d,v20.2d
+ .endif
+ .if \h
+    ldr q23,[x8],#16
+    ldr q24,[x9],#16
+    ldr q25,[x10],#16
+    ldr q26,[x11],#16
+    ldr q27,[x13],#16
+    ldr q28,[x14],#16
+    ldr q29,[x15],#16
+    fmul v30.2d,v18.2d,v27.2d
+    fmla v30.2d,v19.2d,v28.2d
+    fmla v30.2d,v20.2d,v29.2d
+    fmul v25.2d,v25.2d,v30.2d
+    fmul v26.2d,v26.2d,v30.2d
+    fmul v31.2d,v23.2d,v27.2d
+    fmls v31.2d,v25.2d,v18.2d
+    fadd v6.2d,v6.2d,v31.2d
+    fmul v31.2d,v24.2d,v27.2d
+    fmls v31.2d,v26.2d,v18.2d
+    fadd v7.2d,v7.2d,v31.2d
+    fmul v31.2d,v23.2d,v28.2d
+    fmls v31.2d,v25.2d,v19.2d
+    fadd v8.2d,v8.2d,v31.2d
+    fmul v31.2d,v24.2d,v28.2d
+    fmls v31.2d,v26.2d,v19.2d
+    fadd v9.2d,v9.2d,v31.2d
+    fmul v31.2d,v23.2d,v29.2d
+    fmls v31.2d,v25.2d,v20.2d
+    fadd v10.2d,v10.2d,v31.2d
+    fmul v31.2d,v24.2d,v29.2d
+    fmls v31.2d,v26.2d,v20.2d
+    fadd v11.2d,v11.2d,v31.2d
+ .endif
+    subs x0,x0,#2
+    b.ne Lderiv_sum\@
+    faddp d0,v0.2d
+    faddp d1,v1.2d
+    faddp d2,v2.2d
+    faddp d3,v3.2d
+    faddp d4,v4.2d
+    faddp d5,v5.2d
+    faddp d6,v6.2d
+    faddp d7,v7.2d
+    faddp d8,v8.2d
+    faddp d9,v9.2d
+    faddp d10,v10.2d
+    faddp d11,v11.2d
+    stp d0,d1,[x2,#0]
+    stp d2,d3,[x2,#16]
+    stp d4,d5,[x2,#32]
+    stp d6,d7,[x2,#48]
+    stp d8,d9,[x2,#64]
+    stp d10,d11,[x2,#80]
+    ldp d10,d11,[sp,#16]
+    ldp d12,d13,[sp,#32]
+    ldp d14,d15,[sp,#48]
+    ldp d8,d9,[sp],#64
+    ret
+.endm
+HELM_DERIV_SUM lp16_helm3dsn_sum,1,0
+HELM_DERIV_SUM lp16_helm3ddn_sum,0,1
+HELM_DERIV_SUM lp16_helm3dsdn_sum,1,1

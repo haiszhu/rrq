@@ -21,6 +21,8 @@ lp16_laplace_derivative lp16_lap3dn_shifted_r64;
 int lp16_x86_avx2_enabled(void);
 int lp16_laplace_avx2(size_t m, const double *tx, size_t n, const double *sx, const double *sn,
                      const double *q, double *single, double *double_layer, int gradient);
+void lp16_lap3ddlpnn_avx2_r64(int64_t m, const double *tx, int64_t n, const double *sx, const double *sn,
+                              const double *sw, const double *sigma, double *restrict hd);
 void lp16_interpolate136_avx2(size_t n, const double *p, const double *sigma, double *rho);
 
 #endif
