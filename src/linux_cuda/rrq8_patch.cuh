@@ -3,40 +3,20 @@
 // weights. Frames and edge polynomials are always formed in FP64.
 #pragma once
 #include "rrq8_cuda.h"
-#include "../patchgeom16/linux_cuda/vr8_routes.cuh"
-#include "../../external/LineQuaaadrature/src/rootfinder16/linux_cuda/rootfinder8.cuh"
-#include "../../external/LineQuaaadrature/src/linepot16/linux_cuda/edge_weights8.cuh"
-#include "../../external/LineQuaaadrature/src/solidangle16/linux_cuda/asvestas_solid_angle8.cuh"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/edges_vr8.cuh"
-#include "../layerpot16/linux_cuda/helm3d_close_vr8.cuh"
+#include "patchgeom16/linux_cuda/launch.cuh"
+#include "edge_weights8.cuh"
+#include "asvestas_solid_angle8.cuh"
+#include "steps_vr8.cuh"
+#include "helm3d_close_vr8.cuh"
 #include <cstddef>
 
 namespace rrq8 {
 constexpr int nv=RRQ8_NODES,ng=24,levels=RRQ8_LEVELS,classes=pg8::classes;
 constexpr double pi=3.141592653589793238462643383279502884;
 using lp8::helmholtz; using lp8::stokes; using lp8::traction; using lp8::inputs; using lp8::outputs; using lp8::parts; using lp8::row_size;
-using qa8::Layer; using qa8::Lane; using line8::Tensor;
+using qa8::Layer; using qa8::Lane; using qa8::fit_of; using qa8::tensor_of; using qa8::densities; using qa8::local; using line8::Tensor;
 static_assert(int(lp8::sto3ddlpn)==RRQ8_STO_DLPN && int(lp8::helm3ddlp)==RRQ8_HELM_DLP && int(lp8::lap3ddlpn)==RRQ8_LAP_DLPN);
 static_assert(pg8::levels==levels && qa8::nf==RRQ8_FIT_NODES);
-
-// The fit behind a kernel. The gradient of the Helmholtz DLP also needs the Laplace DLP.
-__host__ __device__ constexpr Layer fit_of(int k)
-{
-    return k==RRQ8_LAP_DLP || k==RRQ8_HELM_DLP ? Layer::lap3ddlp:k==RRQ8_LAP_SLP || k==RRQ8_HELM_SLP ? Layer::lap3dslp:
-           k==RRQ8_LAP_SLPN || k==RRQ8_HELM_SLPN ? Layer::lap3dslpn:k==RRQ8_LAP_DLPN ? Layer::lap3ddlpn:k==RRQ8_HELM_DLPN ? Layer::lap3ddlpn_dlp:
-           k==RRQ8_STO_DLP ? Layer::sto3ddlp:k==RRQ8_STO_SLP ? Layer::sto3dslp:k==RRQ8_STO_SLPN ? Layer::sto3dslpn:Layer::sto3ddlpn;
-}
-__host__ __device__ constexpr Tensor tensor_of(int k)
-{
-    return qa8::gradient(fit_of(k)) ? Tensor::lap3ddlpn:k==RRQ8_STO_DLP ? Tensor::sto3ddlp:
-           k==RRQ8_STO_SLPN ? Tensor::sto3dslpn:k==RRQ8_STO_DLPN ? Tensor::sto3ddlpn:Tensor::none;
-}
-// Fits for one density: one, or for the Stokes SLP four. The other Stokes kernels and
-// the Helmholtz split weight the density by the target, so they need all modes.
-__host__ __device__ constexpr int densities(int k) { return k==RRQ8_STO_SLP ? 4:helmholtz(k) || stokes(k) ? nv:1; }
-
-template<class T> struct Patch { pg8::Frame<T> frame; rf8::Edge<T> edge[3]; sa8::Axes<T> axes; };
-template<class T> __device__ inline qa8::Local<T> local(const pg8::Frame<T>& f) { return {f.x,f.n,f.edge,f.deriv,f.R,f.alpha,f.orientation}; }
 
 // The tables of the fit and the edges in the precision of the setup
 template<class T> struct Tables {
@@ -65,6 +45,17 @@ __device__ inline bool make_patch(const rrq8_cuda_tables& t,pg8::Nodes g,Patch<d
     return true;
 }
 
+// The Jacobian times the normal jn(3,36) of g, on the side of the normals snx, and then the patch.
+// 0, or 1 if it is degenerate and 2 if the CPU would cut it.
+__device__ inline int load_patch(const rrq8_cuda_tables& t,const double *snx,const double *du,const double *dv,pg8::Nodes g,double *jn,Patch<double>& p)
+{
+    double orient=0;
+    for(int l=0;l<nv;++l) { pg8::cross(du+3*l,dv+3*l,jn+3*l); orient+=pg8::dot(jn+3*l,snx+3*l); }
+    if(orient<0) for(int k=0;k<3*nv;++k) jn[k]=-jn[k];
+    if(!(fabs(orient)>0) || !make_patch(t,g,p)) return 1;
+    return pg8::bent(t.corners,g.sx,du,dv) ? 2:0;
+}
+
 // The integrals of one target: left(integrals), the tensors w of the edges, and the
 // target x and its normal a in the local frame. Returns the number of missing roots.
 template<class T,int kernel>
@@ -73,8 +64,7 @@ __device__ inline int pair_integrals(const Tables<T>& tab,const Patch<T>& p,cons
 {
     constexpr Tensor tensor=tensor_of(kernel);
     const pg8::Frame<T>& f=p.frame;
-    const double d[3]={target[0]-f.origin[0],target[1]-f.origin[1],target[2]-f.origin[2]};
-    for(int k=0;k<3;++k) x[k]=T(f.scale*pg8::dot(f.rotation[k],d));
+    to_local(f,target,x);
     if constexpr(traction(kernel)) for(int k=0;k<3;++k) a[k]=T(pg8::dot(f.rotation[k],normal));
     line8::Weights<T> e;
     T omega;

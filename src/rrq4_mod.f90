@@ -1,52 +1,21 @@
-! Single-patch layer potentials on a VR4 triangle, FP64.
-! The order-4 counterpart of rrq16_mod with the same arguments and steps.
 module rrq4_mod
   use, intrinsic :: iso_fortran_env, only: int64, r64 => real64
   use, intrinsic :: iso_c_binding, only: c_int, c_loc, c_ptr, c_null_ptr, c_f_pointer
-  ! At module scope, so the procedures do not save and restore the IEEE
-  ! state on every call.
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_fma
   use lp_helm3d_mod, only: lp_helm3d_nfactors => lp4_helm3d_nfactors
   implicit none
   private
-  public :: rrq4_reference_r64, rrq4_apply_r64, rrq4_matrix_r64
+  public :: rrq4_reference_r64, mid_rule
 
-  ! Each value identifies a complete operator.
   integer, parameter, public :: RRQ4_LAP3DDLP = 1
   integer, parameter, public :: RRQ4_LAP3DSLPN=2, RRQ4_LAP3DSLP=3, RRQ4_LAP3DDLPN=4, RRQ4_LAP3DDLPNN=5
   integer, parameter, public :: RRQ4_HELM3DDLP=6, RRQ4_HELM3DSLP=7, RRQ4_HELM3DSLPN=8, RRQ4_HELM3DDLPN=9
   integer, parameter, public :: RRQ4_STO3DDLP=10, RRQ4_STO3DSLP=11, RRQ4_STO3DSLPN=12, RRQ4_STO3DDLPN=13
 
   integer(int64), parameter :: degree=3, nv=10, gl=4
-  ! The edges take rrq16_mod's scheme: uniform panels for rfc = 0..3 and the
-  ! singularity swap for rfc = 4, for every target. rootfinder16's Newton runs
-  ! to 1e-9, not 1e-15; the swap weights amplify a root error by 1/Im(z), and
-  ! at 1e-6 the errors at 0.1 to 0.3 patch sizes from an edge stood at 1e-6.
-  ! The solid angle takes GL5 on edges of degree 7, Hermite from the GL4
-  ! positions and tangents. GL4 on the cubic edge leaves it order 3, from the
-  ! edge shape and from the quadrature both; this keeps near targets order 4.
-  ! 1/R, 1/R^3 and 1/R^5 take this GL5 rule too, so that one set of weights
-  ! serves both; GL4 left the K3 and K5 remainders of the DLPn and DLPnn less
-  ! accurate next to an edge. The roots come from the GL4 nodes, where the
-  ! edge is a cubic.
   integer(int64), parameter :: gl5=5
-  ! Mid-node positions come from the degree-4 least-squares fit to the VR4
-  ! positions and tangents, 30 values for 15 coefficients per coordinate.
-  ! Degree-3 positions are off by h^4, which leaves L3 order 3. The fit is
-  ! split exactly into its node positions, interpolated like the other
-  ! nodal values, and nbubble degree-4 polynomials that vanish at the VR4
-  ! nodes. In (u,v) -> (v,u) six of the VR4 combinations and three of the
-  ! bubbles are even, the other four and two odd.
   integer(int64), parameter :: nbubble=5, nh=nv+nbubble
   integer(int64), parameter :: nve=6, nvo=4, nbe=3, nbo=2, nhe=nve+nbe, nho=nvo+nbo
-  ! The mid levels, from the outer band to the inner one, take rules on the
-  ! whole triangle. Rules 1 to 6 are the Vioreanu rules of mid_degree with 15,
-  ! 28, 36, 45, 66 and 105 nodes. Rules 7 to 9 have 15, 12 and 60 nodes and are
-  ! exact to degree 7, 6 and 17: mid_orbit holds the weight and barycentric
-  ! coordinates of one node of each orbit, whose distinct permutations are the
-  ! others. mid_rule(l,ikernel) is level l's rule; repeated entries are levels
-  ! that patchgeom's cutoffs leave empty. A target inside an ellipse of every
-  ! level is near (pg_route_r64).
   integer, parameter :: nlevel=6, nrule=9, nvr=6
   integer(int64), parameter :: mid_degree(nvr)=[4,6,7,8,10,13]
   integer(int64), parameter :: n1(nrule)=[(mid_degree+1)*(mid_degree+2)/2,15_int64,12_int64,60_int64]
@@ -71,116 +40,71 @@ module rrq4_mod
        0.01027894916022725874_r64,0.16872251349525945693_r64,0.75323514593645811889_r64,0.07804234056828242417_r64, &
        0.01124388627334553322_r64,0.62636903038645226206_r64,0.06734937786736119639_r64,0.30628159174618654153_r64, &
        0.00519921997791976823_r64,0.41547545929522905484_r64,0.01322967276008689330_r64,0.57129486794468405185_r64],[4,20])
-  integer, parameter :: mid_first(nrule-nvr+1)=[1,5,8,21]    ! each rule's first orbit
-  ! The uniform levels of the edges, as in rrq16_mod: GL8 on 1 to 4 equal
-  ! panels for rfc = 0..3. A pair with rfc = 4 takes the SSQ.
+  integer, parameter :: mid_first(nrule-nvr+1)=[1,5,8,21]
   integer(int64), parameter :: gl8=8, segments(4)=[1,2,3,4]
   integer, parameter :: mid_rule(nlevel,13)=reshape([ &
        2,2,2,2,5,6, 8,8,7,2,4,6, 1,1,1,1,3,6, 7,7,2,3,9,6, 8,7,2,3,9,6, &
        2,2,2,2,5,6, 1,1,1,1,3,6, 8,8,7,2,4,6, 7,7,2,3,9,6, 1,1,1,1,3,6, &
        1,1,1,1,3,6, 1,1,1,1,3,6, 7,7,2,3,9,6],[nlevel,13])
-  ! The DLPs, and the Stokes SLPn along the surface's normal, almost vanish on
-  ! the surface, so their cutoffs there are far too tight elsewhere. For them
-  ! a target further than off_height*sqrt(area) from the patch's quadric, or
-  ! for the SLPn with a normal off_tilt (a sine) or more from the quadric's,
-  ! takes patchgeom's bernstein_rho_off instead of bernstein_rho.
   real(r64), parameter :: off_height=0.0003_r64, off_tilt=0.01_r64
 
-  ! A patch of high aspect ratio (HAR) is cut into panels by rrq16_mod's
-  ! limits: 40 degrees between corner normals, and 0.20 for the distance to
-  ! the corner plane over the shortest altitude.
   integer, parameter :: maxpanel=8
   real(r64), parameter :: har_angle=40, har_eta=0.20_r64
   real(r64), parameter :: har_normal_gap=2*sin(har_angle*acos(-1._r64)/360)
 
-  ! Shared by all patches with the same quadrature rules.
   type, public :: rrq4_reference
     real(r64) :: uv(2,nv), vr_w(nv)
-    ! Zero-based cumulative node counts of the mid rules.
     integer(int64) :: mid(0:nrule)
     real(r64), allocatable :: mid_p(:,:), mid_w(:)
-    ! Map the sums of mirrored VR4 data, x-x0 by pairs and rt with rp, to the
-    ! fit's even node sums and bubble coefficients, and the differences to
-    ! the odd ones. A zero row fills the last vector of the even part.
     real(r64) :: mid_hermite_even(nhe+1,nve+nv), mid_hermite_odd(nho,nvo+nv)
-    ! The reflection of the reference simplex halves the interpolation to the
-    ! mid nodes and the matrix assembly of step 4: rows pair_a and pair_b
-    ! swap, and the VR4 columns are followed by the bubbles.
     integer(c_int) :: neven(0:nrule), nodd(0:nrule)
     integer(c_int), allocatable :: pair_a(:,:), pair_b(:,:)
     real(r64), allocatable :: mid_p_even(:,:,:), mid_p_odd(:,:,:)
-    ! Each oriented edge uses the same GL rule.
     real(r64) :: tgl(gl), wgl(gl), dgl(gl,gl), legmat(gl,gl)
     real(r64) :: corners(3,nv), edge_p(3*gl,nv), edge_dp(3*gl,nv)
-    ! GL5 for the solid angle, as GL24 in rrq16_mod. Rows of hermite5 map the
-    ! GL4 positions (first gl columns) and tangents to the GL5 nodes;
-    ! dhermite5 gives the tangents there.
     real(r64) :: tgl5(gl5), wgl5(gl5), legmat5(gl5,gl5)
     real(r64) :: transform_hi5(gl5,gl5), transform_lo5(gl5,gl5)
     real(r64) :: hermite5(gl5,2*gl), dhermite5(gl5,2*gl)
-    ! The uniform levels: nq(l) nodes, GL8 on segments(l) panels, for rfc = l-1.
-    ! uniform(i,:,k), i=1:2, holds a pair of nodes -t and t as t and w t**j,
-    ! j=0:7, one level after the other.
     integer(int64) :: nq(4)
     real(r64) :: uniform(2,9,gl8*sum(segments)/4)
-    ! U maps VR4 nodal values to Koornwinder coefficients, V maps back.
+    real(r64) :: wparam(gl8*sum(segments)), refine(gl8*sum(segments),gl5), powers(gl8*sum(segments),0:7)
     real(r64) :: koorn_u(nv,nv), koorn_v(nv,nv)
-    ! Derivatives of the VR4 interpolant in u and v at the nodes.
     real(r64) :: du(nv,nv), dv(nv,nv)
-    ! Rows of the VR4 interpolant's u**2, u*v and v**2 coefficients about the
-    ! centroid, node 1.
     real(r64) :: curvature(nv,3), cubic
-    ! The cut of a HAR patch, as in rrq16_mod. cycle_vr(:,e) gathers samples
-    ! with edge e turned to 3->1, and transfer(:,:,b) maps them to child b.
-    ! Tangents use cycle_jac(:,:,e) * child_jac(:,:,b). edge_mid gives the
-    ! values at the edge midpoints: the VR4 nodes alone miss the largest
-    ! distance to the corner plane, on the edges, that the VR16 nodes reach.
     integer :: cycle_vr(nv,3)
     real(r64) :: cycle_jac(2,2,3), child_jac(2,2,2), transfer(nv,nv,2), edge_mid(3,nv)
   end type rrq4_reference
 
-  ! Reuse storage across patches, with one workspace per worker.
+#ifndef RRQ_TABLES_ONLY
+  public :: rrq4_apply_r64, rrq4_matrix_r64
   type, public :: rrq4_workspace
-    real(r64) :: src(nv,10)                        ! [x-x0, rts, rps, sigma]
-    ! The mid sources: positions from sx(:,1), and normals scaled by the
-    ! weights or, for the SLP and SLPn, the area weights (in the Laplace
-    ! apply, both times density and 1/(4 pi)).
-    ! mid_one holds the matrix's unit weights.
+    real(r64) :: src(nv,10)
     real(r64), allocatable :: mid_sx(:,:), mid_snx(:,:), mid_sw(:), mid_one(:)
-    real(r64), allocatable :: mid_pack(:,:)         ! the same, packed for the Laplace potentials
-    integer, allocatable :: group(:)                ! scratch of pg_route_r64
-    integer(int64), allocatable :: ids(:)           ! one-based target indices in group order
-    integer(int64) :: ptr(0:nlevel+2)               ! cumulative target counts
-    real(r64), allocatable :: mid_rho(:,:)          ! Stokes densities at the mid nodes
-    real(r64), allocatable :: txbuf(:,:), potbuf(:) ! packed targets and results
-    real(r64), allocatable :: tnxbuf(:,:)           ! packed target normals of the Stokes kernels
-    real(r64), allocatable :: Kbuf(:), Abuf(:,:)    ! packed kernel and VR4 rows for one matrix batch
-    ! Near and self data.
+    real(r64), allocatable :: mid_pack(:,:)
+    integer, allocatable :: group(:)
+    integer(int64), allocatable :: ids(:)
+    integer(int64) :: ptr(0:nlevel+2)
+    real(r64), allocatable :: mid_rho(:,:)
+    real(r64), allocatable :: txbuf(:,:), potbuf(:)
+    real(r64), allocatable :: tnxbuf(:,:)
+    real(r64), allocatable :: Kbuf(:), Abuf(:,:)
     real(r64) :: edge(3,gl,3), deriv(3,gl,3)
     real(r64) :: edge5(3,gl5,3), deriv5(3,gl5,3)
     real(r64) :: local_edge(3,3*gl), local_deriv(3,3*gl)
-    real(r64) :: fit_map(4,nv,nv)                     ! fitted coefficients for each VR4 column
-    ! Close targets in the local frame.
+    real(r64) :: fit_map(4,nv,nv)
     real(r64), allocatable :: txt(:,:)
-    ! SSQ buffers, grown to the largest count so far.
     integer(int64), allocatable :: rfc(:,:)
     complex(r64), allocatable :: troot(:,:), correction(:,:,:)
     real(r64), allocatable :: w1(:,:,:), w3(:,:,:), w5(:,:,:), moments(:,:,:), omega(:)
-    ! Helmholtz: the smooth factors by mid level and for the close targets, the
-    ! density at the mid nodes, packed results and the matrix's Laplace rows.
-    ! The factors are kept while the distances stay within a factor of two, so
-    ! each leaf of a HAR patch has its own; 0 is for a patch in one panel.
     real(r64) :: factors(lp_helm3d_nfactors,nlevel+1,0:maxpanel)=0
     complex(r64), allocatable :: mid_zrho(:), zpotbuf(:)
-    real(r64), allocatable :: lap(:)
-    ! The leaves' sum on a HAR patch, har_zsum for the Helmholtz apply.
     real(r64), allocatable :: har_sum(:)
     complex(r64), allocatable :: har_zsum(:)
   end type rrq4_workspace
+#endif
 
 contains
 
-  ! Initialize once before the patch loop. No source geometry or density is needed.
   subroutine rrq4_reference_r64(ref, info)
     use koorn_geom_mod, only: get_vioreanu_nodes, get_vioreanu_wts, koorn_pols, koorn_pols_batch_r64
     use lap3d_close_mod, only: simplex_precomp_r64
@@ -204,7 +128,6 @@ contains
     ref%koorn_u=u
     ref%koorn_v=v
 
-    ! Central differences of steps 1/4 and 1/2 at the nodes, exact for cubics.
     do i=1,nv
       ref%du(i,:)=0
       ref%dv(i,:)=0
@@ -218,9 +141,6 @@ contains
       end do
     end do
 
-    ! Central differences of step 1/4 about the centroid, exact for cubics.
-    ! For a height in cubic terms, its mean square at sqrt(1.5 area) over the
-    ! sum of its squares at the nodes, on an equilateral patch.
     ref%cubic=1/sum(((ref%uv(1,:)-1/3._r64)**2+(ref%uv(2,:)-1/3._r64)**2+ &
          (ref%uv(1,:)-1/3._r64)*(ref%uv(2,:)-1/3._r64))**3*(4/sqrt(3._r64)/1.5_r64)**3)
     ref%curvature=0
@@ -234,11 +154,8 @@ contains
       end do
     end do
 
-    ! RRQ's build_patch_ref_r64 with the VR4 rules.
     block
       real(r64), allocatable :: mid_uv(:,:), basis(:,:), bubble(:,:)
-      ! The fit from [x-x0; rts; rps] at the VR4 nodes to node positions and
-      ! bubble coefficients, then to their even (rows 1:nhe) and odd parts.
       real(r64) :: mid_hermite(nh,3*nv)
       integer(int64) :: n
 
@@ -266,7 +183,6 @@ contains
           end do
         end if
 
-        ! Map VR4 nodal values to this level using the shared Koornwinder inverse.
         allocate(basis(n,nv),stat=info)
         if (info/=0) return
         call koorn_pols_batch_r64(n,mid_uv(:,a+1:a+n),degree,nv,basis)
@@ -275,9 +191,6 @@ contains
         deallocate(basis)
       end do
 
-      ! The degree-4 fit, in monomials about the centroid: pinv gives its
-      ! coefficients, e4 the coefficients of the degree-3 interpolant of its
-      ! node values, and the null space of v4 the bubbles.
       block
         integer, parameter :: nc=15, nd=3*int(nv), nn=int(nv)
         real(r64) :: a4(nd,nc), pinv(nd,nd), v4(nn,nc), vcopy(nn,nc), v3(nn,nn), inv3(nn,nn)
@@ -336,8 +249,6 @@ contains
           end do
         end do
         nb=transpose(vt(nn+1:nc,:))
-        ! Turn the bubbles to even and odd ones, the reflection's eigenvectors
-        ! at 1 and -1.
         k=0
         do ia=0,4
           do ib=0,4-ia
@@ -370,8 +281,6 @@ contains
         end do
       end block
 
-      ! Reflection (u,v) -> (v,u) commutes with the reference interpolation.
-      ! Column 0 of the tables indexes the VR4 columns, column l rule l's nodes.
       block
         integer :: lev, nn, offset, ii, jj, kpair, i1, i2, j1, j2, nmax
         integer, allocatable :: mirror(:)
@@ -397,8 +306,6 @@ contains
             mirror(ii)=jj
           end do
 
-          ! Each distinct pair contributes one even and one odd mode.
-          ! Nodes on the diagonal follow the pairs and contribute only once.
           kpair=0
           do ii=1,nn
             jj=mirror(ii)
@@ -422,8 +329,6 @@ contains
         allocate(ref%mid_p_even(nn,nhe,nrule),ref%mid_p_odd(nn,nho,nrule),stat=info)
         if (info/=0) return
 
-        ! Average reflected entries to remove tabulation roundoff, then take
-        ! half sums and differences.
         ref%mid_p_even=0
         ref%mid_p_odd=0
         do lev=1,nrule
@@ -447,11 +352,6 @@ contains
             if (ii<=ref%nodd(lev)) ref%mid_p_odd(ii,nvo+1:nho,lev)=0.5_r64*(bubble(i1,nbe+1:)-bubble(i2,nbe+1:))
           end do
         end do
-        ! The even modes take the sum of a pair of nodes, the odd ones the
-        ! difference; a node on the diagonal counts once. The reflection
-        ! takes rt to rp of the mirrored node, so each parity needs the
-        ! sums or the differences of mirrored data alone: the positions of
-        ! the pairs, then rt(a) with rp(b), then rt(b) with rp(a).
         node_rows=mid_hermite(1:nv,:)
         bubble_rows=mid_hermite(nv+1:nh,:)
         do jj=1,ref%neven(0)
@@ -480,7 +380,6 @@ contains
       end block
     end block
 
-    ! RRQ traverses the edges 3->1, 1->2, 2->3 with t in [-1,1].
     do e=1,3
       call koorn_pols(vertex(:,e),degree,npols,pols(:,e))
       first=mod(e+1,3)+1
@@ -498,8 +397,6 @@ contains
                  ref%edge_p(a,1),int(3*gl),0._r64,ref%edge_dp(a,1),int(3*gl))
     end do
 
-    ! Edge e becomes 3->1 in the cyclically ordered parent frame.
-    ! C(u,v) = (1-u-v,u) sends vertices (1,2,3) to (2,3,1).
     do e=1,3
       first=mod(e,3)+1
       ref%cycle_jac(:,1,e)=vertex(:,first)-vertex(:,e)
@@ -531,20 +428,24 @@ contains
       ref%edge_mid(e,:)=matmul(pols(:,e),u)
     end do
 
-    ! GL5 for the solid angle.
     call simplex_precomp_r64(gl5,degree,nv,ref%tgl5,ref%wgl5,d5,bary5,ref%legmat5,u,v)
     call rsqrt_pow_integrals_prepare_gl_transform_r64(gl5,ref%tgl5,ref%transform_hi5,ref%transform_lo5)
-    ! The positive nodes of the panels. They lie symmetric about 0.
     ref%nq=gl8*segments
     k=0
     block
       real(r64) :: t(gl8), w(gl8), d(gl8,gl8), b(gl8,3), leg(gl8,gl8), node
+      integer(int64) :: p
 
       call simplex_precomp_r64(gl8,degree,nv,t,w,d,b,leg,u,v)
       do l=1,4
         do j=1,segments(l)
           do i=1,gl8
             node=(t(i)+2*j-1-segments(l))/segments(l)
+            p=i+gl8*(j-1+sum(segments(:l-1)))
+            ref%wparam(p)=w(i)/segments(l)
+            ref%powers(p,0:3)=node**[0,2,4,6]*(1+node)
+            ref%powers(p,7:4:-1)=node**[0,2,4,6]*(1-node)
+            ref%refine(p,:)=matmul([1._r64,node,(3*node**2-1)/2,(5*node**3-3*node)/2,(35*node**4-30*node**2+3)/8],ref%legmat5)
             if (node<0) cycle
             k=k+1
             ref%uniform(2-mod(k,2),:,(k+1)/2)=[node,w(i)/segments(l)*node**[0,1,2,3,4,5,6,7]]
@@ -552,9 +453,6 @@ contains
         end do
       end do
     end block
-    ! Hermite basis of the GL4 nodes t_k at the GL5 nodes, with l_k the
-    ! Lagrange basis: (1-2 l_k'(t_k)(t-t_k)) l_k^2 for positions and
-    ! (t-t_k) l_k^2 for tangents, then their derivatives in t.
     do k=1,gl
       slope(k)=0
       do j=1,gl
@@ -580,36 +478,37 @@ contains
     info=0
   end subroutine rrq4_reference_r64
 
-  ! The caller selects the m targets. self(i) identifies a target on this patch.
-  ! A far sum over the 10 nodes serves the DLP beyond 1.75 sqrt(area) for
-  ! targets on the surface, and beyond 3 sqrt(area) for targets off it.
-  ! ikernel determines the kernel formula and the meaning of its parameters.
-  ! nin and nout count components per source node and per target independently.
-  ! Supply one density (sigma or zsigma) and one result (pot or zpot).
-  ! RRQ4_LAP3DDLP and RRQ4_LAP3DSLP use nin=1, nout=1, sigma and pot, with no extra parameters.
-  ! RRQ4_LAP3DSLPN and RRQ4_LAP3DDLPN use nin=1, nout=3 and return the Cartesian gradient.
-  ! On self targets DLPn returns the mean of the two traces, with the finite part in the normal direction.
-  ! RRQ4_LAP3DDLPNN uses nin=1, nout=6 for the Cartesian Hessian xx,xy,xz,yy,yz,zz.
-  ! Smooth interior self targets use the mean of the two Hessian traces.
-  ! RRQ4_HELM3DDLP and RRQ4_HELM3DSLP use nin=nout=1, zsigma, zpot and the complex wavenumber zpars(1).
-  ! RRQ4_HELM3DSLPN and RRQ4_HELM3DDLPN use nin=1, nout=3, zsigma, zpot(3,m) in xyz order and zpars(1).
-  ! RRQ4_STO3DDLP and RRQ4_STO3DSLP use nin=nout=3, sigma(3,10) and velocity pot(3,m) in xyz order.
-  ! RRQ4_STO3DSLPN and RRQ4_STO3DDLPN use nin=nout=3, sigma(3,10) and tnx(3,m) for traction pot(3,m).
-  ! Stokes SLP uses unit viscosity.
-  ! Optional physical vertices follow the reference order. Edges run 3->1,
-  ! 1->2, 2->3 with derivatives dx/dt for t in [-1,1] on the entire edge.
-  ! Supply their (3,gl,3) samples at the GL nodes; either may be omitted.
-  ! info=-4 indicates incompatible boundary arrays.
+#ifndef RRQ_TABLES_ONLY
   subroutine rrq4_apply_r64(ikernel, m, tx, self, sx, snx, sw, rts, rps, &
                             nin, nout, ref, work, timeinfo, info, &
                             sigma, pot, zsigma, zpot, rpars, zpars, tnx, &
                             r_vert, sxbd, sxbd_deriv)
-    use lp_lap3d_mod, only: lp_lap3dd_r64 => lp4_lap3dd_r64, lp_lap3ds_r64 => lp4_lap3ds_r64, &
-         lp_lap3dsn_r64 => lp4_lap3dsn_r64, lp_lap3ddn_r64 => lp4_lap3ddn_r64, lp_lap3ddnn_r64 => lp4_lap3ddnn_r64
-    use lp_sto3d_mod, only: lp_sto3ds_r64 => lp4_sto3ds_r64, lp_sto3dd_r64 => lp4_sto3dd_r64, &
-         lp_sto3dsn_r64 => lp4_sto3dsn_r64, lp_sto3ddn_r64 => lp4_sto3ddn_r64
-    use lp_helm3d_mod, only: lp_helm3ds_r64 => lp4_helm3ds_r64, lp_helm3dd_r64 => lp4_helm3dd_r64, &
-         lp_helm3dsn_r64 => lp4_helm3dsn_r64, lp_helm3ddn_r64 => lp4_helm3ddn_r64
+    use lp_lap3d_mod, only: lp_lap3ddlp_direct_r64 => lp4_lap3ddlp_direct_r64, &
+         lp_lap3dslp_direct_r64 => lp4_lap3dslp_direct_r64, lp_lap3dslpn_direct_r64 => lp4_lap3dslpn_direct_r64, &
+         lp_lap3ddlpn_direct_r64 => lp4_lap3ddlpn_direct_r64, lp_lap3ddlpnn_direct_r64 => lp4_lap3ddlpnn_direct_r64
+    use lp_sto3d_mod, only: lp_sto3dslp_direct_r64 => lp4_sto3dslp_direct_r64, &
+         lp_sto3ddlp_direct_r64 => lp4_sto3ddlp_direct_r64, lp_sto3dslpn_direct_r64 => lp4_sto3dslpn_direct_r64, &
+         lp_sto3ddlpn_direct_r64 => lp4_sto3ddlpn_direct_r64
+    use lp_helm3d_mod, only: lp_helm3dslp_direct_r64 => lp4_helm3dslp_direct_r64, &
+         lp_helm3ddlp_direct_r64 => lp4_helm3ddlp_direct_r64, lp_helm3dslpn_direct_r64 => lp4_helm3dslpn_direct_r64, &
+         lp_helm3ddlpn_direct_r64 => lp4_helm3ddlpn_direct_r64
+    use lp_helm3d_close_mod, only: lp_helm3dslp_split_apply_r64 => lp4_helm3dslp_split_apply_r64, &
+         lp_helm3ddlp_split_apply_r64 => lp4_helm3ddlp_split_apply_r64, &
+         lp_helm3dslpn_split_apply_r64 => lp4_helm3dslpn_split_apply_r64, &
+         lp_helm3ddlpn_split_apply_r64 => lp4_helm3ddlpn_split_apply_r64
+    use patchgeom, only: pg_route_r64=>pg4_route_r64, pg_interpolate_r64=>pg4_interpolate_r64, &
+         pg_density_r64=>pg4_density_r64, bernstein_rho, bernstein_rho_off
+    use quatapprox, only: qa_lap3ddlp_build_fit_r64, qa_lap3dslpn_build_fit_r64, qa_lap3d_build_fit_r64, &
+         qa_lap3d_fit_nodes, qa_sto3d_build_fit_r64, &
+         qa_lap3ddlp_translate_edge_integrand_r64 => qa4_lap3ddlp_translate_edge_integrand_r64, &
+         qa_lap3dslp_translate_edge_integrand_r64 => qa4_lap3dslp_translate_edge_integrand_r64, &
+         qa_lap3dslpn_translate_edge_integrand_r64 => qa4_lap3dslpn_translate_edge_integrand_r64, &
+         qa_lap3ddlpn_translate_edge_integrand_r64 => qa4_lap3ddlpn_translate_edge_integrand_r64, &
+         qa_lap3ddlpnn_translate_edge_integrand_r64 => qa4_lap3ddlpnn_translate_edge_integrand_r64, &
+         qa_sto3d_translate_edge_integrand_r64 => qa4_sto3d_translate_edge_integrand_r64
+    use linepot_line_weights_mod, only: linepot_build_ssq_weights_r64
+    use solidangle, only: solidangle_evaluate_solid_angle_integral_fast_r64 => &
+         solidangle4_evaluate_solid_angle_integral_fast_r64
     integer, intent(in) :: ikernel, nin, nout
     integer(int64), intent(in) :: m
     real(r64), intent(in) :: tx(3,m)
@@ -626,15 +525,13 @@ contains
     complex(r64), intent(in), optional :: zsigma(nin,10)
     complex(r64), intent(out), optional :: zpot(nout,m)
 
-    ! Kernel parameters and target normals for operators that need them.
-    real(r64), intent(in), optional :: rpars(:)       ! e.g. Stokes viscosity
-    complex(r64), intent(in), optional :: zpars(:)    ! e.g. Helmholtz wavenumber
-    real(r64), intent(in), optional :: tnx(3,m)       ! e.g. Stokes traction
+    real(r64), intent(in), optional :: rpars(:)
+    complex(r64), intent(in), optional :: zpars(:)
+    real(r64), intent(in), optional :: tnx(3,m)
     real(r64), intent(in), optional :: r_vert(3,3), sxbd(:,:,:), sxbd_deriv(:,:,:)
     integer(int64) :: nclose
     logical :: helm
     logical :: dlp, slp, slpn, dlpn, dlpnn, stokes, sto_dlp, sto_slp, sto_slpn, sto_dlpn, traction
-    ! The panels of a HAR patch, as in rrq16_mod.
     integer :: npanel, ipanel, leaf, i, b, p, e, k, idx, level, rule(nlevel)
     integer :: depth(maxpanel), cut_edge(maxpanel-1,maxpanel), branch(maxpanel-1,maxpanel), longest(maxpanel)
     real(r64) :: normal_ratio(maxpanel), eta(maxpanel), corner(3,3), corner_normal(3,3), gap2(3), chord2(3), height(nv)
@@ -645,10 +542,8 @@ contains
     integer(int64) :: j
     real(r64) :: psigma(3,nv)
     complex(r64) :: pzsigma(1,nv)
+    real(r64) :: se(8,nhe), so(8,nho), de(3,nve), dod(3,nvo), mid_orient
 
-    ! 1. Check ikernel, component counts and the required inputs and outputs.
-    ! The Laplace kernels take no parameters. The Helmholtz ones share the
-    ! Laplace flags: they differ in the density, sums and close evaluation.
     helm=ikernel>=RRQ4_HELM3DDLP.and.ikernel<=RRQ4_HELM3DDLPN
     dlp=ikernel==RRQ4_LAP3DDLP.or.ikernel==RRQ4_HELM3DDLP
     slp=ikernel==RRQ4_LAP3DSLP.or.ikernel==RRQ4_HELM3DSLP
@@ -677,7 +572,6 @@ contains
       if (nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn)) return
     end if
 
-    ! Prepare source geometry only. Regular patches keep the original input arrays.
     npanel=1
     depth(1)=0
     do idx=1,int(nv)
@@ -688,7 +582,6 @@ contains
     info=-1
     i=1
     do while (npanel<maxpanel)
-      ! Rate the root once, then only the two children of the last cut.
       do b=1,min(npanel,2)
         p=merge(i,npanel,b==1)
         do idx=1,3
@@ -715,15 +608,11 @@ contains
         longest(p)=maxloc(chord2,dim=1)
         normal_ratio(p)=maxval(gap2)/har_normal_gap**2
 
-        ! Eta is the maximum distance to the corner plane divided by the
-        ! shortest altitude. It and normal_ratio are kept squared: they only
-        ! take part in comparisons.
         u=corner(:,2)-corner(:,1)
         v=corner(:,3)-corner(:,1)
         cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
         area=cross(1)**2+cross(2)**2+cross(3)**2
         if (.not.ieee_is_finite(area).or.area<=0) return
-        ! The distances times the normal's length, also at the edge midpoints.
         do idx=1,int(nv)
           height(idx)=cross(1)*(geo(1,idx,p)-corner(1,1))+cross(2)*(geo(2,idx,p)-corner(2,1))+cross(3)*(geo(3,idx,p)-corner(3,1))
         end do
@@ -737,7 +626,6 @@ contains
         if (.not.ieee_is_finite(eta(p))) return
       end do
 
-      ! Resolve excessive normal variation before selecting a leaf by eta.
       i=maxloc(normal_ratio(:npanel),dim=1)
       if (normal_ratio(i)<=1._r64) then
         i=maxloc(eta(:npanel),dim=1)
@@ -745,10 +633,8 @@ contains
       end if
       e=longest(i)
 
-      ! Rotate the longest edge to 3->1 before applying the canonical maps.
       samples=geo(:,ref%cycle_vr(:,e),i)
 
-      ! Keep the sequence of cyclic shifts and child maps for density transfer.
       level=depth(i)+1
       npanel=npanel+1
       cut_edge(:level-1,npanel)=cut_edge(:level-1,i)
@@ -774,7 +660,6 @@ contains
     pself=c_loc(self)
     orient=0
     if (npanel>1) then
-      ! Preserve the supplied normal orientation on all leaves.
       do idx=1,int(nv)
         u=rts(:,idx)
         v=rps(:,idx)
@@ -784,8 +669,6 @@ contains
       if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
       orient=sign(1._r64,orient)
 
-      ! The leaves see no self targets: a target on the parent can be well
-      ! separated from a leaf. pot or zpot holds one leaf's results at a time.
       allocate(leaf_self(m),stat=info)
       if (info/=0) return
       leaf_self=.false.
@@ -838,7 +721,6 @@ contains
       info=0
     end if
 
-    ! Follow the same cyclic shifts and child maps as the leaf geometry.
     if (helm) then
       pzsigma=zsigma
       do level=1,depth(ipanel)
@@ -854,9 +736,6 @@ contains
 
     associate(sx=>px, snx=>pnx, sw=>pw, rts=>pts, rps=>pps, sigma=>psigma, zsigma=>pzsigma)
 
-    ! Every target belongs to one group, whose step sets its pot.
-    ! 2. Classify the supplied targets, by the positions relative to the
-    ! first node and the tangents there.
     do j=1,int(nv)
       work%src(j,1:3)=sx(:,j)-sx(:,1)
       work%src(j,4:6)=rts(:,j)
@@ -864,79 +743,9 @@ contains
       if (.not.helm) work%src(j,10)=sigma(1,j)
     end do
     block
-      use patchgeom, only: pg_route_r64, bernstein_rho, bernstein_rho_off
-      integer(int64) :: counts(nlevel+2)
-      real(r64), target :: surface(3,4)
-      real(r64) :: rt(3), rp(3), cross(3), det, z(nv), a(nv), b(nv), points(3,6), rho(nlevel)
-      logical :: thin
-      integer :: l
-
-      if (allocated(work%group)) then
-        if (size(work%ids,kind=int64)<m) deallocate(work%group,work%ids)
-      end if
-      if (.not.allocated(work%group)) then
-        allocate(work%group((nlevel+3)*(m+3)),work%ids(m),stat=info)
-        if (info/=0) return
-      end if
-
-      ! A target takes the first level whose ellipses exclude it; one inside
-      ! an ellipse of every level is near (nlevel+1 in ptr), and a self target
-      ! is nlevel+2. ids lists the groups one after another.
-      ! The other cutoffs for targets off the surface need the patch's
-      ! quadric about its centroid x0, node 1: a and b are the
-      ! reference coordinates from x0, on the tangents there, and z the nodes'
-      ! heights over the tangent plane, in units of off_height*sqrt(area).
-      thin=dlp.or.sto_dlp.or.sto_slpn
-      rho=bernstein_rho(:,ikernel)
-      det=1
-      if (thin) then
-        rt=work%src(1,4:6)
-        rp=work%src(1,7:9)
-        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        det=sqrt(sum(cross**2))
-        surface(:,1)=[rp(2)*cross(3)-rp(3)*cross(2),rp(3)*cross(1)-rp(1)*cross(3),rp(1)*cross(2)-rp(2)*cross(1)]/det**2
-        surface(:,2)=[cross(2)*rt(3)-cross(3)*rt(2),cross(3)*rt(1)-cross(1)*rt(3),cross(1)*rt(2)-cross(2)*rt(1)]/det**2
-        surface(:,3)=cross/(off_height*det*sqrt(0.5_r64*det))
-        z=work%src(:,1)*surface(1,3)+work%src(:,2)*surface(2,3)+work%src(:,3)*surface(3,3)
-        do l=1,3
-          surface(l,4)=sum(ref%curvature(:,l)*z)
-        end do
-        ! The quadric leaves out the patch's cubic terms, which grow as the cube
-        ! of the distance. Where they pass 1.5 times the height allowed at
-        ! sqrt(1.5 area), the test says nothing and every target takes the
-        ! wider cutoffs.
-        a=work%src(:,1)*surface(1,1)+work%src(:,2)*surface(2,1)+work%src(:,3)*surface(3,1)
-        b=work%src(:,1)*surface(1,2)+work%src(:,2)*surface(2,2)+work%src(:,3)*surface(3,2)
-        z=(z-a*(surface(1,4)*a+surface(2,4)*b)-surface(3,4)*b**2)**2
-        if (.not.ref%cubic*(sum(z(:5))+sum(z(6:)))<=2.25_r64) then
-          thin=.false.
-          rho=bernstein_rho_off(:,ikernel)
-        end if
-      end if
-      points=0
-      do i=1,int(nv)
-        do l=1,3
-          points(:,l)=points(:,l)+work%src(i,1:3)*ref%corners(l,i)
-          points(:,l+3)=points(:,l+3)+work%src(i,1:3)*ref%edge_mid(l,i)
-        end do
-      end do
-      call pg_route_r64(m,tx,tnx,sx(:,1),pself,points,rho,bernstein_rho_off(:,ikernel), &
-           merge(c_loc(surface),c_null_ptr,thin),1/(0.75_r64*det),merge(off_tilt,1._r64,sto_slpn),work%group,counts,work%ids)
-      work%ptr(0)=0
-      do l=1,nlevel+2
-        work%ptr(l)=work%ptr(l-1)+counts(l)
-      end do
-    end block
-
-    ! 3. Build the mid geometry of the levels with targets.
-    block
-      use patchgeom, only: pg_interpolate_r64, pg_density_r64
-      real(r64), parameter :: pi4=1/(16*atan(1._r64))
-      integer :: j, k, lev, l, c, ja, jb
-      integer(int64) :: a
-      real(r64) :: rt(3), rp(3), cross(3), orient
-      real(r64) :: de(3,nve), dod(3,nvo), scale
-      real(r64) :: src(4:7,nv), se(8,nhe), so(8,nho), he(3,nve+nv), ho(3,nvo+nv), even(nhe+1,3), odd(nho,3)
+      integer :: j, k, c, ja, jb
+      real(r64) :: rt(3), rp(3), cross(3)
+      real(r64) :: src(4:7,nv), he(3,nve+nv), ho(3,nvo+nv), even(nhe+1,3), odd(nho,3)
 
       if (.not.allocated(work%mid_sx)) then
         allocate(work%mid_sx(3,ref%mid(nrule)),work%mid_snx(3,ref%mid(nrule)), &
@@ -946,28 +755,20 @@ contains
         work%mid_one=1
       end if
 
-      ! Center positions before interpolation. Choose one orientation for the
-      ! whole patch so the refined normals agree with the supplied VR normals.
-      orient=0
+      mid_orient=0
       do j=1,int(nv)
         rt=rts(:,j)
         rp=rps(:,j)
         cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        orient=orient+dot_product(cross,snx(:,j))
+        mid_orient=mid_orient+dot_product(cross,snx(:,j))
         src(4:6,j)=cross
         src(7,j)=1
         if (.not.(stokes.or.helm)) src(7,j)=sigma(1,j)
       end do
       info=-1
-      if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
-      orient=sign(1._r64,orient)
+      if (.not.ieee_is_finite(mid_orient).or.abs(mid_orient)<=0) return
+      mid_orient=sign(1._r64,mid_orient)
 
-      ! Each level's sources for lp_lap3dd_r64 in one pass: positions from
-      ! sx(:,1), and the normal scaled by weight, density and 1/(4 pi), or the
-      ! charges, |N| in its place, for the SLP and SLPn. A BLAS call
-      ! would repack the constant interpolation rows on every patch. The
-      ! normal N = rt x rp is interpolated from the nodes.
-      ! Degree-4 positions, then N and the density, by their even and odd parts.
       do j=1,int(nvo)
         ja=ref%pair_a(j,0)
         jb=ref%pair_b(j,0)
@@ -986,8 +787,6 @@ contains
         he(:,nve+j)=rts(:,ja)+rps(:,ja)
         ho(:,nvo+j)=rts(:,ja)-rps(:,ja)
       end do
-      ! Small products as loops: a library matmul costs more than its sums.
-      ! Fused, the three columns side by side.
       even=0
       odd=0
       do j=1,int(nve+nv),4
@@ -1021,39 +820,8 @@ contains
       do j=int(nvo)+1,int(nve)
         se(4:7,j)=src(:,ref%pair_a(j,0))
       end do
-      ! A degenerate node gives a zero weight.
-      info=-2
-      do lev=1,nlevel
-        l=rule(lev)
-        if (work%ptr(lev)==work%ptr(lev-1)) cycle
-        a=ref%mid(l-1)+1
-        if (slp.and..not.helm) then
-          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
-               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
-               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(a:),pi4,monopole=work%mid_pack(:,a:),info=k)
-        else if (dlp.and..not.helm) then
-          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
-               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
-               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(a:),pi4*orient,dipole=work%mid_pack(:,a:),info=k)
-        else if (slp.or.slpn.or.sto_slp.or.sto_slpn) then
-          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
-               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
-               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(a:),merge(1._r64,pi4,stokes.or.helm), &
-               x=work%mid_sx(:,a:),q=work%mid_sw(a:),info=k)
-        else
-          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
-               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
-               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(a:),merge(3*pi4*orient,pi4*orient,stokes), &
-               x=work%mid_sx(:,a:),nw=work%mid_snx(:,a:),info=k)
-        end if
-        if (k/=0) return
-      end do
+      info=0
       if (stokes.or.helm) then
-        ! The density at the mid nodes, by its even and odd parts. The SLP and
-        ! SLPn take charges, weight times density over 4 pi, the Stokes ones
-        ! forces, over 8 pi or times -3/(4 pi). The other kernels' weights and
-        ! constants are in the normals.
-        info=0
         if (helm) then
           if (.not.allocated(work%mid_zrho)) allocate(work%mid_zrho(ref%mid(nrule)),stat=info)
           src(4,:)=real(zsigma(1,:),r64)
@@ -1069,96 +837,166 @@ contains
         do j=int(nvo)+1,int(nve)
           de(:,j)=src(4:6,ref%pair_a(j,0))
         end do
-        scale=pi4
-        if (sto_slp) scale=pi4/2
-        if (sto_slpn) scale=-3*pi4
-        do lev=1,nlevel
-          l=rule(lev)
-          if (work%ptr(lev)==work%ptr(lev-1)) cycle
-          a=ref%mid(l-1)+1
-          associate(ne=>int(ref%neven(l),int64), pe=>ref%mid_p_even(:,:,l), po=>ref%mid_p_odd(:,:,l), &
-               pa=>ref%pair_a(:,l), pb=>ref%pair_b(:,l), ldp=>size(ref%mid_p_even,1,int64))
-          if (helm.and.(slp.or.slpn)) then
-            call pg_density_r64(2_int64,ne,ldp,pe,po,de,dod,pa,pb,work%mid_sw(a:),scale,work%mid_zrho(a:))
-          else if (helm) then
-            call pg_density_r64(2_int64,ne,ldp,pe,po,de,dod,pa,pb,work%mid_one(a:),1._r64,work%mid_zrho(a:))
-          else if (sto_slp.or.sto_slpn) then
-            call pg_density_r64(3_int64,ne,ldp,pe,po,de,dod,pa,pb,work%mid_sw(a:),scale,work%mid_rho(:,a:))
-          else
-            call pg_density_r64(3_int64,ne,ldp,pe,po,de,dod,pa,pb,work%mid_one(a:),1._r64,work%mid_rho(:,a:))
-          end if
-          end associate
-        end do
       end if
-      info=0
     end block
 
-    ! 4. Evaluate the mid interactions, each level's targets in place: ids picks
-    ! its columns of tx, tnx and the results.
-    direct: block
+    block
+      integer(int64) :: counts(nlevel+2)
+      real(r64), target :: surface(3,4)
+      real(r64) :: rt(3), rp(3), cross(3), det, z(nv), a(nv), b(nv), points(3,6), rho(nlevel)
+      logical :: thin
       integer :: l
-      integer(int64) :: k, nt, a, ns
 
+      if (allocated(work%group)) then
+        if (size(work%ids,kind=int64)<m) deallocate(work%group,work%ids)
+      end if
+      if (.not.allocated(work%group)) then
+        allocate(work%group((nlevel+3)*(m+3)),work%ids(m),stat=info)
+        if (info/=0) return
+      end if
+
+      thin=dlp.or.sto_dlp.or.sto_slpn
+      rho=bernstein_rho(:,ikernel)
+      det=1
+      if (thin) then
+        rt=work%src(1,4:6)
+        rp=work%src(1,7:9)
+        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
+        det=sqrt(sum(cross**2))
+        surface(:,1)=[rp(2)*cross(3)-rp(3)*cross(2),rp(3)*cross(1)-rp(1)*cross(3),rp(1)*cross(2)-rp(2)*cross(1)]/det**2
+        surface(:,2)=[cross(2)*rt(3)-cross(3)*rt(2),cross(3)*rt(1)-cross(1)*rt(3),cross(1)*rt(2)-cross(2)*rt(1)]/det**2
+        surface(:,3)=cross/(off_height*det*sqrt(0.5_r64*det))
+        z=work%src(:,1)*surface(1,3)+work%src(:,2)*surface(2,3)+work%src(:,3)*surface(3,3)
+        do l=1,3
+          surface(l,4)=sum(ref%curvature(:,l)*z)
+        end do
+        a=work%src(:,1)*surface(1,1)+work%src(:,2)*surface(2,1)+work%src(:,3)*surface(3,1)
+        b=work%src(:,1)*surface(1,2)+work%src(:,2)*surface(2,2)+work%src(:,3)*surface(3,2)
+        z=(z-a*(surface(1,4)*a+surface(2,4)*b)-surface(3,4)*b**2)**2
+        if (.not.ref%cubic*(sum(z(:5))+sum(z(6:)))<=2.25_r64) then
+          thin=.false.
+          rho=bernstein_rho_off(:,ikernel)
+        end if
+      end if
+      points=0
+      do i=1,int(nv)
+        do l=1,3
+          points(:,l)=points(:,l)+work%src(i,1:3)*ref%corners(l,i)
+          points(:,l+3)=points(:,l+3)+work%src(i,1:3)*ref%edge_mid(l,i)
+        end do
+      end do
+      call pg_route_r64(m,tx,tnx,sx(:,1),pself,points,rho,bernstein_rho_off(:,ikernel), &
+           merge(c_loc(surface),c_null_ptr,thin),1/(0.75_r64*det),merge(off_tilt,1._r64,sto_slpn),work%group,counts,work%ids)
+      work%ptr(0)=0
+      do l=1,nlevel+2
+        work%ptr(l)=work%ptr(l-1)+counts(l)
+      end do
+    end block
+
+    block
+      real(r64), parameter :: pi4=1/(16*atan(1._r64))
+      integer :: l, q, k
+      integer(int64) :: first, nt, lo, ns, ldp, ne, no
+      real(r64) :: scale
+
+      ldp=size(ref%mid_p_even,1,int64)
+      scale=pi4
+      if (sto_slp) scale=pi4/2
+      if (sto_slpn) scale=-3*pi4
       do l=1,nlevel
-        k=work%ptr(l-1)+1
+        first=work%ptr(l-1)+1
         nt=work%ptr(l)-work%ptr(l-1)
         if (nt==0) cycle
 
-        a=ref%mid(rule(l)-1)+1
-        ns=ref%mid(rule(l))-a+1
+        q=rule(l)
+        lo=ref%mid(q-1)+1
+        ns=ref%mid(q)-lo+1
+        ne=ref%neven(q)
+        no=ref%nodd(q)
+        info=-2
+        if (slp.and..not.helm) then
+          call pg_interpolate_r64(ne,no,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),se,so, &
+               ref%pair_a(:,q),ref%pair_b(:,q),ref%mid_w(lo:),pi4,monopole=work%mid_pack(:,lo:),info=k)
+        else if (dlp.and..not.helm) then
+          call pg_interpolate_r64(ne,no,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),se,so, &
+               ref%pair_a(:,q),ref%pair_b(:,q),ref%mid_w(lo:),pi4*mid_orient,dipole=work%mid_pack(:,lo:),info=k)
+        else if (slp.or.slpn.or.sto_slp.or.sto_slpn) then
+          call pg_interpolate_r64(ne,no,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),se,so, &
+               ref%pair_a(:,q),ref%pair_b(:,q),ref%mid_w(lo:),merge(1._r64,pi4,stokes.or.helm), &
+               x=work%mid_sx(:,lo:),q=work%mid_sw(lo:),info=k)
+        else
+          call pg_interpolate_r64(ne,no,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),se,so, &
+               ref%pair_a(:,q),ref%pair_b(:,q),ref%mid_w(lo:),merge(3*pi4*mid_orient,pi4*mid_orient,stokes), &
+               x=work%mid_sx(:,lo:),nw=work%mid_snx(:,lo:),info=k)
+        end if
+        if (k/=0) return
+        info=0
+        if (helm.and.(slp.or.slpn)) then
+          call pg_density_r64(2_int64,ne,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),de,dod, &
+               ref%pair_a(:,q),ref%pair_b(:,q),work%mid_sw(lo:),scale,work%mid_zrho(lo:))
+        else if (helm) then
+          call pg_density_r64(2_int64,ne,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),de,dod, &
+               ref%pair_a(:,q),ref%pair_b(:,q),work%mid_one(lo:),1._r64,work%mid_zrho(lo:))
+        else if (sto_slp.or.sto_slpn) then
+          call pg_density_r64(3_int64,ne,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),de,dod, &
+               ref%pair_a(:,q),ref%pair_b(:,q),work%mid_sw(lo:),scale,work%mid_rho(:,lo:))
+        else if (stokes) then
+          call pg_density_r64(3_int64,ne,ldp,ref%mid_p_even(:,:,q),ref%mid_p_odd(:,:,q),de,dod, &
+               ref%pair_a(:,q),ref%pair_b(:,q),work%mid_one(lo:),1._r64,work%mid_rho(:,lo:))
+        end if
+
         if (helm) then
           if (slp) then
-            call lp_helm3ds_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),work%mid_zrho(a), &
+            call lp_helm3dslp_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),work%mid_zrho(lo), &
                  zpars(1),work%factors(1,l,leaf),zpot)
           else if (dlp) then
-            call lp_helm3dd_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),work%mid_zrho(a), &
+            call lp_helm3ddlp_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),work%mid_zrho(lo), &
                  zpars(1),work%factors(1,l,leaf),zpot)
           else if (slpn) then
-            call lp_helm3dsn_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),work%mid_zrho(a), &
+            call lp_helm3dslpn_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),work%mid_zrho(lo), &
                  zpars(1),work%factors(1,l,leaf),zpot)
           else
-            call lp_helm3ddn_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),work%mid_zrho(a), &
+            call lp_helm3ddlpn_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),work%mid_zrho(lo), &
                  zpars(1),work%factors(1,l,leaf),zpot)
           end if
         else if (sto_slp) then
-          call lp_sto3ds_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_rho(1,a),pot)
+          call lp_sto3dslp_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_rho(1,lo),pot)
         else if (sto_dlp) then
-          call lp_sto3dd_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),work%mid_rho(1,a),pot)
+          call lp_sto3ddlp_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),work%mid_rho(1,lo),pot)
         else if (sto_slpn) then
-          call lp_sto3dsn_r64(nt,work%ids(k),tx,tnx,sx(:,1),ns,work%mid_sx(1,a),work%mid_rho(1,a),pot)
+          call lp_sto3dslpn_direct_r64(nt,work%ids(first),tx,tnx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_rho(1,lo),pot)
         else if (sto_dlpn) then
-          call lp_sto3ddn_r64(nt,work%ids(k),tx,tnx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a), &
-               work%mid_rho(1,a),pot)
+          call lp_sto3ddlpn_direct_r64(nt,work%ids(first),tx,tnx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo), &
+               work%mid_rho(1,lo),pot)
         else if (dlp) then
-          call lp_lap3dd_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_pack(1,a),pot)
+          call lp_lap3ddlp_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_pack(1,lo),pot)
         else if (slp) then
-          call lp_lap3ds_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_pack(1,a),pot)
+          call lp_lap3dslp_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_pack(1,lo),pot)
         else if (slpn) then
-          call lp_lap3dsn_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_sw(a),pot)
+          call lp_lap3dslpn_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_sw(lo),pot)
         else if (dlpn) then
-          call lp_lap3ddn_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),pot)
+          call lp_lap3ddlpn_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),pot)
         else
-          call lp_lap3ddnn_r64(nt,work%ids(k),tx,sx(:,1),ns,work%mid_sx(1,a),work%mid_snx(1,a),pot)
+          call lp_lap3ddlpnn_direct_r64(nt,work%ids(first),tx,sx(:,1),ns,work%mid_sx(1,lo),work%mid_snx(1,lo),pot)
         end if
       end do
-    end block direct
+    end block
 
-    ! 5. Use one GL panel and one density fit for all near and self targets.
     near: block
-      use quatapprox, only: qa_lap3ddlp_build_fit_r64, qa_lap3dslpn_build_fit_r64
-      integer, parameter :: n=int(nv), nf=int(nv), g=int(gl), nbd=3*g
-      real(r64), parameter :: offset_factor=1.25_r64
-      logical :: have_edge, have_deriv
-      integer :: e, i, k, c
-      integer(int64) :: j, id
-      real(r64) :: vertex(3,3), bt(3*g,3), dt(3*g,3), c5(3,g)
-      real(r64) :: qhat(3), frame(13), orientation, a(4,nf,1)
-      integer :: depth, nmoment
-      external :: dgemm
+      integer, parameter :: n=int(nv), g=int(gl), nbd=3*g
+      real(r64), parameter :: offset_factor=1.25_r64, pi=acos(-1._r64)
+      integer, parameter :: hrow(6)=[1,1,1,2,2,3], hcol(6)=[1,2,3,2,3,3]
+      logical :: have_edge, have_deriv, harmonic
+      integer :: e, i, k, c, nc, depth, nmoment
+      integer(int64) :: j, id, at
+      real(r64) :: vertex(3,3), endpoints(3,2,3), bt(3*g,3), dt(3*g,3), c5(3,g)
+      real(r64) :: qhat(3), orientation, rot(3,3), hr(3,3), origin(3), alpha, factor, u(3), v(3), e1(3), e3(3)
+      real(r64) :: sxt(3,n), snxt(3,n), f(3,n,1), a(4,n,1), rhs(25,n), phi(25,n), h(6), back(6,6)
+      complex(r64) :: zu(3)
+      real(r64) :: ru(3,n), rv(3,n), cf(3,0:3,25,1), ef(3,0:3,nbd,1), vf(5,nbd,1)
 
       nclose=work%ptr(nlevel+2)-work%ptr(nlevel)
       if (nclose==0) exit near
-      ! Buffers for the near and self targets and their results.
       if (allocated(work%potbuf)) then
         if (size(work%txbuf,2,int64)<nclose.or.size(work%potbuf,kind=int64)<nout*nclose) deallocate(work%txbuf,work%potbuf)
       end if
@@ -1184,7 +1022,6 @@ contains
           if (info/=0) return
         end if
       end if
-      ! Parent boundary data only apply to an unsplit patch.
       have_edge=npanel==1.and.present(sxbd)
       have_deriv=npanel==1.and.present(sxbd_deriv)
 
@@ -1204,10 +1041,6 @@ contains
         allocate(work%txt(3,nclose),stat=info)
         if (info/=0) return
       end if
-      ! The remainders of 1/R^3 for the DLPn and DLPnn, and of 1/R^5 for the
-      ! DLPnn. The other kernels need 1/R alone. moments takes the integrals of
-      ! t^k over R, k=0:3, and over R^3 and R^5, k=0:5 or for the Stokes DLPn,
-      ! with numerators of higher degree, k=0:7.
       depth=merge(1,0,dlpn.or.dlpnn.or.sto_dlp.or.traction)+merge(1,0,dlpnn.or.sto_dlpn)
       nmoment=4+merge(8,6,sto_dlpn)*depth
       if (allocated(work%omega)) then
@@ -1221,12 +1054,9 @@ contains
         if (info/=0) return
       end if
 
-      ! The first three columns of src are VR positions relative to sx(:,1).
       if (npanel==1.and.present(r_vert)) then
         vertex=r_vert
       else
-        ! Small products as loops: a BLAS call costs more than its sums.
-        ! Sources outside: the nine sums run side by side, in the same order.
         do i=1,3
           vertex(:,i)=sx(:,1)
         end do
@@ -1237,12 +1067,9 @@ contains
         end do
       end if
 
-      ! The base GL4 nodes and tangents.
       if (have_edge) then
         work%edge=sxbd
       else
-        ! Positions and tangents at the 3g edge nodes, five sources to a
-        ! pass over them.
         bt=0
         dt=0
         do c=1,3
@@ -1274,7 +1101,6 @@ contains
           end do
         end do
       else
-        ! Center before differentiating.
         do e=1,3
           do i=1,g
             work%deriv(:,i,e)=0
@@ -1285,13 +1111,10 @@ contains
         end do
       end if
 
-      ! The GL5 edges from the GL4 positions and tangents, centered.
       do e=1,3
         do k=1,g
           c5(:,k)=work%edge(:,k,e)-sx(:,1)
         end do
-        ! Fused: each node's sum takes the base positions and tangents in
-        ! turn, the components side by side.
         do i=1,gl5
           do c=1,3
             work%edge5(c,i,e)=ieee_fma(ref%hermite5(i,g+4),work%deriv(c,4,e),ieee_fma(ref%hermite5(i,4),c5(c,4), &
@@ -1306,429 +1129,279 @@ contains
         end do
       end do
 
-      ! 5.1. Gauge direction of the solid angle: the mean VR normal, along the
-      ! vertex winding. The results return in the snx orientation.
-      block
-        real(r64) :: u(3), v(3)
+      qhat=sum(snx,dim=2)
+      qhat=qhat/sqrt(sum(qhat**2))
+      u=vertex(:,2)-vertex(:,1)
+      v=vertex(:,3)-vertex(:,1)
+      orientation=sign(1._r64,qhat(1)*(u(2)*v(3)-u(3)*v(2))+qhat(2)*(u(3)*v(1)-u(1)*v(3))+qhat(3)*(u(1)*v(2)-u(2)*v(1)))
+      qhat=orientation*qhat
 
-        qhat=sum(snx,dim=2)
-        qhat=qhat/sqrt(sum(qhat**2))
-        u=vertex(:,2)-vertex(:,1)
-        v=vertex(:,3)-vertex(:,1)
-        orientation=sign(1._r64,qhat(1)*(u(2)*v(3)-u(3)*v(2))+qhat(2)*(u(3)*v(1)-u(1)*v(3))+qhat(3)*(u(1)*v(2)-u(2)*v(1)))
-        qhat=orientation*qhat
-      end block
-
-      block
-        use linepot_line_weights_mod, only: linepot_build_ssq_weights_r64
-        use solidangle, only: solidangle_evaluate_solid_angle_integral_fast_r64 => &
-             solidangle4_evaluate_solid_angle_integral_fast_r64
-        real(r64), parameter :: pi=acos(-1._r64)
-        real(r64) :: endpoints(3,2,3)
-
-        associate(txc=>work%txbuf(:,:nclose), rfc=>work%rfc(:,:nclose), troot=>work%troot(:,:nclose), &
-             correction=>work%correction(:,:,:nclose), &
-             w1=>work%w1(:,:,:nclose), w3=>work%w3(:,:,:nclose), w5=>work%w5(:,:,:nclose), moments=>work%moments(:,:,:nclose), &
-             omega=>work%omega(:nclose))
-        k=int(work%ptr(nlevel))
-        associate(ids=>work%ids)
-        do j=1,nclose
-          id=ids(k+j)
-          txc(1,j)=tx(1,id)
-          txc(2,j)=tx(2,id)
-          txc(3,j)=tx(3,id)
-        end do
-        end associate
-
-        ! 5.2-5.3. Find each target-edge root, choose rfc and build the
-        ! weights. Nonreal SSQ roots use w1 and the remainders in correction.
-        ! The uniform levels give the integrals of t^k over R, R^3 and R^5.
-        call linepot_build_ssq_weights_r64(nclose,txc,3_int64,work%edge,ref%legmat,1.e-9_r64, &
-             gl5,ref%tgl5,ref%wgl5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,w3,w5,correction,ref%nq)
-
-        ! 5.4. Use the same roots for the solid angle on the GL5 edges and
-        ! add 2*pi on self targets. The moments count R in the local frame, where
-        ! lengths are alpha times as large.
-        endpoints(:,1,:)=vertex(:,[3,1,2])
-        endpoints(:,2,:)=vertex
-        omega=0
-        call solidangle_evaluate_solid_angle_integral_fast_r64(nclose,txc,3_int64,work%edge5,work%deriv5,endpoints, &
-             qhat,ref%tgl5,ref%wgl5,ref%legmat5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,omega, &
-             ref%nq,ref%uniform,moments,offset_factor/sqrt(2*sum(sw)))
-        ! For a parent self target, distinguish the branch near -2*pi on its
-        ! own leaf from the branch near zero on the other leaves.
-        do j=1,nclose
-          if (self(work%ids(work%ptr(nlevel)+j)).and.(npanel==1.or.omega(j)<-pi)) omega(j)=omega(j)+2*pi
-        end do
-        end associate
-      end block
-
-      ! The SLP, DLPn and DLPnn from one harmonic fit: phi=density on the patch
-      ! and dphi/dn=0 for the DLP's derivatives, phi=0 and dphi/dn=-density for
-      ! the SLP. The z axis of the frame is the gauge direction.
-      if (slp.or.dlpn.or.dlpnn.or.stokes.or.helm) then
-        block
-          use quatapprox, only: qa_lap3d_build_fit_r64, qa_lap3d_fit_nodes, qa_lap3dslp_edge_integration_r64, &
-               qa_lap3ddlpn_edge_integration_r64, qa_lap3ddlpnn_edge_integration_r64
-          real(r64), parameter :: pi=acos(-1._r64)
-          ! Entry k of a symmetric 3 x 3 matrix, by rows of the upper triangle.
-          integer, parameter :: row(6)=[1,1,1,2,2,3], col6(6)=[1,2,3,2,3,3]
-          real(r64) :: rhs(25,1), phi(25,1), h(6), hr(3,3), back(6,6)
-          real(r64) :: rot(3,3), origin(3), alpha, factor, u(3), v(3), e1(3), e3(3), sxt(3,n), snxt(3,n)
-
-          e3=qhat
-          origin=(vertex(:,1)+vertex(:,2)+vertex(:,3))/3
-          e1=vertex(:,1)-origin
-          e1=e1-(e1(1)*e3(1)+e1(2)*e3(2)+e1(3)*e3(3))*e3
-          e1=e1/sqrt(sum(e1**2))
-          rot(1,:)=e1
-          rot(2,:)=[e3(2)*e1(3)-e3(3)*e1(2),e3(3)*e1(1)-e3(1)*e1(3),e3(1)*e1(2)-e3(2)*e1(1)]
-          rot(3,:)=e3
-          factor=0
-          do i=1,n
-            u=sx(:,i)-origin
-            factor=factor+(u(1)*e3(1)+u(2)*e3(2)+u(3)*e3(3))
-          end do
-          origin=origin+factor/n*e3
-          alpha=offset_factor/sqrt(2*sum(sw))
-          do i=1,n
-            u=sx(:,i)-origin
-            v=snx(:,i)
-            sxt(:,i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
-            snxt(:,i)=orientation*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
-          end do
-          do e=1,3
-            do i=1,g
-              u=work%edge(:,i,e)-origin
-              v=work%deriv(:,i,e)
-              work%local_edge(:,(e-1)*g+i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
-              work%local_deriv(:,(e-1)*g+i)=alpha*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
-            end do
-          end do
-          if (stokes) then
-            ! The rows of rot act on the tangents, density and targets.
-            block
-              use quatapprox, only: qa_sto3d_build_fit_r64, qa_sto3d_edge_integration_r64
-              real(r64) :: ru(3,n), rv(3,n), f(3,n,1), cf(3,0:3,25,1), ef(3,0:3,nbd,1), vf(5,nbd,1)
-
-              do i=1,n
-                u=alpha*rts(:,i)
-                v=alpha*rps(:,i)
-                ru(:,i)=rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3)
-                rv(:,i)=rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3)
-                f(:,i,1)=rot(:,1)*sigma(1,i)+rot(:,2)*sigma(2,i)+rot(:,3)*sigma(3,i)
-              end do
-              hr=alpha*rot
-              associate(t=>work%txbuf, s=>work%txt)
-              do j=1,nclose
-                u(1)=t(1,j)-origin(1)
-                u(2)=t(2,j)-origin(2)
-                u(3)=t(3,j)-origin(3)
-                s(1,j)=hr(1,1)*u(1)+hr(1,2)*u(2)+hr(1,3)*u(3)
-                s(2,j)=hr(2,1)*u(1)+hr(2,2)*u(2)+hr(2,3)*u(3)
-                s(3,j)=hr(3,1)*u(1)+hr(3,2)*u(2)+hr(3,3)*u(3)
-              end do
-              end associate
-              if (traction) then
-                k=int(work%ptr(nlevel))
-                associate(ids=>work%ids, s=>work%tnxbuf)
-                do j=1,nclose
-                  id=ids(k+j)
-                  s(1,j)=rot(1,1)*tnx(1,id)+rot(1,2)*tnx(2,id)+rot(1,3)*tnx(3,id)
-                  s(2,j)=rot(2,1)*tnx(1,id)+rot(2,2)*tnx(2,id)+rot(2,3)*tnx(3,id)
-                  s(3,j)=rot(3,1)*tnx(1,id)+rot(3,2)*tnx(2,id)+rot(3,3)*tnx(3,id)
-                end do
-                end associate
-              end if
-              call qa_sto3d_build_fit_r64(ikernel,sxt,snxt,ru,rv,work%local_edge,work%local_deriv,ref%du,ref%dv, &
-                   ref%edge_p,1,f,cf,ef,vf)
-              call qa_sto3d_edge_integration_r64(ikernel,nclose,work%txt,work%tnxbuf,work%local_edge,work%local_deriv,1, &
-                   cf,ef,vf,ref%tgl5,work%rfc,work%troot,depth,work%correction,work%w1,work%omega,work%potbuf, &
-                   work%moments)
-              factor=orientation/(4*pi)
-              if (sto_slp) factor=1/(8*pi*alpha)
-              if (sto_slpn) factor=1/(4*pi)
-              if (sto_dlpn) factor=orientation*alpha/(4*pi)
-              hr=factor*rot
-              k=int(work%ptr(nlevel))
-              associate(ids=>work%ids, buf=>work%potbuf)
-              do j=1,nclose
-                id=ids(k+j)
-                u=buf(3*j-2:3*j)
-                pot(1,id)=hr(1,1)*u(1)+hr(2,1)*u(2)+hr(3,1)*u(3)
-                pot(2,id)=hr(1,2)*u(1)+hr(2,2)*u(2)+hr(3,2)*u(3)
-                pot(3,id)=hr(1,3)*u(1)+hr(2,3)*u(2)+hr(3,3)*u(3)
-              end do
-              end associate
-            end block
-            exit near
-          end if
-          if (helm) then
-            ! Laplace rows for the ten unit densities, then the smooth factors
-            ! and remainder of the split, both in the local frame, where the
-            ! wavenumber is zpars(1)/alpha.
-            block
-              use lp_helm3d_close_mod, only: lp_helm3dslp_split_apply_r64 => lp4_helm3dslp_split_apply_r64, &
-                   lp_helm3ddlp_split_apply_r64 => lp4_helm3ddlp_split_apply_r64, &
-                   lp_helm3dslpn_split_apply_r64 => lp4_helm3dslpn_split_apply_r64, &
-                   lp_helm3ddlpn_split_apply_r64 => lp4_helm3ddlpn_split_apply_r64
-              real(r64) :: rhs10(25,n), phi10(25,n), rows(nout,n,nclose), rowsd(n,merge(nclose,1_int64,dlpn)), swt(n)
-              complex(r64) :: zk, zu(3)
-
-              rhs10=0
-              if (slp.or.slpn) then
-                do i=1,n
-                  rhs10(n+i,i)=-1
-                end do
-              else
-                do i=1,n
-                  rhs10(i,i)=1
-                end do
-                rhs10(2*n+1:,:)=ref%edge_p(qa_lap3d_fit_nodes,:)
-              end if
-              call qa_lap3d_build_fit_r64(sxt,snxt,work%local_edge,n,rhs10,phi10)
-              hr=alpha*rot
-              associate(t=>work%txbuf, s=>work%txt)
-              do j=1,nclose
-                u(1)=t(1,j)-origin(1)
-                u(2)=t(2,j)-origin(2)
-                u(3)=t(3,j)-origin(3)
-                s(1,j)=hr(1,1)*u(1)+hr(1,2)*u(2)+hr(1,3)*u(3)
-                s(2,j)=hr(2,1)*u(1)+hr(2,2)*u(2)+hr(2,3)*u(3)
-                s(3,j)=hr(3,1)*u(1)+hr(3,2)*u(2)+hr(3,3)*u(3)
-              end do
-              end associate
-              if (slp.or.dlp) then
-                call qa_lap3dslp_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi10,ref%tgl5, &
-                     work%w1,work%omega,rows,work%moments)
-              else if (slpn) then
-                call qa_lap3ddlpn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi10,ref%tgl5, &
-                     w1=work%w1,omega=work%omega,grad=rows,moments=work%moments)
-              else
-                call qa_lap3ddlpn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi10,ref%tgl5, &
-                     work%rfc,work%troot,work%correction,work%w1,work%omega,rows,work%moments)
-                call qa_lap3dslp_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi10, &
-                     ref%tgl5,work%w1,work%omega,rowsd,work%moments)
-              end if
-              zk=zpars(1)/alpha
-              swt=alpha**2*sw
-              if (slp) then
-                call lp_helm3dslp_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
-                     rows,rowsd,zsigma,work%zpotbuf)
-                factor=1/(4*pi*alpha)
-              else if (dlp) then
-                call lp_helm3ddlp_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
-                     rows,rowsd,zsigma,work%zpotbuf)
-                factor=orientation/(4*pi)
-              else if (slpn) then
-                call lp_helm3dslpn_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
-                     rows,rowsd,zsigma,work%zpotbuf)
-                factor=1/(4*pi)
-              else
-                call lp_helm3ddlpn_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
-                     rows,rowsd,zsigma,work%zpotbuf)
-                factor=orientation*alpha/(4*pi)
-              end if
-              k=int(work%ptr(nlevel))
-              hr=factor*rot
-              associate(ids=>work%ids, buf=>work%zpotbuf)
-              if (nout==1) then
-                do j=1,nclose
-                  zpot(1,ids(k+j))=factor*buf(j)
-                end do
-              else
-                do j=1,nclose
-                  id=ids(k+j)
-                  zu=buf(3*j-2:3*j)
-                  zpot(1,id)=hr(1,1)*zu(1)+hr(2,1)*zu(2)+hr(3,1)*zu(3)
-                  zpot(2,id)=hr(1,2)*zu(1)+hr(2,2)*zu(2)+hr(3,2)*zu(3)
-                  zpot(3,id)=hr(1,3)*zu(1)+hr(2,3)*zu(2)+hr(3,3)*zu(3)
-                end do
-              end if
-              end associate
-            end block
-            exit near
-          end if
-          rhs=0
-          if (slp) then
-            do i=1,n
-              rhs(n+i,1)=-sigma(1,i)
-            end do
-          else
-            do i=1,n
-              rhs(i,1)=sigma(1,i)
-              do k=1,size(qa_lap3d_fit_nodes)
-                rhs(2*n+k,1)=rhs(2*n+k,1)+ref%edge_p(qa_lap3d_fit_nodes(k),i)*sigma(1,i)
-              end do
-            end do
-          end if
-          call qa_lap3d_build_fit_r64(sxt,snxt,work%local_edge,1,rhs,phi)
-
-          hr=alpha*rot
-          associate(t=>work%txbuf, s=>work%txt)
-          do j=1,nclose
-            u(1)=t(1,j)-origin(1)
-            u(2)=t(2,j)-origin(2)
-            u(3)=t(3,j)-origin(3)
-            s(1,j)=hr(1,1)*u(1)+hr(1,2)*u(2)+hr(1,3)*u(3)
-            s(2,j)=hr(2,1)*u(1)+hr(2,2)*u(2)+hr(2,3)*u(3)
-            s(3,j)=hr(3,1)*u(1)+hr(3,2)*u(2)+hr(3,3)*u(3)
-          end do
-          end associate
-          if (slp) then
-            call qa_lap3dslp_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,phi,ref%tgl5, &
-                 work%w1,work%omega,work%potbuf,work%moments)
-            factor=1/(4*pi*alpha)
-            k=int(work%ptr(nlevel))
-            associate(ids=>work%ids, buf=>work%potbuf)
-            do j=1,nclose
-              pot(1,ids(k+j))=factor*buf(j)
-            end do
-            end associate
-          else if (dlpn) then
-            call qa_lap3ddlpn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,phi,ref%tgl5, &
-                 work%rfc,work%troot,work%correction,work%w1,work%omega,work%potbuf,work%moments)
-            hr=orientation*alpha/(4*pi)*rot
-            k=int(work%ptr(nlevel))
-            associate(ids=>work%ids, buf=>work%potbuf)
-            do j=1,nclose
-              id=ids(k+j)
-              u=buf(3*j-2:3*j)
-              pot(1,id)=hr(1,1)*u(1)+hr(2,1)*u(2)+hr(3,1)*u(3)
-              pot(2,id)=hr(1,2)*u(1)+hr(2,2)*u(2)+hr(3,2)*u(3)
-              pot(3,id)=hr(1,3)*u(1)+hr(2,3)*u(2)+hr(3,3)*u(3)
-            end do
-            end associate
-          else
-            call qa_lap3ddlpnn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,phi,ref%tgl5, &
-                 work%rfc,work%troot,work%correction,work%w1,work%omega,work%potbuf,work%moments)
-            ! Rotated back, R^T H R, H from xx, xy, xz, yy, yz and zz: column k
-            ! of back is the image of entry k.
-            do k=1,6
-              do i=1,6
-                back(i,k)=rot(row(k),row(i))*rot(col6(k),col6(i))
-                if (row(k)/=col6(k)) back(i,k)=back(i,k)+rot(col6(k),row(i))*rot(row(k),col6(i))
-              end do
-            end do
-            back=orientation*alpha**2/(4*pi)*back
-            k=int(work%ptr(nlevel))
-            associate(ids=>work%ids, buf=>work%potbuf)
-            do j=1,nclose
-              h=back(:,1)*buf(6*j-5)
-              do i=2,6
-                h=ieee_fma(back(:,i),buf(6*j-6+i),h)
-              end do
-              pot(:,ids(k+j))=h
-            end do
-            end associate
-          end if
-        end block
-        exit near
-      end if
-
-      ! The close-panel precomputation of rrq16_apply_r64 with the order-4 fit.
-      block
-        real(r64) :: R(3,3), c(3), alpha, c0(3), u(3), v(3), e1(3), e3(3), lowest, sxt(3,n), f(3,n,1)
-
-        ! 5.5. Construct the local frame and lower the origin below the VR nodes.
-        c0=sum(vertex,dim=2)/3
-        u=vertex(:,2)-vertex(:,1)
-        v=vertex(:,3)-vertex(:,1)
+      harmonic=helm.or..not.(dlp.or.slpn)
+      origin=(vertex(:,1)+vertex(:,2)+vertex(:,3))/3
+      e1=vertex(:,1)-origin
+      if (harmonic) then
+        e3=qhat
+        e1=e1-(e1(1)*e3(1)+e1(2)*e3(2)+e1(3)*e3(3))*e3
+      else
         e3=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
         e3=e3/sqrt(sum(e3**2))
-        e1=(vertex(:,1)-c0)/sqrt(sum((vertex(:,1)-c0)**2))
-        R(1,:)=e1
-        R(2,:)=[e3(2)*e1(3)-e3(3)*e1(2),e3(3)*e1(1)-e3(1)*e1(3),e3(1)*e1(2)-e3(2)*e1(1)]
-        R(3,:)=e3
-        alpha=offset_factor/sqrt(2*sum(sw))
-        lowest=huge(1._r64)
+      end if
+      e1=e1/sqrt(sum(e1**2))
+      rot(1,:)=e1
+      rot(2,:)=[e3(2)*e1(3)-e3(3)*e1(2),e3(3)*e1(1)-e3(1)*e1(3),e3(1)*e1(2)-e3(2)*e1(1)]
+      rot(3,:)=e3
+      alpha=offset_factor/sqrt(2*sum(sw))
+      if (harmonic) then
+        factor=0
         do i=1,n
-          lowest=min(lowest,e3(1)*(sx(1,i)-c0(1))+e3(2)*(sx(2,i)-c0(2))+e3(3)*(sx(3,i)-c0(3)))
+          u=sx(:,i)-origin
+          factor=factor+(u(1)*e3(1)+u(2)*e3(2)+u(3)*e3(3))
         end do
-        c=c0-offset_factor*max(0._r64,-lowest)*e3
-        frame=[R(:,1),R(:,2),R(:,3),c,alpha]
+        origin=origin+factor/n*e3
+      else
+        factor=huge(1._r64)
+        do i=1,n
+          u=sx(:,i)-origin
+          factor=min(factor,e3(1)*u(1)+e3(2)*u(2)+e3(3)*u(3))
+        end do
+        origin=origin-offset_factor*max(0._r64,-factor)*e3
+      end if
 
-        ! 5.6. Fit this density once at the local VR4 nodes: build the
-        ! quaternion fit matrix, factor its adjoint and solve.
+      do i=1,n
+        u=sx(:,i)-origin
+        sxt(:,i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
+      end do
+      if (harmonic) then
         do i=1,n
-          u=sx(:,i)-c
-          sxt(:,i)=alpha*(R(:,1)*u(1)+R(:,2)*u(2)+R(:,3)*u(3))
+          v=snx(:,i)
+          snxt(:,i)=orientation*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
         end do
-        if (slpn) then
+      end if
+
+      do e=1,3
+        do i=1,g
+          u=work%edge(:,i,e)-origin
+          v=work%deriv(:,i,e)
+          work%local_edge(:,(e-1)*g+i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
+          work%local_deriv(:,(e-1)*g+i)=alpha*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
+        end do
+      end do
+
+      if (stokes) then
+        do i=1,n
+          u=alpha*rts(:,i)
+          v=alpha*rps(:,i)
+          ru(:,i)=rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3)
+          rv(:,i)=rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3)
+          f(:,i,1)=rot(:,1)*sigma(1,i)+rot(:,2)*sigma(2,i)+rot(:,3)*sigma(3,i)
+        end do
+        call qa_sto3d_build_fit_r64(ikernel,sxt,snxt,ru,rv,work%local_edge,work%local_deriv,ref%du,ref%dv, &
+             ref%edge_p,1,f,cf,ef,vf)
+      else if (harmonic) then
+        nc=merge(n,1,helm)
+        rhs(:,:nc)=0
+        if (helm.and.(slp.or.slpn)) then
           do i=1,n
-            v=-orientation*sigma(1,i)*snx(:,i)
-            f(:,i,1)=R(:,1)*v(1)+R(:,2)*v(2)+R(:,3)*v(3)
+            rhs(n+i,i)=-1
           end do
-          call qa_lap3dslpn_build_fit_r64(sxt,1,f,a)
+        else if (helm) then
+          do i=1,n
+            rhs(i,i)=1
+          end do
+          rhs(2*n+1:,:)=ref%edge_p(qa_lap3d_fit_nodes,:)
+        else if (slp) then
+          do i=1,n
+            rhs(n+i,1)=-sigma(1,i)
+          end do
         else
-          call qa_lap3ddlp_build_fit_r64(sxt,work%src(:,10),a(:,:,1))
-        end if
-
-        ! 5.7. Pack the base GL nodes of all three edges in the patch frame.
-        do e=1,3
-          do i=1,g
-            u=work%edge(:,i,e)-c
-            v=work%deriv(:,i,e)
-            work%local_edge(:,(e-1)*g+i)=alpha*(R(:,1)*u(1)+R(:,2)*u(2)+R(:,3)*u(3))
-            work%local_deriv(:,(e-1)*g+i)=alpha*(R(:,1)*v(1)+R(:,2)*v(2)+R(:,3)*v(3))
+          do i=1,n
+            rhs(i,1)=sigma(1,i)
+            do k=1,size(qa_lap3d_fit_nodes)
+              rhs(2*n+k,1)=rhs(2*n+k,1)+ref%edge_p(qa_lap3d_fit_nodes(k),i)*sigma(1,i)
+            end do
           end do
+        end if
+        call qa_lap3d_build_fit_r64(sxt,snxt,work%local_edge,nc,rhs,phi)
+      else if (slpn) then
+        do i=1,n
+          v=-orientation*sigma(1,i)*snx(:,i)
+          f(:,i,1)=rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3)
         end do
-      end block
+        call qa_lap3dslpn_build_fit_r64(sxt,1,f,a)
+      else
+        call qa_lap3ddlp_build_fit_r64(sxt,work%src(:,10),a(:,:,1))
+      end if
 
-      ! 6. Evaluate the Laplace DLP or SLPn at the packed near and self targets.
-      block
-        use quatapprox, only: qa_lap3ddlp_edge_integration_r64, qa_lap3dslpn_edge_integration_r64
-        real(r64), parameter :: pi=acos(-1._r64)
-        real(r64) :: rot(3,3), hr(3,3), origin(3), alpha, r(3)
+      at=work%ptr(nlevel)
+      associate(txc=>work%txbuf(:,:nclose), rfc=>work%rfc(:,:nclose), troot=>work%troot(:,:nclose), &
+           correction=>work%correction(:,:,:nclose), &
+           w1=>work%w1(:,:,:nclose), w3=>work%w3(:,:,:nclose), w5=>work%w5(:,:,:nclose), moments=>work%moments(:,:,:nclose), &
+           omega=>work%omega(:nclose))
+      associate(ids=>work%ids)
+      do j=1,nclose
+        id=ids(at+j)
+        txc(1,j)=tx(1,id)
+        txc(2,j)=tx(2,id)
+        txc(3,j)=tx(3,id)
+      end do
+      end associate
 
-        rot(:,1)=frame(1:3)
-        rot(:,2)=frame(4:6)
-        rot(:,3)=frame(7:9)
-        origin=frame(10:12)
-        alpha=frame(13)
+      call linepot_build_ssq_weights_r64(nclose,txc,3_int64,work%edge,ref%legmat,1.e-9_r64, &
+           gl5,ref%tgl5,ref%wgl5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,w3,w5,correction,ref%nq)
 
-        ! 6.1. Move the targets to the local frame.
-        hr=alpha*rot
-        associate(t=>work%txbuf, s=>work%txt)
+      endpoints(:,1,:)=vertex(:,[3,1,2])
+      endpoints(:,2,:)=vertex
+      omega=0
+      call solidangle_evaluate_solid_angle_integral_fast_r64(nclose,txc,3_int64,work%edge5,work%deriv5,endpoints, &
+           qhat,ref%tgl5,ref%wgl5,ref%legmat5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,omega, &
+           ref%nq,ref%uniform,moments,alpha)
+      do j=1,nclose
+        if (self(work%ids(at+j)).and.(npanel==1.or.omega(j)<-pi)) omega(j)=omega(j)+2*pi
+      end do
+      end associate
+
+      hr=alpha*rot
+      associate(t=>work%txbuf, s=>work%txt)
+      do j=1,nclose
+        u(1)=t(1,j)-origin(1)
+        u(2)=t(2,j)-origin(2)
+        u(3)=t(3,j)-origin(3)
+        s(1,j)=hr(1,1)*u(1)+hr(1,2)*u(2)+hr(1,3)*u(3)
+        s(2,j)=hr(2,1)*u(1)+hr(2,2)*u(2)+hr(2,3)*u(3)
+        s(3,j)=hr(3,1)*u(1)+hr(3,2)*u(2)+hr(3,3)*u(3)
+      end do
+      end associate
+      if (traction) then
+        associate(ids=>work%ids, s=>work%tnxbuf)
         do j=1,nclose
-          r(1)=t(1,j)-origin(1)
-          r(2)=t(2,j)-origin(2)
-          r(3)=t(3,j)-origin(3)
-          s(1,j)=hr(1,1)*r(1)+hr(1,2)*r(2)+hr(1,3)*r(3)
-          s(2,j)=hr(2,1)*r(1)+hr(2,2)*r(2)+hr(2,3)*r(3)
-          s(3,j)=hr(3,1)*r(1)+hr(3,2)*r(2)+hr(3,3)*r(3)
+          id=ids(at+j)
+          s(1,j)=rot(1,1)*tnx(1,id)+rot(1,2)*tnx(2,id)+rot(1,3)*tnx(3,id)
+          s(2,j)=rot(2,1)*tnx(1,id)+rot(2,2)*tnx(2,id)+rot(2,3)*tnx(3,id)
+          s(3,j)=rot(3,1)*tnx(1,id)+rot(3,2)*tnx(2,id)+rot(3,3)*tnx(3,id)
         end do
         end associate
-        if (slpn) then
-          call qa_lap3dslpn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,a,ref%tgl5, &
-               work%w1,work%omega,work%potbuf,work%moments)
-          hr=-1/(4*pi)*rot
-          k=int(work%ptr(nlevel))
-          associate(ids=>work%ids, buf=>work%potbuf)
-          do j=1,nclose
-            id=ids(k+j)
-            r=buf(3*j-2:3*j)
-            pot(1,id)=hr(1,1)*r(1)+hr(2,1)*r(2)+hr(3,1)*r(3)
-            pot(2,id)=hr(1,2)*r(1)+hr(2,2)*r(2)+hr(3,2)*r(3)
-            pot(3,id)=hr(1,3)*r(1)+hr(2,3)*r(2)+hr(3,3)*r(3)
-          end do
-          end associate
-          exit near
-        end if
+      end if
 
-        ! 6.2. The edge integrals of the translated fields over R and the solid
-        ! angle's term. Integration by parts leaves 1/R alone, so the weights
-        ! w1 need no remainder.
-        call qa_lap3ddlp_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,a,ref%tgl5, &
+      if (stokes) then
+        call qa_sto3d_translate_edge_integrand_r64(ikernel,nclose,work%txt,work%tnxbuf,work%local_edge,work%local_deriv,1, &
+             cf,ef,vf,ref%tgl5,work%rfc,work%troot,depth,work%correction,work%w1,work%omega,work%potbuf, &
+             work%moments)
+      else if (helm) then
+        block
+          real(r64) :: rows(nout,n,nclose), rowsd(n,merge(nclose,1_int64,dlpn)), swt(n)
+          complex(r64) :: zk
+
+          if (slp.or.dlp) then
+            call qa_lap3dslp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+                 work%w1,work%omega,rows,work%moments)
+          else if (slpn) then
+            call qa_lap3ddlpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+                 w1=work%w1,omega=work%omega,grad=rows,moments=work%moments)
+          else
+            call qa_lap3ddlpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+                 work%rfc,work%troot,work%correction,work%w1,work%omega,rows,work%moments)
+            call qa_lap3dslp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi, &
+                 ref%tgl5,work%w1,work%omega,rowsd,work%moments)
+          end if
+
+          zk=zpars(1)/alpha
+          swt=alpha**2*sw
+          if (slp) then
+            call lp_helm3dslp_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
+                 rows,rowsd,zsigma,work%zpotbuf)
+          else if (dlp) then
+            call lp_helm3ddlp_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
+                 rows,rowsd,zsigma,work%zpotbuf)
+          else if (slpn) then
+            call lp_helm3dslpn_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
+                 rows,rowsd,zsigma,work%zpotbuf)
+          else
+            call lp_helm3ddlpn_split_apply_r64(nclose,work%txt,nv,sxt,snxt,swt,zk,work%factors(1,nlevel+1,leaf), &
+                 rows,rowsd,zsigma,work%zpotbuf)
+          end if
+        end block
+      else if (dlpnn) then
+        call qa_lap3ddlpnn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,phi,ref%tgl5, &
+             work%rfc,work%troot,work%correction,work%w1,work%omega,work%potbuf,work%moments)
+      else if (dlpn) then
+        call qa_lap3ddlpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,phi,ref%tgl5, &
+             work%rfc,work%troot,work%correction,work%w1,work%omega,work%potbuf,work%moments)
+      else if (slpn) then
+        call qa_lap3dslpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,a,ref%tgl5, &
              work%w1,work%omega,work%potbuf,work%moments)
-        orientation=-orientation/(4*pi)
-        k=int(work%ptr(nlevel))
+      else if (slp) then
+        call qa_lap3dslp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,phi,ref%tgl5, &
+             work%w1,work%omega,work%potbuf,work%moments)
+      else
+        call qa_lap3ddlp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,1,a,ref%tgl5, &
+             work%w1,work%omega,work%potbuf,work%moments)
+      end if
+
+      if (slp) then
+        factor=1/(4*pi*alpha)
+      else if (sto_slp) then
+        factor=1/(8*pi*alpha)
+      else if (slpn.or.sto_slpn) then
+        factor=1/(4*pi)
+      else if (dlpn.or.sto_dlpn) then
+        factor=orientation*alpha/(4*pi)
+      else if (dlpnn) then
+        factor=orientation*alpha**2/(4*pi)
+      else
+        factor=orientation/(4*pi)
+      end if
+      if (.not.harmonic) factor=-factor
+      hr=factor*rot
+      if (helm) then
+        associate(ids=>work%ids, buf=>work%zpotbuf)
+        if (nout==1) then
+          do j=1,nclose
+            zpot(1,ids(at+j))=factor*buf(j)
+          end do
+        else
+          do j=1,nclose
+            id=ids(at+j)
+            zu=buf(3*j-2:3*j)
+            zpot(1,id)=hr(1,1)*zu(1)+hr(2,1)*zu(2)+hr(3,1)*zu(3)
+            zpot(2,id)=hr(1,2)*zu(1)+hr(2,2)*zu(2)+hr(3,2)*zu(3)
+            zpot(3,id)=hr(1,3)*zu(1)+hr(2,3)*zu(2)+hr(3,3)*zu(3)
+          end do
+        end if
+        end associate
+      else if (dlpnn) then
+        do k=1,6
+          do i=1,6
+            back(i,k)=rot(hrow(k),hrow(i))*rot(hcol(k),hcol(i))
+            if (hrow(k)/=hcol(k)) back(i,k)=back(i,k)+rot(hcol(k),hrow(i))*rot(hrow(k),hcol(i))
+          end do
+        end do
+        back=factor*back
         associate(ids=>work%ids, buf=>work%potbuf)
         do j=1,nclose
-          pot(1,ids(k+j))=orientation*buf(j)
+          h=back(:,1)*buf(6*j-5)
+          do i=2,6
+            h=ieee_fma(back(:,i),buf(6*j-6+i),h)
+          end do
+          pot(:,ids(at+j))=h
         end do
         end associate
-      end block
+      else if (nout==3) then
+        associate(ids=>work%ids, buf=>work%potbuf)
+        do j=1,nclose
+          id=ids(at+j)
+          u=buf(3*j-2:3*j)
+          pot(1,id)=hr(1,1)*u(1)+hr(2,1)*u(2)+hr(3,1)*u(3)
+          pot(2,id)=hr(1,2)*u(1)+hr(2,2)*u(2)+hr(3,2)*u(3)
+          pot(3,id)=hr(1,3)*u(1)+hr(2,3)*u(2)+hr(3,3)*u(3)
+        end do
+        end associate
+      else
+        associate(ids=>work%ids, buf=>work%potbuf)
+        do j=1,nclose
+          pot(1,ids(at+j))=factor*buf(j)
+        end do
+        end associate
+      end if
     end block near
     end associate
 
@@ -1750,26 +1423,32 @@ contains
     end if
   end subroutine rrq4_apply_r64
 
-  ! Matrix for one VR4 source patch and the m supplied targets.
-  ! Supply A for a real kernel or zA for a complex kernel. Components
-  ! vary fastest, matching sigma(nin,10) and pot(nout,m) in rrq4_apply_r64.
-  ! Entry ((i-1)*nout+b, (j-1)*nin+a) maps component a at source node j
-  ! to component b at target i. Laplace DLP and SLP use nin=nout=1 and A(m,10).
-  ! Laplace SLPn and DLPn use nin=1, nout=3 and A(3*m,10) in xyz order per target.
-  ! Laplace DLPnn uses nin=1, nout=6 and A(6*m,10) in xx, xy, xz, yy, yz, zz order.
-  ! Helmholtz SLP and DLP use nin=nout=1, complex wavenumber zpars(1) and zA(m,10).
-  ! Helmholtz SLPn and DLPn use nin=1, nout=3, zpars(1) and zA(3*m,10) in xyz order per target.
-  ! Stokes SLP, DLP, SLPn and DLPn use nin=nout=3 and A(3*m,30) with xyz components at each node.
-  ! Stokes SLPn and DLPn require tnx(3,m) and return traction. Stokes SLP uses unit viscosity.
-  ! Assemble mid, near and self rows in the original target order.
   subroutine rrq4_matrix_r64(ikernel, m, tx, self, sx, snx, sw, rts, rps, &
                              nin, nout, ref, work, timeinfo, info, &
                              A, zA, rpars, zpars, tnx, &
                              r_vert, sxbd, sxbd_deriv)
-    use lp_lap3d_mod, only: lp_lap3ddlp_paired_matrix_r64, lp_lap3dslp_paired_matrix_r64, &
-         lp_lap3dslpn_paired_matrix_r64, lp_lap3ddlpn_paired_matrix_r64, lp_lap3ddlpnn_paired_matrix_r64
-    use lp_sto3d_mod, only: lp_sto3ddlp_paired_matrix_r64, lp_sto3dslp_paired_matrix_r64, &
-         lp_sto3dslpn_paired_matrix_r64, lp_sto3ddlpn_paired_matrix_r64
+    use lp_lap3d_mod, only: lp_lap3ddlp_paired_matrix_r64, lp_lap3dslp_paired_matrix_r64, lp_lap3dslpn_paired_matrix_r64, &
+         lp_lap3ddlpn_paired_matrix_r64, lp_lap3ddlpnn_paired_matrix_r64
+    use lp_sto3d_mod, only: lp_sto3ddlp_paired_matrix_r64, lp_sto3dslp_paired_matrix_r64, lp_sto3dslpn_paired_matrix_r64, &
+         lp_sto3ddlpn_paired_matrix_r64
+    use lp_helm3d_mod, only: lp_helm3ddlp_paired_matrix_r64 => lp4_helm3ddlp_paired_matrix_r64, &
+         lp_helm3dslp_paired_matrix_r64 => lp4_helm3dslp_paired_matrix_r64, &
+         lp_helm3dslpn_paired_matrix_r64 => lp4_helm3dslpn_paired_matrix_r64, &
+         lp_helm3ddlpn_paired_matrix_r64 => lp4_helm3ddlpn_paired_matrix_r64
+    use lp_helm3d_close_mod, only: lp_helm3dslp_split_r64 => lp4_helm3dslp_split_r64, &
+         lp_helm3ddlp_split_r64 => lp4_helm3ddlp_split_r64, lp_helm3dslpn_split_r64 => lp4_helm3dslpn_split_r64, &
+         lp_helm3ddlpn_split_r64 => lp4_helm3ddlpn_split_r64
+    use patchgeom, only: pg_route_r64=>pg4_route_r64, pg_interpolate_r64=>pg4_interpolate_r64, bernstein_rho, bernstein_rho_off
+    use quatapprox, only: qa_gemm, qa_lap3ddlp_build_fit_map_r64, qa_lap3d_build_fit_r64, qa_lap3d_fit_nodes, &
+         qa_sto3d_edge_translate_r64, &
+         qa_lap3ddlp_translate_edge_integrand_r64 => qa4_lap3ddlp_translate_edge_integrand_r64, &
+         qa_lap3dslp_translate_edge_integrand_r64 => qa4_lap3dslp_translate_edge_integrand_r64, &
+         qa_lap3dslpn_translate_edge_integrand_r64 => qa4_lap3dslpn_translate_edge_integrand_r64, &
+         qa_lap3ddlpn_translate_edge_integrand_r64 => qa4_lap3ddlpn_translate_edge_integrand_r64, &
+         qa_lap3ddlpnn_translate_edge_integrand_r64 => qa4_lap3ddlpnn_translate_edge_integrand_r64
+    use linepot_line_weights_mod, only: linepot_build_ssq_weights_r64
+    use solidangle, only: solidangle_evaluate_solid_angle_integral_fast_r64 => &
+         solidangle4_evaluate_solid_angle_integral_fast_r64
     integer, intent(in) :: ikernel, nin, nout
     integer(int64), intent(in) :: m
     real(r64), intent(in) :: tx(3,m)
@@ -1791,7 +1470,6 @@ contains
     integer(int64) :: nclose
     logical :: helm
     logical :: dlp, slp, slpn, dlpn, dlpnn, stokes, sto_dlp, sto_slp, sto_slpn, sto_dlpn, traction
-    ! The panels of a HAR patch, as in rrq16_mod.
     integer :: npanel, ipanel, leaf, i, b, p, e, k, idx, level, rule(nlevel)
     integer :: depth(maxpanel), cut_edge(maxpanel-1,maxpanel), branch(maxpanel-1,maxpanel), longest(maxpanel)
     real(r64) :: normal_ratio(maxpanel), eta(maxpanel), corner(3,3), corner_normal(3,3), gap2(3), chord2(3), height(nv)
@@ -1803,16 +1481,9 @@ contains
     real(r64), pointer, contiguous :: leaf_rows(:,:)
     integer :: nrow
     integer(int64) :: j
-    ! The Laplace rows, nlap per target: A, or for a Helmholtz kernel lap, with
-    ! x, y, z and the DLP for its DLPn. The Stokes kernels write A.
-    real(r64), pointer, contiguous :: Arows(:,:)
-    real(r64), allocatable, target :: lap(:)
-    integer :: nlap
+    real(r64) :: se(8,nhe), so(8,nho), mid_orient
     external :: dgemm
 
-    ! 1. Check ikernel, component counts and the required inputs and outputs.
-    ! The Laplace kernels take no parameters. The Helmholtz ones share the
-    ! Laplace flags up to step 8.
     helm=ikernel>=RRQ4_HELM3DDLP.and.ikernel<=RRQ4_HELM3DDLPN
     dlp=ikernel==RRQ4_LAP3DDLP.or.ikernel==RRQ4_HELM3DDLP
     slp=ikernel==RRQ4_LAP3DSLP.or.ikernel==RRQ4_HELM3DSLP
@@ -1840,22 +1511,7 @@ contains
     else
       if (nin/=1.or.nout/=merge(6,merge(3,1,slpn.or.dlpn),dlpnn)) return
     end if
-    nlap=merge(4,nout,helm.and.dlpn)
-    if (helm) then
-      call move_alloc(work%lap,lap)
-      if (allocated(lap)) then
-        if (size(lap,kind=int64)<nlap*m*nv) deallocate(lap)
-      end if
-      if (.not.allocated(lap)) then
-        allocate(lap(nlap*m*nv),stat=info)
-        if (info/=0) return
-      end if
-      Arows(1:nlap*m,1:nv)=>lap
-    else
-      Arows=>A
-    end if
 
-    ! Prepare source geometry only. Regular patches keep the original input arrays.
     npanel=1
     depth(1)=0
     do idx=1,int(nv)
@@ -1866,7 +1522,6 @@ contains
     info=-1
     i=1
     do while (npanel<maxpanel)
-      ! Rate the root once, then only the two children of the last cut.
       do b=1,min(npanel,2)
         p=merge(i,npanel,b==1)
         do idx=1,3
@@ -1893,15 +1548,11 @@ contains
         longest(p)=maxloc(chord2,dim=1)
         normal_ratio(p)=maxval(gap2)/har_normal_gap**2
 
-        ! Eta is the maximum distance to the corner plane divided by the
-        ! shortest altitude. It and normal_ratio are kept squared: they only
-        ! take part in comparisons.
         u=corner(:,2)-corner(:,1)
         v=corner(:,3)-corner(:,1)
         cross=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
         area=cross(1)**2+cross(2)**2+cross(3)**2
         if (.not.ieee_is_finite(area).or.area<=0) return
-        ! The distances times the normal's length, also at the edge midpoints.
         do idx=1,int(nv)
           height(idx)=cross(1)*(geo(1,idx,p)-corner(1,1))+cross(2)*(geo(2,idx,p)-corner(2,1))+cross(3)*(geo(3,idx,p)-corner(3,1))
         end do
@@ -1915,7 +1566,6 @@ contains
         if (.not.ieee_is_finite(eta(p))) return
       end do
 
-      ! Resolve excessive normal variation before selecting a leaf by eta.
       i=maxloc(normal_ratio(:npanel),dim=1)
       if (normal_ratio(i)<=1._r64) then
         i=maxloc(eta(:npanel),dim=1)
@@ -1923,10 +1573,8 @@ contains
       end if
       e=longest(i)
 
-      ! Rotate the longest edge to 3->1 before applying the canonical maps.
       samples=geo(:,ref%cycle_vr(:,e),i)
 
-      ! Keep the sequence of cyclic shifts and child maps for density transfer.
       level=depth(i)+1
       npanel=npanel+1
       cut_edge(:level-1,npanel)=cut_edge(:level-1,i)
@@ -1952,7 +1600,6 @@ contains
     pself=c_loc(self)
     orient=0
     if (npanel>1) then
-      ! Preserve the supplied normal orientation on all leaves.
       do idx=1,int(nv)
         u=rts(:,idx)
         v=rps(:,idx)
@@ -1962,13 +1609,10 @@ contains
       if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
       orient=sign(1._r64,orient)
 
-      ! The leaves see no self targets: a target on the parent can be well
-      ! separated from a leaf. A or zA holds one leaf's rows at a time.
       allocate(leaf_self(m),stat=info)
       if (info/=0) return
       leaf_self=.false.
       pself=c_loc(leaf_self)
-      ! One column per source node, the real and imaginary parts of zA in turn.
       nrow=nin*nout*int(m)
       if (helm) then
         nrow=2*nrow
@@ -2012,7 +1656,6 @@ contains
       end do
       info=0
 
-      ! Follow the same cyclic shifts and child maps as the leaf geometry.
       har_P(:,ref%cycle_vr(:,cut_edge(1,ipanel)))=ref%transfer(:,:,branch(1,ipanel))
       do level=2,depth(ipanel)
         har_P=matmul(ref%transfer(:,:,branch(level,ipanel)),har_P(ref%cycle_vr(:,cut_edge(level,ipanel)),:))
@@ -2021,78 +1664,15 @@ contains
 
     associate(sx=>px, snx=>pnx, sw=>pw, rts=>pts, rps=>pps)
 
-    ! 2. Classify the supplied targets as in the apply, by the positions relative to the
-    ! first node and the tangents there.
     do j=1,int(nv)
       work%src(j,1:3)=sx(:,j)-sx(:,1)
       work%src(j,4:6)=rts(:,j)
       work%src(j,7:9)=rps(:,j)
     end do
     block
-      use patchgeom, only: pg_route_r64, bernstein_rho, bernstein_rho_off
-      integer(int64) :: counts(nlevel+2)
-      real(r64), target :: surface(3,4)
-      real(r64) :: rt(3), rp(3), cross(3), det, z(nv), a(nv), b(nv), points(3,6), rho(nlevel)
-      logical :: thin
-      integer :: l
-
-      if (allocated(work%group)) then
-        if (size(work%ids,kind=int64)<m) deallocate(work%group,work%ids)
-      end if
-      if (.not.allocated(work%group)) then
-        allocate(work%group((nlevel+3)*(m+3)),work%ids(m),stat=info)
-        if (info/=0) return
-      end if
-      thin=dlp.or.sto_dlp.or.sto_slpn
-      rho=bernstein_rho(:,ikernel)
-      det=1
-      if (thin) then
-        rt=work%src(1,4:6)
-        rp=work%src(1,7:9)
-        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        det=sqrt(sum(cross**2))
-        surface(:,1)=[rp(2)*cross(3)-rp(3)*cross(2),rp(3)*cross(1)-rp(1)*cross(3),rp(1)*cross(2)-rp(2)*cross(1)]/det**2
-        surface(:,2)=[cross(2)*rt(3)-cross(3)*rt(2),cross(3)*rt(1)-cross(1)*rt(3),cross(1)*rt(2)-cross(2)*rt(1)]/det**2
-        surface(:,3)=cross/(off_height*det*sqrt(0.5_r64*det))
-        z=work%src(:,1)*surface(1,3)+work%src(:,2)*surface(2,3)+work%src(:,3)*surface(3,3)
-        do l=1,3
-          surface(l,4)=sum(ref%curvature(:,l)*z)
-        end do
-        ! The quadric leaves out the patch's cubic terms, which grow as the cube
-        ! of the distance. Where they pass 1.5 times the height allowed at
-        ! sqrt(1.5 area), the test says nothing and every target takes the
-        ! wider cutoffs.
-        a=work%src(:,1)*surface(1,1)+work%src(:,2)*surface(2,1)+work%src(:,3)*surface(3,1)
-        b=work%src(:,1)*surface(1,2)+work%src(:,2)*surface(2,2)+work%src(:,3)*surface(3,2)
-        z=(z-a*(surface(1,4)*a+surface(2,4)*b)-surface(3,4)*b**2)**2
-        if (.not.ref%cubic*(sum(z(:5))+sum(z(6:)))<=2.25_r64) then
-          thin=.false.
-          rho=bernstein_rho_off(:,ikernel)
-        end if
-      end if
-      points=0
-      do i=1,int(nv)
-        do l=1,3
-          points(:,l)=points(:,l)+work%src(i,1:3)*ref%corners(l,i)
-          points(:,l+3)=points(:,l+3)+work%src(i,1:3)*ref%edge_mid(l,i)
-        end do
-      end do
-      call pg_route_r64(m,tx,tnx,sx(:,1),pself,points,rho,bernstein_rho_off(:,ikernel), &
-           merge(c_loc(surface),c_null_ptr,thin),1/(0.75_r64*det),merge(off_tilt,1._r64,sto_slpn),work%group,counts,work%ids)
-      work%ptr(0)=0
-      do l=1,nlevel+2
-        work%ptr(l)=work%ptr(l-1)+counts(l)
-      end do
-    end block
-
-    ! 3. Build the mid geometry of the levels with targets, as in the apply with unit
-    ! density.
-    block
-      use patchgeom, only: pg_interpolate_r64
-      integer :: j, k, lev, l, c, ja, jb
-      integer(int64) :: lo
-      real(r64) :: rt(3), rp(3), cross(3), orient
-      real(r64) :: src(4:7,nv), se(8,nhe), so(8,nho), he(3,nve+nv), ho(3,nvo+nv), even(nhe+1,3), odd(nho,3)
+      integer :: j, k, c, ja, jb
+      real(r64) :: rt(3), rp(3), cross(3)
+      real(r64) :: src(4:7,nv), he(3,nve+nv), ho(3,nvo+nv), even(nhe+1,3), odd(nho,3)
 
       if (.not.allocated(work%mid_sx)) then
         allocate(work%mid_sx(3,ref%mid(nrule)),work%mid_snx(3,ref%mid(nrule)), &
@@ -2102,22 +1682,19 @@ contains
         work%mid_one=1
       end if
 
-      ! Center positions before interpolation. Choose one orientation for the
-      ! whole patch so the refined normals agree with the supplied VR normals.
-      orient=0
+      mid_orient=0
       do j=1,int(nv)
         rt=rts(:,j)
         rp=rps(:,j)
         cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
-        orient=orient+dot_product(cross,snx(:,j))
+        mid_orient=mid_orient+dot_product(cross,snx(:,j))
         src(4:6,j)=cross
         src(7,j)=1
       end do
       info=-1
-      if (.not.ieee_is_finite(orient).or.abs(orient)<=0) return
-      orient=sign(1._r64,orient)
+      if (.not.ieee_is_finite(mid_orient).or.abs(mid_orient)<=0) return
+      mid_orient=sign(1._r64,mid_orient)
 
-      ! Degree-4 positions, then N and the density, by their even and odd parts.
       do j=1,int(nvo)
         ja=ref%pair_a(j,0)
         jb=ref%pair_b(j,0)
@@ -2136,8 +1713,6 @@ contains
         he(:,nve+j)=rts(:,ja)+rps(:,ja)
         ho(:,nvo+j)=rts(:,ja)-rps(:,ja)
       end do
-      ! Small products as loops: a library matmul costs more than its sums.
-      ! Fused, the three columns side by side.
       even=0
       odd=0
       do j=1,int(nve+nv),4
@@ -2171,36 +1746,62 @@ contains
       do j=int(nvo)+1,int(nve)
         se(4:7,j)=src(:,ref%pair_a(j,0))
       end do
-      ! The apply's sources, level by level. The normals carry
-      ! the weights; lp_lap3ddlp_paired_matrix_r64 applies 1/(4 pi).
-      info=-2
-      do lev=1,nlevel
-        l=rule(lev)
-        if (work%ptr(lev)==work%ptr(lev-1)) cycle
-        lo=ref%mid(l-1)+1
-        if (slp.or.slpn.or.sto_slp.or.sto_slpn) then
-          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
-               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
-               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(lo:),1._r64, &
-               x=work%mid_sx(:,lo:),q=work%mid_sw(lo:),info=k)
-        else
-          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
-               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
-               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(lo:),orient, &
-               x=work%mid_sx(:,lo:),nw=work%mid_snx(:,lo:),info=k)
-        end if
-        if (k/=0) return
-      end do
       info=0
     end block
 
-    ! 4. Multiply the even and odd blocks of the weighted kernel and P for each active level.
+    block
+      integer(int64) :: counts(nlevel+2)
+      real(r64), target :: surface(3,4)
+      real(r64) :: rt(3), rp(3), cross(3), det, z(nv), a(nv), b(nv), points(3,6), rho(nlevel)
+      logical :: thin
+      integer :: l
+
+      if (allocated(work%group)) then
+        if (size(work%ids,kind=int64)<m) deallocate(work%group,work%ids)
+      end if
+      if (.not.allocated(work%group)) then
+        allocate(work%group((nlevel+3)*(m+3)),work%ids(m),stat=info)
+        if (info/=0) return
+      end if
+      thin=dlp.or.sto_dlp.or.sto_slpn
+      rho=bernstein_rho(:,ikernel)
+      det=1
+      if (thin) then
+        rt=work%src(1,4:6)
+        rp=work%src(1,7:9)
+        cross=[rt(2)*rp(3)-rt(3)*rp(2),rt(3)*rp(1)-rt(1)*rp(3),rt(1)*rp(2)-rt(2)*rp(1)]
+        det=sqrt(sum(cross**2))
+        surface(:,1)=[rp(2)*cross(3)-rp(3)*cross(2),rp(3)*cross(1)-rp(1)*cross(3),rp(1)*cross(2)-rp(2)*cross(1)]/det**2
+        surface(:,2)=[cross(2)*rt(3)-cross(3)*rt(2),cross(3)*rt(1)-cross(1)*rt(3),cross(1)*rt(2)-cross(2)*rt(1)]/det**2
+        surface(:,3)=cross/(off_height*det*sqrt(0.5_r64*det))
+        z=work%src(:,1)*surface(1,3)+work%src(:,2)*surface(2,3)+work%src(:,3)*surface(3,3)
+        do l=1,3
+          surface(l,4)=sum(ref%curvature(:,l)*z)
+        end do
+        a=work%src(:,1)*surface(1,1)+work%src(:,2)*surface(2,1)+work%src(:,3)*surface(3,1)
+        b=work%src(:,1)*surface(1,2)+work%src(:,2)*surface(2,2)+work%src(:,3)*surface(3,2)
+        z=(z-a*(surface(1,4)*a+surface(2,4)*b)-surface(3,4)*b**2)**2
+        if (.not.ref%cubic*(sum(z(:5))+sum(z(6:)))<=2.25_r64) then
+          thin=.false.
+          rho=bernstein_rho_off(:,ikernel)
+        end if
+      end if
+      points=0
+      do i=1,int(nv)
+        do l=1,3
+          points(:,l)=points(:,l)+work%src(i,1:3)*ref%corners(l,i)
+          points(:,l+3)=points(:,l+3)+work%src(i,1:3)*ref%edge_mid(l,i)
+        end do
+      end do
+      call pg_route_r64(m,tx,tnx,sx(:,1),pself,points,rho,bernstein_rho_off(:,ikernel), &
+           merge(c_loc(surface),c_null_ptr,thin),1/(0.75_r64*det),merge(off_tilt,1._r64,sto_slpn),work%group,counts,work%ids)
+      work%ptr(0)=0
+      do l=1,nlevel+2
+        work%ptr(l)=work%ptr(l-1)+counts(l)
+      end do
+    end block
+
     direct: block
-      use lp_helm3d_mod, only: lp_helm3ddlp_paired_matrix_r64 => lp4_helm3ddlp_paired_matrix_r64, &
-           lp_helm3dslp_paired_matrix_r64 => lp4_helm3dslp_paired_matrix_r64, &
-           lp_helm3dslpn_paired_matrix_r64 => lp4_helm3dslpn_paired_matrix_r64, &
-           lp_helm3ddlpn_paired_matrix_r64 => lp4_helm3ddlpn_paired_matrix_r64
-      use quatapprox, only: qa_gemm
       integer :: lev, l, odd_start, col, c, comp, k
       complex(r64) :: ze, zo
       real(r64) :: tn(3,batch), h(9), hodd(9)
@@ -2219,8 +1820,6 @@ contains
         allocate(work%txbuf(3,batch),work%potbuf(batch),stat=info)
         if (info/=0) return
       end if
-      ! The Stokes 3 x 3 blocks are symmetric but for the DLPn's.
-      ! The Helmholtz rows keep real and imaginary parts apart.
       comp=merge(merge(9,6,sto_dlpn),merge(2,1,helm)*nout,stokes)
       if (allocated(work%Abuf)) then
         if (size(work%Abuf,1)<comp*batch) deallocate(work%Kbuf,work%Abuf)
@@ -2229,6 +1828,27 @@ contains
         allocate(work%Kbuf(comp*batch*maxval(ref%mid(1:nrule)-ref%mid(0:nrule-1))),work%Abuf(comp*batch,nv),stat=info)
         if (info/=0) return
       end if
+
+      do lev=1,nlevel
+        if (work%ptr(lev)==work%ptr(lev-1)) cycle
+
+        l=rule(lev)
+        lo=ref%mid(l-1)+1
+        info=-2
+        if (slp.or.slpn.or.sto_slp.or.sto_slpn) then
+          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
+               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
+               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(lo:),1._r64, &
+               x=work%mid_sx(:,lo:),q=work%mid_sw(lo:),info=k)
+        else
+          call pg_interpolate_r64(int(ref%neven(l),int64),int(ref%nodd(l),int64), &
+               size(ref%mid_p_even,1,int64),ref%mid_p_even(:,:,l),ref%mid_p_odd(:,:,l),se,so, &
+               ref%pair_a(:,l),ref%pair_b(:,l),ref%mid_w(lo:),mid_orient, &
+               x=work%mid_sx(:,lo:),nw=work%mid_snx(:,lo:),info=k)
+        end if
+        if (k/=0) return
+        info=0
+      end do
 
       do lev=1,nlevel
         l=rule(lev)
@@ -2240,8 +1860,6 @@ contains
             work%txbuf(:,j)=tx(:,work%ids(first+j-1))-sx(:,1)
           end do
 
-          ! Form sums and differences of independently weighted physical columns.
-          ! The two blocks share Kbuf and retain stride nt on the last batch.
           nrow=comp*nt
           if (traction) then
             do j=1,nt
@@ -2341,41 +1959,40 @@ contains
             cycle
           end if
 
-          ! Reconstruct the original VR4 columns while scattering target rows.
           do col=1,ref%nodd(0)
             do j=1,nt
               id=nout*(work%ids(first+j-1)-1)
               do c=1,nout
-                Arows(id+c,ref%pair_a(col,0))=work%Abuf(nout*(j-1)+c,col)+work%Abuf(nout*(j-1)+c,odd_start+col-1)
-                Arows(id+c,ref%pair_b(col,0))=work%Abuf(nout*(j-1)+c,col)-work%Abuf(nout*(j-1)+c,odd_start+col-1)
+                A(id+c,ref%pair_a(col,0))=work%Abuf(nout*(j-1)+c,col)+work%Abuf(nout*(j-1)+c,odd_start+col-1)
+                A(id+c,ref%pair_b(col,0))=work%Abuf(nout*(j-1)+c,col)-work%Abuf(nout*(j-1)+c,odd_start+col-1)
               end do
             end do
           end do
           do col=ref%nodd(0)+1,ref%neven(0)
             do j=1,nt
               id=nout*(work%ids(first+j-1)-1)
-              Arows(id+1:id+nout,ref%pair_a(col,0))=work%Abuf(nout*(j-1)+1:nout*j,col)
+              A(id+1:id+nout,ref%pair_a(col,0))=work%Abuf(nout*(j-1)+1:nout*j,col)
             end do
           end do
         end do
       end do
     end block direct
 
-    ! 5. For near and self targets, reconstruct missing vertices and edge data.
-    !    Prepare the patch frame, orientation, edge basis and Koornwinder fits once.
     nclose=work%ptr(nlevel+2)-work%ptr(nlevel)
     near: block
-      use quatapprox, only: qa_lap3ddlp_build_fit_map_r64
-      integer, parameter :: n=int(nv), nf=int(nv), g=int(gl), nbd=3*g
-      real(r64), parameter :: offset_factor=1.25_r64
-      logical :: have_edge, have_deriv
-      integer :: e, i, j, k, c
-      real(r64) :: vertex(3,3), bt(3*g,3), dt(3*g,3), c5(3,g)
-      real(r64) :: qhat(3), frame(13), orientation
-      integer :: depth, nmoment
+      integer, parameter :: n=int(nv), g=int(gl), nbd=3*g
+      real(r64), parameter :: offset_factor=1.25_r64, pi=acos(-1._r64)
+      integer, parameter :: hrow(6)=[1,1,1,2,2,3], hcol(6)=[1,2,3,2,3,3]
+      logical :: have_edge, have_deriv, harmonic
+      integer :: e, i, k, c, depth, nmoment
+      integer(int64) :: j, id, at, first, nt
+      real(r64) :: vertex(3,3), endpoints(3,2,3), bt(3*g,3), dt(3*g,3), c5(3,g)
+      real(r64) :: qhat(3), orientation, rot(3,3), hr(3,3), origin(3), alpha, factor, u(3), v(3), e1(3), e3(3)
+      real(r64) :: sxt(3,n), snxt(3,n), ru(3,n), rv(3,n), coeff(4,n,n), q(4), rhs(25,n), phi(25,n), h(6), back(6,6)
+      real(r64), allocatable :: rows(:,:,:), rowsd(:,:)
+      real(r64) :: tnt(3,nclose)
 
       if (nclose==0) exit near
-      ! Parent boundary data only apply to an unsplit patch.
       have_edge=npanel==1.and.present(sxbd)
       have_deriv=npanel==1.and.present(sxbd_deriv)
 
@@ -2388,10 +2005,6 @@ contains
       end if
       info=0
 
-      ! The remainders of 1/R^3 for the DLPn and DLPnn, and of 1/R^5 for the
-      ! DLPnn. The other kernels need 1/R alone. moments takes the integrals of
-      ! t^k over R, k=0:3, and over R^3 and R^5, k=0:5 or for the Stokes DLPn,
-      ! with numerators of higher degree, k=0:7.
       depth=merge(1,0,dlpn.or.dlpnn.or.sto_dlp.or.traction)+merge(1,0,dlpnn.or.sto_dlpn)
       nmoment=4+merge(8,6,sto_dlpn)*depth
       if (allocated(work%omega)) then
@@ -2405,6 +2018,13 @@ contains
         allocate(work%txbuf(3,nclose),work%potbuf(nclose),stat=info)
         if (info/=0) return
       end if
+      if (allocated(work%txt)) then
+        if (size(work%txt,2,int64)<nclose) deallocate(work%txt)
+      end if
+      if (.not.allocated(work%txt)) then
+        allocate(work%txt(3,nclose),stat=info)
+        if (info/=0) return
+      end if
       if (.not.allocated(work%omega)) then
         allocate(work%rfc(3,nclose),work%troot(3,nclose),work%correction(depth,3,nclose), &
              work%w1(gl5,3,nclose),work%w3(gl5,3,nclose),work%w5(gl5,3,nclose),work%moments(nmoment,3,nclose), &
@@ -2412,12 +2032,9 @@ contains
         if (info/=0) return
       end if
 
-      ! The first three columns of src are VR positions relative to sx(:,1).
       if (npanel==1.and.present(r_vert)) then
         vertex=r_vert
       else
-        ! Small products as loops: a BLAS call costs more than its sums.
-        ! Sources outside: the nine sums run side by side, in the same order.
         do i=1,3
           vertex(:,i)=sx(:,1)
         end do
@@ -2431,8 +2048,6 @@ contains
       if (have_edge) then
         work%edge=sxbd
       else
-        ! Positions and tangents at the 3g edge nodes, five sources to a
-        ! pass over them.
         bt=0
         dt=0
         do c=1,3
@@ -2464,7 +2079,6 @@ contains
           end do
         end do
       else
-        ! Center before differentiating.
         do e=1,3
           do i=1,g
             work%deriv(:,i,e)=0
@@ -2475,13 +2089,10 @@ contains
         end do
       end if
 
-      ! The GL5 edges from the GL4 positions and tangents, centered.
       do e=1,3
         do k=1,g
           c5(:,k)=work%edge(:,k,e)-sx(:,1)
         end do
-        ! Fused: each node's sum takes the base positions and tangents in
-        ! turn, the components side by side.
         do i=1,gl5
           do c=1,3
             work%edge5(c,i,e)=ieee_fma(ref%hermite5(i,g+4),work%deriv(c,4,e),ieee_fma(ref%hermite5(i,4),c5(c,4), &
@@ -2496,384 +2107,274 @@ contains
         end do
       end do
 
-      ! 5.1. Gauge direction of the solid angle: the mean VR normal, along the
-      ! vertex winding. The results return in the snx orientation.
-      block
-        real(r64) :: u(3), v(3)
+      qhat=sum(snx,dim=2)
+      qhat=qhat/sqrt(sum(qhat**2))
+      u=vertex(:,2)-vertex(:,1)
+      v=vertex(:,3)-vertex(:,1)
+      orientation=sign(1._r64,qhat(1)*(u(2)*v(3)-u(3)*v(2))+qhat(2)*(u(3)*v(1)-u(1)*v(3))+qhat(3)*(u(1)*v(2)-u(2)*v(1)))
+      qhat=orientation*qhat
 
-        qhat=sum(snx,dim=2)
-        qhat=qhat/sqrt(sum(qhat**2))
-        u=vertex(:,2)-vertex(:,1)
-        v=vertex(:,3)-vertex(:,1)
-        orientation=sign(1._r64,qhat(1)*(u(2)*v(3)-u(3)*v(2))+qhat(2)*(u(3)*v(1)-u(1)*v(3))+qhat(3)*(u(1)*v(2)-u(2)*v(1)))
-        qhat=orientation*qhat
-      end block
-
-      block
-        use linepot_line_weights_mod, only: linepot_build_ssq_weights_r64
-        use solidangle, only: solidangle_evaluate_solid_angle_integral_fast_r64 => &
-             solidangle4_evaluate_solid_angle_integral_fast_r64
-        real(r64), parameter :: pi=acos(-1._r64)
-        real(r64) :: endpoints(3,2,3)
-        integer(int64) :: j, id
-
-        associate(txc=>work%txbuf(:,:nclose), rfc=>work%rfc(:,:nclose), troot=>work%troot(:,:nclose), &
-             correction=>work%correction(:,:,:nclose), &
-             w1=>work%w1(:,:,:nclose), w3=>work%w3(:,:,:nclose), w5=>work%w5(:,:,:nclose), moments=>work%moments(:,:,:nclose), &
-             omega=>work%omega(:nclose))
-        do j=1,nclose
-          id=work%ids(work%ptr(nlevel)+j)
-          txc(:,j)=tx(:,id)
-        end do
-
-        ! 5.2-5.3. Find each target-edge root, choose rfc and build the
-        ! weights. Nonreal SSQ roots use w1 and the remainders in correction.
-        ! The uniform levels give the integrals of t^k over R, R^3 and R^5.
-        call linepot_build_ssq_weights_r64(nclose,txc,3_int64,work%edge,ref%legmat,1.e-9_r64, &
-             gl5,ref%tgl5,ref%wgl5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,w3,w5,correction,ref%nq)
-
-        ! 5.4. Use the same roots for the solid angle on the GL5 edges and
-        ! add 2*pi on self targets. The moments count R in the local frame, where
-        ! lengths are alpha times as large.
-        endpoints(:,1,:)=vertex(:,[3,1,2])
-        endpoints(:,2,:)=vertex
-        omega=0
-        call solidangle_evaluate_solid_angle_integral_fast_r64(nclose,txc,3_int64,work%edge5,work%deriv5,endpoints, &
-             qhat,ref%tgl5,ref%wgl5,ref%legmat5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,omega, &
-             ref%nq,ref%uniform,moments,offset_factor/sqrt(2*sum(sw)))
-        ! For a parent self target, distinguish the branch near -2*pi on its
-        ! own leaf from the branch near zero on the other leaves.
-        do j=1,nclose
-          if (self(work%ids(work%ptr(nlevel)+j)).and.(npanel==1.or.omega(j)<-pi)) omega(j)=omega(j)+2*pi
-        end do
-        end associate
-      end block
-
-      ! The SLP, DLPn and DLPnn from the harmonic fit of rrq4_apply_r64, one
-      ! column for the unit density at each VR4 node.
-      if (slp.or.dlpn.or.dlpnn.or.stokes.or.helm) then
-        block
-          use quatapprox, only: qa_lap3d_build_fit_r64, qa_lap3d_fit_nodes, qa_lap3dslp_edge_integration_r64, &
-               qa_lap3ddlpn_edge_integration_r64, qa_lap3ddlpnn_edge_integration_r64
-          real(r64), parameter :: pi=acos(-1._r64)
-          ! Entry k of a symmetric 3 x 3 matrix, by rows of the upper triangle.
-          integer, parameter :: row(6)=[1,1,1,2,2,3], col6(6)=[1,2,3,2,3,3]
-          real(r64) :: rhs(25,n), phi(25,n), h(6), hr(3,3), back(6,6)
-          real(r64), allocatable :: rows(:,:,:), rowsd(:,:)
-          integer(int64) :: j, id
-          real(r64) :: rot(3,3), origin(3), alpha, factor, u(3), v(3), e1(3), e3(3), sxt(3,n), snxt(3,n)
-
-          e3=qhat
-          origin=(vertex(:,1)+vertex(:,2)+vertex(:,3))/3
-          e1=vertex(:,1)-origin
-          e1=e1-(e1(1)*e3(1)+e1(2)*e3(2)+e1(3)*e3(3))*e3
-          e1=e1/sqrt(sum(e1**2))
-          rot(1,:)=e1
-          rot(2,:)=[e3(2)*e1(3)-e3(3)*e1(2),e3(3)*e1(1)-e3(1)*e1(3),e3(1)*e1(2)-e3(2)*e1(1)]
-          rot(3,:)=e3
-          factor=0
-          do i=1,n
-            u=sx(:,i)-origin
-            factor=factor+(u(1)*e3(1)+u(2)*e3(2)+u(3)*e3(3))
-          end do
-          origin=origin+factor/n*e3
-          alpha=offset_factor/sqrt(2*sum(sw))
-          do i=1,n
-            u=sx(:,i)-origin
-            v=snx(:,i)
-            sxt(:,i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
-            snxt(:,i)=orientation*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
-          end do
-          do e=1,3
-            do i=1,g
-              u=work%edge(:,i,e)-origin
-              v=work%deriv(:,i,e)
-              work%local_edge(:,(e-1)*g+i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
-              work%local_deriv(:,(e-1)*g+i)=alpha*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
-            end do
-          end do
-          if (stokes) then
-            block
-              use quatapprox, only: qa_sto3d_edge_translate_r64
-              real(r64) :: ru(3,n), rv(3,n), tnt(3,nclose)
-
-              if (allocated(work%txt)) then
-                if (size(work%txt,2,int64)<nclose) deallocate(work%txt)
-              end if
-              if (.not.allocated(work%txt)) allocate(work%txt(3,nclose))
-              allocate(rows(9,n,nclose),stat=info)
-              if (info/=0) return
-              do i=1,n
-                u=rts(:,i)
-                v=rps(:,i)
-                ru(:,i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
-                rv(:,i)=alpha*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
-              end do
-              hr=alpha*rot
-              do j=1,nclose
-                id=work%ids(work%ptr(nlevel)+j)
-                u=tx(:,id)-origin
-                work%txt(:,j)=hr(:,1)*u(1)+hr(:,2)*u(2)+hr(:,3)*u(3)
-                if (traction) tnt(:,j)=rot(:,1)*tnx(1,id)+rot(:,2)*tnx(2,id)+rot(:,3)*tnx(3,id)
-              end do
-              call qa_sto3d_edge_translate_r64(ikernel,nclose,work%txt,tnt,sxt,snxt,ru,rv,work%local_edge,work%local_deriv, &
-                   ref%du,ref%dv,ref%edge_p,ref%tgl5,work%rfc,work%troot,depth,work%correction,work%w1,work%omega,rows, &
-                   work%moments)
-              factor=orientation/(4*pi)
-              if (sto_slp) factor=1/(8*pi*alpha)
-              if (sto_slpn) factor=1/(4*pi)
-              if (sto_dlpn) factor=orientation*alpha/(4*pi)
-              ! Rotated back, R^T B R.
-              hr=factor*rot
-              do j=1,nclose
-                id=3*(work%ids(work%ptr(nlevel)+j)-1)
-                do i=1,n
-                  do k=1,3
-                    u=rows(1:3,i,j)*rot(1,k)+rows(4:6,i,j)*rot(2,k)+rows(7:9,i,j)*rot(3,k)
-                    A(id+1:id+3,3*(i-1)+k)=u(1)*hr(1,:)+u(2)*hr(2,:)+u(3)*hr(3,:)
-                  end do
-                end do
-              end do
-            end block
-            exit near
-          end if
-          rhs=0
-          if (slp.or.slpn) then
-            do i=1,n
-              rhs(n+i,i)=-1
-            end do
-          else
-            do i=1,n
-              rhs(i,i)=1
-            end do
-            rhs(2*n+1:,:)=ref%edge_p(qa_lap3d_fit_nodes,:)
-          end if
-          call qa_lap3d_build_fit_r64(sxt,snxt,work%local_edge,n,rhs,phi)
-
-          if (allocated(work%txt)) then
-            if (size(work%txt,2,int64)<nclose) deallocate(work%txt)
-          end if
-          if (.not.allocated(work%txt)) allocate(work%txt(3,nclose))
-          allocate(rows(nout,n,nclose),stat=info)
-          if (info/=0) return
-          hr=alpha*rot
-          do j=1,nclose
-            id=work%ids(work%ptr(nlevel)+j)
-            u=tx(:,id)-origin
-            work%txt(:,j)=hr(:,1)*u(1)+hr(:,2)*u(2)+hr(:,3)*u(3)
-          end do
-          if (slp.or.dlp) then
-            call qa_lap3dslp_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
-                 work%w1,work%omega,rows,work%moments)
-            factor=1/(4*pi*alpha)
-            if (dlp) factor=orientation/(4*pi)
-            do j=1,nclose
-              Arows(work%ids(work%ptr(nlevel)+j),:)=factor*rows(1,:,j)
-            end do
-          else if (dlpn.or.slpn) then
-            if (slpn) then
-              call qa_lap3ddlpn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
-                   w1=work%w1,omega=work%omega,grad=rows,moments=work%moments)
-            else
-              call qa_lap3ddlpn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
-                   work%rfc,work%troot,work%correction,work%w1,work%omega,rows,work%moments)
-            end if
-            factor=orientation*alpha/(4*pi)
-            if (slpn) factor=1/(4*pi)
-            rot=factor*rot
-            do j=1,nclose
-              id=nlap*(work%ids(work%ptr(nlevel)+j)-1)
-              do i=1,n
-                u=rows(:,i,j)
-                Arows(id+1:id+3,i)=u(1)*rot(1,:)+u(2)*rot(2,:)+u(3)*rot(3,:)
-              end do
-            end do
-            if (helm.and.dlpn) then
-              allocate(rowsd(n,nclose),stat=info)
-              if (info/=0) return
-              call qa_lap3dslp_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
-                   work%w1,work%omega,rowsd,work%moments)
-              factor=orientation/(4*pi)
-              do j=1,nclose
-                id=4*work%ids(work%ptr(nlevel)+j)
-                do i=1,n
-                  Arows(id,i)=factor*rowsd(i,j)
-                end do
-              end do
-            end if
-          else
-            call qa_lap3ddlpnn_edge_integration_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
-                 work%rfc,work%troot,work%correction,work%w1,work%omega,rows,work%moments)
-            ! Rotated back as in rrq4_apply_r64.
-            do k=1,6
-              do i=1,6
-                back(i,k)=rot(row(k),row(i))*rot(col6(k),col6(i))
-                if (row(k)/=col6(k)) back(i,k)=back(i,k)+rot(col6(k),row(i))*rot(row(k),col6(i))
-              end do
-            end do
-            back=orientation*alpha**2/(4*pi)*back
-            do j=1,nclose
-              id=6*(work%ids(work%ptr(nlevel)+j)-1)
-              do i=1,n
-                h=back(:,1)*rows(1,i,j)
-                do k=2,6
-                  h=ieee_fma(back(:,k),rows(k,i,j),h)
-                end do
-                Arows(id+1:id+6,i)=h
-              end do
-            end do
-          end if
-        end block
-        exit near
-      end if
-
-      ! The close-panel precomputation of rrq4_apply_r64.
-      block
-        real(r64) :: R(3,3), c(3), alpha, c0(3), u(3), v(3), e1(3), e3(3), lowest, sxt(3,n)
-        real(r64) :: bx(3,nbd), dbx(3,nbd)
-
-        c0=sum(vertex,dim=2)/3
-        u=vertex(:,2)-vertex(:,1)
-        v=vertex(:,3)-vertex(:,1)
+      harmonic=helm.or..not.(dlp.or.slpn)
+      origin=(vertex(:,1)+vertex(:,2)+vertex(:,3))/3
+      e1=vertex(:,1)-origin
+      if (harmonic) then
+        e3=qhat
+        e1=e1-(e1(1)*e3(1)+e1(2)*e3(2)+e1(3)*e3(3))*e3
+      else
         e3=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
         e3=e3/sqrt(sum(e3**2))
-        e1=(vertex(:,1)-c0)/sqrt(sum((vertex(:,1)-c0)**2))
-        R(1,:)=e1
-        R(2,:)=[e3(2)*e1(3)-e3(3)*e1(2),e3(3)*e1(1)-e3(1)*e1(3),e3(1)*e1(2)-e3(2)*e1(1)]
-        R(3,:)=e3
-        alpha=offset_factor/sqrt(2*sum(sw))
-        lowest=minval(matmul(e3,sx-spread(c0,2,n)))
-        c=c0-offset_factor*max(0._r64,-lowest)*e3
-        frame=[R(:,1),R(:,2),R(:,3),c,alpha]
-        sxt=alpha*matmul(R,sx-spread(c,2,n))
-        ! The fits to the unit density at each VR4 node.
+      end if
+      e1=e1/sqrt(sum(e1**2))
+      rot(1,:)=e1
+      rot(2,:)=[e3(2)*e1(3)-e3(3)*e1(2),e3(3)*e1(1)-e3(1)*e1(3),e3(1)*e1(2)-e3(2)*e1(1)]
+      rot(3,:)=e3
+      alpha=offset_factor/sqrt(2*sum(sw))
+      if (harmonic) then
+        factor=0
+        do i=1,n
+          u=sx(:,i)-origin
+          factor=factor+(u(1)*e3(1)+u(2)*e3(2)+u(3)*e3(3))
+        end do
+        origin=origin+factor/n*e3
+      else
+        factor=huge(1._r64)
+        do i=1,n
+          u=sx(:,i)-origin
+          factor=min(factor,e3(1)*u(1)+e3(2)*u(2)+e3(3)*u(3))
+        end do
+        origin=origin-offset_factor*max(0._r64,-factor)*e3
+      end if
+
+      do i=1,n
+        u=sx(:,i)-origin
+        sxt(:,i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
+      end do
+      if (harmonic) then
+        do i=1,n
+          v=snx(:,i)
+          snxt(:,i)=orientation*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
+        end do
+      end if
+
+      do e=1,3
+        do i=1,g
+          u=work%edge(:,i,e)-origin
+          v=work%deriv(:,i,e)
+          work%local_edge(:,(e-1)*g+i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
+          work%local_deriv(:,(e-1)*g+i)=alpha*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
+        end do
+      end do
+
+      if (stokes) then
+        do i=1,n
+          u=rts(:,i)
+          v=rps(:,i)
+          ru(:,i)=alpha*(rot(:,1)*u(1)+rot(:,2)*u(2)+rot(:,3)*u(3))
+          rv(:,i)=alpha*(rot(:,1)*v(1)+rot(:,2)*v(2)+rot(:,3)*v(3))
+        end do
+      else if (harmonic) then
+        rhs=0
+        if (slp.or.slpn) then
+          do i=1,n
+            rhs(n+i,i)=-1
+          end do
+        else
+          do i=1,n
+            rhs(i,i)=1
+          end do
+          rhs(2*n+1:,:)=ref%edge_p(qa_lap3d_fit_nodes,:)
+        end if
+        call qa_lap3d_build_fit_r64(sxt,snxt,work%local_edge,n,rhs,phi)
+      else
         call qa_lap3ddlp_build_fit_map_r64(sxt,work%fit_map)
-        bx=reshape(work%edge,[3,nbd])
-        dbx=reshape(work%deriv,[3,nbd])
-        work%local_edge=alpha*matmul(R,bx-spread(c,2,nbd))
-        work%local_deriv=alpha*matmul(R,dbx)
-      end block
-
-      ! 6. Construct the Laplace DLP or SLPn rows for near and self targets.
-      block
-        use quatapprox, only: qa_lap3ddlp_edge_integration_r64, qa_lap3dslpn_edge_integration_r64
-        integer(int64) :: first, nt, at, j, id
-        real(r64), parameter :: pi=acos(-1._r64)
-        real(r64) :: rot(3,3), hr(3,3), origin(3), alpha, r(3), coeff(4,nf,n), q(4), f(3)
-        integer :: col
-
-        rot(:,1)=frame(1:3)
-        rot(:,2)=frame(4:6)
-        rot(:,3)=frame(7:9)
-        origin=frame(10:12)
-        alpha=frame(13)
         if (slpn) then
-          ! The vector part of the DLP's edge sum. By linearity the fit to
-          ! f=-normal at node i is the scalar fit there times f.
-          do col=1,n
-            f=-orientation*(rot(:,1)*snx(1,col)+rot(:,2)*snx(2,col)+rot(:,3)*snx(3,col))
-            do k=1,nf
-              q=work%fit_map(:,k,col)
-              coeff(1,k,col)=-sum(q(2:)*f)
-              coeff(2:,k,col)=q(1)*f+[q(3)*f(3)-q(4)*f(2),q(4)*f(1)-q(2)*f(3),q(2)*f(2)-q(3)*f(1)]
+          do i=1,n
+            v=-orientation*(rot(:,1)*snx(1,i)+rot(:,2)*snx(2,i)+rot(:,3)*snx(3,i))
+            do k=1,n
+              q=work%fit_map(:,k,i)
+              coeff(1,k,i)=-sum(q(2:)*v)
+              coeff(2:,k,i)=q(1)*v+[q(3)*v(3)-q(4)*v(2),q(4)*v(1)-q(2)*v(3),q(2)*v(2)-q(3)*v(1)]
             end do
           end do
         end if
+      end if
 
-        do first=work%ptr(nlevel)+1,work%ptr(nlevel+2),batch
-          nt=min(batch,work%ptr(nlevel+2)-first+1)
-          at=first-work%ptr(nlevel)
-
-          block
-            real(r64) :: txt(3,nt), rows(nout,n,nt)
-
-            ! 6.1. Move this batch's targets to the local frame.
-            hr=alpha*rot
-            do j=1,nt
-              r=tx(:,work%ids(first+j-1))-origin
-              txt(:,j)=hr(:,1)*r(1)+hr(:,2)*r(2)+hr(:,3)*r(3)
-            end do
-
-            ! 6.2. The apply's edge integrals and solid angle for the fits to
-            ! the unit densities.
-            ! 7. Apply orientation and scatter matrix rows.
-            if (slpn) then
-              call qa_lap3dslpn_edge_integration_r64(nt,txt,work%local_edge,work%local_deriv,n,coeff,ref%tgl5, &
-                   work%w1(:,:,at),work%omega(at),rows,work%moments(:,:,at))
-              do j=1,nt
-                id=3*(work%ids(first+j-1)-1)
-                do col=1,n
-                  r=-1/(4*pi)*rows(:,col,j)
-                  Arows(id+1:id+3,col)=r(1)*rot(1,:)+r(2)*rot(2,:)+r(3)*rot(3,:)
-                end do
-              end do
-            else
-              call qa_lap3ddlp_edge_integration_r64(nt,txt,work%local_edge,work%local_deriv,n,work%fit_map,ref%tgl5, &
-                   work%w1(:,:,at),work%omega(at),rows,work%moments(:,:,at))
-              do col=1,n
-                do j=1,nt
-                  Arows(work%ids(first+j-1),col)=-orientation/(4*pi)*rows(1,col,j)
-                end do
-              end do
-            end if
-          end block
-        end do
-      end block
-    end block near
-
-    ! 8. Helmholtz near and self targets: the Laplace rows times smooth
-    ! factors plus a smooth remainder.
-    if (helm) then
-    block
-      use lp_helm3d_close_mod, only: lp_helm3dslp_split_r64 => lp4_helm3dslp_split_r64, &
-           lp_helm3ddlp_split_r64 => lp4_helm3ddlp_split_r64, lp_helm3dslpn_split_r64 => lp4_helm3dslpn_split_r64, &
-           lp_helm3ddlpn_split_r64 => lp4_helm3ddlpn_split_r64
-
-      ! rows(nlap*nt,10) and zrows(nout*nt,10), without gaps on the last batch.
-      real(r64) :: txc(3,batch), rows(nlap*batch*nv)
-      complex(r64) :: zrows(nout*batch*nv)
-      integer(int64) :: first, nt, j, id, k
-      integer :: col
-
-      do first=1,nclose,batch
-        nt=min(batch,nclose-first+1)
-        do j=1,nt
-          id=work%ids(work%ptr(nlevel)+first+j-1)
-          txc(:,j)=tx(:,id)
-          do col=1,nv
-            k=nlap*(j-1+nt*(col-1))
-            rows(k+1:k+nlap)=Arows(nlap*(id-1)+1:nlap*id,col)
-          end do
-        end do
-        select case (ikernel)
-        case (RRQ4_HELM3DDLP)
-          call lp_helm3ddlp_split_r64(nt,txc,nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),rows,zrows)
-        case (RRQ4_HELM3DSLP)
-          call lp_helm3dslp_split_r64(nt,txc,nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),rows,zrows)
-        case (RRQ4_HELM3DSLPN)
-          call lp_helm3dslpn_split_r64(nt,txc,nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),rows,zrows)
-        case (RRQ4_HELM3DDLPN)
-          call lp_helm3ddlpn_split_r64(nt,txc,nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),rows,zrows)
-        end select
-        do col=1,nv
-          do j=1,nt
-            id=work%ids(work%ptr(nlevel)+first+j-1)
-            k=nout*(j-1+nt*(col-1))
-            zA(nout*(id-1)+1:nout*id,col)=zrows(k+1:k+nout)
-          end do
-        end do
+      at=work%ptr(nlevel)
+      associate(txc=>work%txbuf(:,:nclose), rfc=>work%rfc(:,:nclose), troot=>work%troot(:,:nclose), &
+           correction=>work%correction(:,:,:nclose), &
+           w1=>work%w1(:,:,:nclose), w3=>work%w3(:,:,:nclose), w5=>work%w5(:,:,:nclose), moments=>work%moments(:,:,:nclose), &
+           omega=>work%omega(:nclose))
+      do j=1,nclose
+        txc(:,j)=tx(:,work%ids(at+j))
       end do
-    end block
-    end if
+
+      call linepot_build_ssq_weights_r64(nclose,txc,3_int64,work%edge,ref%legmat,1.e-9_r64, &
+           gl5,ref%tgl5,ref%wgl5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,w3,w5,correction,ref%nq)
+
+      endpoints(:,1,:)=vertex(:,[3,1,2])
+      endpoints(:,2,:)=vertex
+      omega=0
+      call solidangle_evaluate_solid_angle_integral_fast_r64(nclose,txc,3_int64,work%edge5,work%deriv5,endpoints, &
+           qhat,ref%tgl5,ref%wgl5,ref%legmat5,ref%transform_hi5,ref%transform_lo5,rfc,troot,w1,omega, &
+           ref%nq,ref%uniform,moments,alpha)
+      do j=1,nclose
+        if (self(work%ids(at+j)).and.(npanel==1.or.omega(j)<-pi)) omega(j)=omega(j)+2*pi
+      end do
+      end associate
+
+      allocate(rows(merge(9,nout,stokes),n,nclose),stat=info)
+      if (info/=0) return
+      hr=alpha*rot
+      do j=1,nclose
+        u=work%txbuf(:,j)-origin
+        work%txt(:,j)=hr(:,1)*u(1)+hr(:,2)*u(2)+hr(:,3)*u(3)
+      end do
+      if (traction) then
+        do j=1,nclose
+          id=work%ids(at+j)
+          tnt(:,j)=rot(:,1)*tnx(1,id)+rot(:,2)*tnx(2,id)+rot(:,3)*tnx(3,id)
+        end do
+      end if
+
+      if (stokes) then
+        call qa_sto3d_edge_translate_r64(ikernel,nclose,work%txt,tnt,sxt,snxt,ru,rv,work%local_edge,work%local_deriv, &
+             ref%du,ref%dv,ref%edge_p,ref%tgl5,work%rfc,work%troot,depth,work%correction,work%w1,work%omega,rows, &
+             work%moments)
+      else if (slp.or.(dlp.and.helm)) then
+        call qa_lap3dslp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+             work%w1,work%omega,rows,work%moments)
+      else if (slpn.and.helm) then
+        call qa_lap3ddlpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+             w1=work%w1,omega=work%omega,grad=rows,moments=work%moments)
+      else if (dlpnn) then
+        call qa_lap3ddlpnn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+             work%rfc,work%troot,work%correction,work%w1,work%omega,rows,work%moments)
+      else if (dlpn) then
+        call qa_lap3ddlpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+             work%rfc,work%troot,work%correction,work%w1,work%omega,rows,work%moments)
+        if (helm) then
+          allocate(rowsd(n,nclose),stat=info)
+          if (info/=0) return
+          call qa_lap3dslp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,phi,ref%tgl5, &
+               work%w1,work%omega,rowsd,work%moments)
+        end if
+      else if (slpn) then
+        call qa_lap3dslpn_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,coeff,ref%tgl5, &
+             work%w1,work%omega,rows,work%moments)
+      else
+        call qa_lap3ddlp_translate_edge_integrand_r64(nclose,work%txt,work%local_edge,work%local_deriv,n,work%fit_map, &
+             ref%tgl5,work%w1,work%omega,rows,work%moments)
+      end if
+
+      if (slp) then
+        factor=1/(4*pi*alpha)
+      else if (sto_slp) then
+        factor=1/(8*pi*alpha)
+      else if (slpn.or.sto_slpn) then
+        factor=1/(4*pi)
+      else if (dlpn.or.sto_dlpn) then
+        factor=orientation*alpha/(4*pi)
+      else if (dlpnn) then
+        factor=orientation*alpha**2/(4*pi)
+      else
+        factor=orientation/(4*pi)
+      end if
+      if (.not.harmonic) factor=-factor
+      hr=factor*rot
+      if (slpn.and..not.harmonic) then
+        rows=factor*rows
+        hr=rot
+      end if
+      if (stokes) then
+        do j=1,nclose
+          id=3*(work%ids(at+j)-1)
+          do i=1,n
+            do k=1,3
+              u=rows(1:3,i,j)*rot(1,k)+rows(4:6,i,j)*rot(2,k)+rows(7:9,i,j)*rot(3,k)
+              A(id+1:id+3,3*(i-1)+k)=u(1)*hr(1,:)+u(2)*hr(2,:)+u(3)*hr(3,:)
+            end do
+          end do
+        end do
+      else if (helm) then
+        block
+          real(r64) :: packed(4*batch*nv)
+          complex(r64) :: zrows(nout*batch*nv)
+          integer :: nlap
+
+          nlap=merge(4,nout,dlpn)
+          do first=1,nclose,batch
+            nt=min(batch,nclose-first+1)
+            do i=1,n
+              do j=1,nt
+                id=nlap*(j-1+nt*(i-1))
+                if (nout==1) then
+                  packed(id+1)=factor*rows(1,i,first+j-1)
+                else
+                  u=rows(:,i,first+j-1)
+                  packed(id+1:id+3)=u(1)*hr(1,:)+u(2)*hr(2,:)+u(3)*hr(3,:)
+                  if (dlpn) packed(id+4)=orientation/(4*pi)*rowsd(i,first+j-1)
+                end if
+              end do
+            end do
+            if (slp) then
+              call lp_helm3dslp_split_r64(nt,work%txbuf(:,first:),nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),packed,zrows)
+            else if (dlp) then
+              call lp_helm3ddlp_split_r64(nt,work%txbuf(:,first:),nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),packed,zrows)
+            else if (slpn) then
+              call lp_helm3dslpn_split_r64(nt,work%txbuf(:,first:),nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),packed,zrows)
+            else
+              call lp_helm3ddlpn_split_r64(nt,work%txbuf(:,first:),nv,sx,snx,sw,zpars(1),work%factors(1,nlevel+1,leaf),packed,zrows)
+            end if
+            do i=1,n
+              do j=1,nt
+                id=nout*(work%ids(at+first+j-1)-1)
+                zA(id+1:id+nout,i)=zrows(nout*(j-1+nt*(i-1))+1:nout*(j+nt*(i-1)))
+              end do
+            end do
+          end do
+        end block
+      else if (dlpnn) then
+        do k=1,6
+          do i=1,6
+            back(i,k)=rot(hrow(k),hrow(i))*rot(hcol(k),hcol(i))
+            if (hrow(k)/=hcol(k)) back(i,k)=back(i,k)+rot(hcol(k),hrow(i))*rot(hrow(k),hcol(i))
+          end do
+        end do
+        back=factor*back
+        do j=1,nclose
+          id=6*(work%ids(at+j)-1)
+          do i=1,n
+            h=back(:,1)*rows(1,i,j)
+            do k=2,6
+              h=ieee_fma(back(:,k),rows(k,i,j),h)
+            end do
+            A(id+1:id+6,i)=h
+          end do
+        end do
+      else if (nout==3) then
+        do j=1,nclose
+          id=3*(work%ids(at+j)-1)
+          do i=1,n
+            u=rows(:,i,j)
+            A(id+1:id+3,i)=u(1)*hr(1,:)+u(2)*hr(2,:)+u(3)*hr(3,:)
+          end do
+        end do
+      else
+        do i=1,n
+          do j=1,nclose
+            A(work%ids(at+j),i)=factor*rows(1,i,j)
+          end do
+        end do
+      end if
+    end block near
     end associate
 
-    ! Accumulate the leaf's rows times har_P.
     if (npanel>1.and.m>0) call dgemm('N','N',nrow,int(nv),int(nv),1._r64,leaf_rows,nrow,har_P,int(nv), &
                                      1._r64,work%har_sum,nrow)
     end do panels
 
-    if (helm) call move_alloc(lap,work%lap)
     if (npanel>1) leaf_rows=reshape(work%har_sum(:nrow*nv),[nrow,int(nv)])
   end subroutine rrq4_matrix_r64
+#endif
 
 end module rrq4_mod

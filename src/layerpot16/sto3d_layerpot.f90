@@ -12,9 +12,10 @@ module lp_sto3d_mod
        lp16_sto3ddlp_paired_matrix_r64, lp16_sto3dslpn_paired_matrix_r64, lp16_sto3ddlpn_paired_matrix_r64
   use lp8_kernels_mod, only: lp8_sto3ddlp_direct, lp8_sto3dslp_direct, lp8_sto3dslpn_direct, lp8_sto3ddlpn_direct, &
        lp8_sto3ddlp_paired_matrix, lp8_sto3dslp_paired_matrix, lp8_sto3dslpn_paired_matrix, lp8_sto3ddlpn_paired_matrix
-  use lp4_kernels_mod, only: lp4_sto3ds, lp4_sto3dd, lp4_sto3dsn, lp4_sto3ddn
+  use lp4_kernels_mod, only: lp4_sto3dslp_direct, lp4_sto3ddlp_direct, lp4_sto3dslpn_direct, lp4_sto3ddlpn_direct
   implicit none
   private
+  public :: kernel                                           ! for the sum of all operators in layerpot.f90
   public :: lp_sto3dslp_direct_r64, lp_sto3ddlp_direct_r64, lp_sto3dsdlp_direct_r64, lp_sto3dslpn_direct_r64
   public :: lp_sto3ddlpn_direct_r64, lp_sto3dsdlpn_direct_r64, lp_sto3dslp_paired_matrix_r64
   public :: lp_sto3ddlp_paired_matrix_r64, lp_sto3dslpn_paired_matrix_r64, lp_sto3ddlpn_paired_matrix_r64
@@ -25,7 +26,7 @@ module lp_sto3d_mod
   public :: lp8_sto3ddlp_direct_r64, lp8_sto3dslp_direct_r64, lp8_sto3dslpn_direct_r64, lp8_sto3ddlpn_direct_r64
   public :: lp8_sto3ddlp_paired_matrix_r64, lp8_sto3dslp_paired_matrix_r64, lp8_sto3dslpn_paired_matrix_r64
   public :: lp8_sto3ddlpn_paired_matrix_r64
-  public :: lp4_sto3ds_r64, lp4_sto3dd_r64, lp4_sto3dsn_r64, lp4_sto3ddn_r64
+  public :: lp4_sto3dslp_direct_r64, lp4_sto3ddlp_direct_r64, lp4_sto3dslpn_direct_r64, lp4_sto3ddlpn_direct_r64
 
   integer,parameter :: DLP=10, SLP=11, SLPn=12, DLPn=13
   real(r64),parameter :: pi=acos(-1._r64)
@@ -579,42 +580,42 @@ contains
   ! normals n_j already, so the sums take K over that constant. The columns of u that are not in ids stay as they are.
 
   ! u(:,i) = sum_j (f_j + (f_j.d) d/R^2)/R, where f_j has the weight over 8 pi.
-  subroutine lp4_sto3ds_r64(m,ids,tx,origin,n,sx,f,u)
+  subroutine lp4_sto3dslp_direct_r64(m,ids,tx,origin,n,sx,f,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),f(3,n)
     real(r64),intent(inout) :: u(3,*)
 
-    if(lp4_sto3ds(m,ids,tx,origin,n,sx,f,u)==0)return
+    if(lp4_sto3dslp_direct(m,ids,tx,origin,n,sx,f,u)==0)return
     call direct_at(SLP,1/(8*pi),m,ids,tx,origin,n,sx,f,u)
   end subroutine
 
   ! u(:,i) = sum_j (n_j.d) (f_j.d) d/R^5, where n_j has the weight times 3/(4 pi).
-  subroutine lp4_sto3dd_r64(m,ids,tx,origin,n,sx,snx,f,u)
+  subroutine lp4_sto3ddlp_direct_r64(m,ids,tx,origin,n,sx,snx,f,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n),f(3,n)
     real(r64),intent(inout) :: u(3,*)
 
-    if(lp4_sto3dd(m,ids,tx,origin,n,sx,snx,f,u)==0)return
+    if(lp4_sto3ddlp_direct(m,ids,tx,origin,n,sx,snx,f,u)==0)return
     call direct_at(DLP,3/(4*pi),m,ids,tx,origin,n,sx,f,u,snx=snx)
   end subroutine
 
   ! u(:,i) = sum_j (a_i.d) (f_j.d) d/R^5, where f_j has the weight times -3/(4 pi).
-  subroutine lp4_sto3dsn_r64(m,ids,tx,tnx,origin,n,sx,f,u)
+  subroutine lp4_sto3dslpn_direct_r64(m,ids,tx,tnx,origin,n,sx,f,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),tnx(3,*),origin(3),sx(3,n),f(3,n)
     real(r64),intent(inout) :: u(3,*)
 
-    if(lp4_sto3dsn(m,ids,tx,tnx,origin,n,sx,f,u)==0)return
+    if(lp4_sto3dslpn_direct(m,ids,tx,tnx,origin,n,sx,f,u)==0)return
     call direct_at(SLPn,-3/(4*pi),m,ids,tx,origin,n,sx,f,u,tnx=tnx)
   end subroutine
 
   ! u(:,i) = sum_j K f_j (4 pi/3) with the DLPn of function kernel, where n_j has the weight times 3/(4 pi).
-  subroutine lp4_sto3ddn_r64(m,ids,tx,tnx,origin,n,sx,snx,f,u)
+  subroutine lp4_sto3ddlpn_direct_r64(m,ids,tx,tnx,origin,n,sx,snx,f,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),tnx(3,*),origin(3),sx(3,n),snx(3,n),f(3,n)
     real(r64),intent(inout) :: u(3,*)
 
-    if(lp4_sto3ddn(m,ids,tx,tnx,origin,n,sx,snx,f,u)==0)return
+    if(lp4_sto3ddlpn_direct(m,ids,tx,tnx,origin,n,sx,snx,f,u)==0)return
     call direct_at(DLPn,3/(4*pi),m,ids,tx,origin,n,sx,f,u,snx=snx,tnx=tnx)
   end subroutine
 

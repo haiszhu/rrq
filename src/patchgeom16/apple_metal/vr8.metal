@@ -47,6 +47,15 @@ inline Point to_local(device const Patch &p, float3 t, float3 t_lo)
     return x;
 }
 
+// The nodes of edge e less the target, r = y - x, and r2 = R^2.
+inline void edge_nodes(device const Patch &p, int e, Point x, thread float3 *r, thread float *r2)
+{
+    for (int i = 0; i < 8; ++i) {
+        r[i] = (load(p.y[8 * e + i]) - x.hi) + (load(p.y_lo[8 * e + i]) - x.lo);
+        r2[i] = dot(r[i], r[i]);
+    }
+}
+
 // A local vector in global axes, with the layer's power of alpha: the DLP and
 // SLPn have none, the SLP 1/alpha and DLPn alpha, which m holds.
 inline float3 to_global(device const Patch &p, float3 v)
@@ -126,3 +135,62 @@ inline void route(uint q, device const Patch *patches, device const packed_float
     }
 ROUTE(route_count, false)
 ROUTE(route_fill, true)
+
+// ---- The finer nodes. ----
+
+// What the interpolation takes from a node: the position with a scalar density,
+// then the normal times the Jacobian and the imaginary part for a double
+// layer, then a vector density. A single layer's density has the Jacobian.
+inline void nodal(device const Patch &p, int j, device const float *s, thread float4 *v)
+{
+    const float jacobian = p.jacobian[j], scale = DOUBLE ? 1 : jacobian;
+    const float3 n = jacobian * load(p.n[j]);
+    v[0] = float4(load(p.x[j]), EQUATION == STOKES ? 0 : scale * s[IN * j]);
+    if (EQUATION == STOKES) {
+        const float3 f = to_axes(p, load(s + IN * j));
+        v[1 % PARTS] = float4(DOUBLE ? n : jacobian * f, 0);
+        if (DOUBLE) v[2 % PARTS] = float4(f, 0);
+    } else if (PARTS > 1) v[1 % PARTS] = float4(DOUBLE ? n : 0, EQUATION == HELMHOLTZ ? scale * s[IN * j + IN - 1] : 0);
+}
+// The rule's weight w on what the interpolation gives at one of its nodes.
+inline void weigh(thread float4 *v, float w)
+{
+    if (!DOUBLE && EQUATION != STOKES) v[0].w *= w;
+    if (PARTS > 1) v[1 % PARTS] *= DOUBLE ? float4(w, w, w, 1) : w;
+}
+
+#if SEPARATE
+// Step 1, for all patches: the nodes of the six rules with the density on them, at(PARTS,654,P).
+kernel void interpolate8(device const Patch *patches [[buffer(0)]], device const float *interp [[buffer(1)]],
+                         device const float *weight [[buffer(2)]], device const float *sigma [[buffer(3)]],
+                         device float4 *at [[buffer(4)]], threadgroup float4 *source [[threadgroup(0)]],
+                         uint patch [[threadgroup_position_in_grid]], uint id [[thread_position_in_threadgroup]],
+                         uint threads [[threads_per_threadgroup]])
+{
+    for (int j = id; j < NV; j += threads) {
+        float4 v[PARTS];
+        nodal(patches[patch], j, sigma + IN * NV * patch, v);
+        for (int c = 0; c < PARTS; ++c) source[PARTS * j + c] = v[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = id; i < NMID; i += threads) {
+        float4 v[PARTS];
+        for (int c = 0; c < PARTS; ++c) v[c] = i < NV ? source[PARTS * (i % NV) + c] : 0; // the patch's own nodes
+        if (i >= NV)
+            for (int j = 0; j < NV; ++j)
+                for (int c = 0; c < PARTS; ++c) v[c] += interp[NV * i + j] * source[PARTS * j + c];
+        weigh(v, weight[i]);
+        for (int c = 0; c < PARTS; ++c) at[PARTS * (NMID * patch + i) + c] = v[c];
+    }
+}
+
+// Step 2, for all patches, a thread a target: its group. -3 to 2 are the six rules, the finest last, 3 is near and 4 on the patch.
+kernel void route8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+                   device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
+                   device const int *self [[buffer(4)]], constant Tables &t [[buffer(5)]], device int *group [[buffer(6)]],
+                   uint id [[thread_position_in_grid]])
+{
+    device const Patch &p = patches[pairs[id].x];
+    group[id] = self[id] ? 4 : classify(p, t, to_local(p, x[id], x_lo[id]).hi) - 3;
+}
+#endif

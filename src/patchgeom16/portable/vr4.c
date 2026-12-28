@@ -11,7 +11,7 @@ enum { NE = 6, NO = 4, NPE = 3, NPO = 2, NLEVEL = 6, NGROUP = NLEVEL + 2 };
 void pg4_interpolate_r64(int64_t neven, int64_t nodd, int64_t ldp, const double *pe, const double *po,
                             const double *se, const double *so, const int32_t *pair_a, const int32_t *pair_b,
                             const double *w, double scale, double *x, double *nw, double *q, double *dipole, double *monopole,
-                            int32_t *info)
+                            int32_t *info, const double *x0, double *rho)
 {
     int bad = 0;
     for (int64_t k = 0; k < neven; ++k) {
@@ -25,7 +25,7 @@ void pg4_interpolate_r64(int64_t neven, int64_t nodd, int64_t ldp, const double 
             const int64_t i = (side ? pair_b[k] : pair_a[k]) - 1;
             double v[7];
             for (int c = 0; c < 7; ++c) v[c] = side ? e[c] - o[c] : e[c] + o[c];
-            const double n2 = v[3]*v[3] + v[4]*v[4] + v[5]*v[5], s = scale*w[i]*v[6];
+            const double n2 = v[3]*v[3] + v[4]*v[4] + v[5]*v[5], s = scale*w[i]*(rho ? 1 : v[6]);
             bad |= !(n2 > 0 && n2 < INFINITY);
             if (dipole || monopole) {
                 double *b = (dipole ? dipole : monopole) + 8*i;
@@ -39,7 +39,8 @@ void pg4_interpolate_r64(int64_t neven, int64_t nodd, int64_t ldp, const double 
                 }
                 continue;
             }
-            for (int c = 0; c < 3; ++c) x[3*i + c] = v[c];
+            for (int c = 0; c < 3; ++c) x[3*i + c] = rho ? x0[c] + v[c] : v[c];
+            if (rho) rho[i] = v[6];
             if (nw) for (int c = 0; c < 3; ++c) nw[3*i + c] = s*v[3 + c];
             else q[i] = s*sqrt(n2);
         }
@@ -84,7 +85,7 @@ static int off_surface(const double *S, double reach, double tilt, const double 
 }
 
 /* The group of each target: the first level whose ellipses around the edges and medians all exclude it, then near, then
- * self. ids has the groups one after another, in input order. */
+ * self. ids has the groups one after another, in input order. Without counts, group has the levels less 4 and ids is not used. */
 void pg4_route_r64(int64_t m, const double *tx, const double *tnx, const double *x0, const int32_t *self,
                    const double *points, const double *rho, const double *rho_off, const double *surface, double reach, double tilt,
                    int32_t *group, int64_t *counts, int64_t *ids)
@@ -102,7 +103,7 @@ void pg4_route_r64(int64_t m, const double *tx, const double *tnx, const double 
         const double x = u[0] - w[0], y = u[1] - w[1], z = u[2] - w[2];
         ratio[i] = (i < 3 ? 1 : 0.5)/sqrt(x*x + y*y + z*z);
     }
-    for (int g = 0; g < NGROUP; ++g) counts[g] = 0;
+    for (int g = 0; counts && g < NGROUP; ++g) counts[g] = 0;
     for (int64_t i = 0; i < m; ++i) {
         const double d[3] = {tx[3*i] - x0[0], tx[3*i + 1] - x0[1], tx[3*i + 2] - x0[2]};
         double r[6], t = INFINITY;
@@ -121,9 +122,10 @@ void pg4_route_r64(int64_t m, const double *tx, const double *tnx, const double 
             const double *limit = cut[surface && off_surface(surface, reach, tilt, d, tnx ? tnx + 3*i : 0)];
             while (g < NLEVEL && t <= limit[g]) ++g;
         }
-        group[i] = g;
-        ++counts[g];
+        group[i] = counts ? g : g - 3;
+        if (counts) ++counts[g];
     }
+    if (!counts) return;
     at[0] = 0;
     for (int g = 1; g < NGROUP; ++g) at[g] = at[g - 1] + counts[g - 1];
     for (int64_t i = 0; i < m; ++i) ids[at[group[i]]++] = i + 1;

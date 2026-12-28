@@ -29,6 +29,9 @@ typedef struct lp16_metal_mid_plan lp16_metal_mid_plan;
 int lp16_metal_mid_create(lp16_metal_mid_plan **plan, id<MTLDevice> device, int patches,
                           const int *nodes, const int *counts, int targets, const int *ids);
 
+/* For geometry rows of all four levels of every patch, one patch after another, whether a level has targets or not. */
+int lp16_metal_mid_all_rows(lp16_metal_mid_plan *plan);
+
 /* Finish outstanding uses before destroying the plan. NULL is accepted. */
 int lp16_metal_mid_destroy(lp16_metal_mid_plan *plan);
 

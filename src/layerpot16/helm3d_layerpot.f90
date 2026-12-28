@@ -11,11 +11,14 @@ module lp_helm3d_mod
   use lp16_kernels_mod, only: lp16_helm3d_backend_r64, lp16_helm3dn_backend_r64, lp16_helm3dslp_paired_matrix_r64, &
        lp16_helm3dslpn_paired_matrix_r64, lp16_helm3ddlp_paired_matrix_r64, lp16_helm3ddlpn_paired_matrix_r64
   use lp8_kernels_mod, only: lp8_helm3ddlp_direct, lp8_helm3dslp_direct, lp8_helm3dslpn_direct, lp8_helm3ddlpn_direct, &
-       lp8_helm3ddlp_paired_matrix, lp8_helm3dslp_paired_matrix, lp8_helm3dslpn_paired_matrix, lp8_helm3ddlpn_paired_matrix
-  use lp4_kernels_mod, only: lp4_helm3ds, lp4_helm3dd, lp4_helm3dsn, lp4_helm3ddn, lp4_helm3dslp_paired_matrix, &
+       lp8_helm3ddlp_paired_matrix, lp8_helm3dslp_paired_matrix, lp8_helm3dslpn_paired_matrix, lp8_helm3ddlpn_paired_matrix, &
+       too_many_waves, distance_bound
+  use lp4_kernels_mod, only: lp4_helm3dslp_direct, lp4_helm3ddlp_direct, lp4_helm3dslpn_direct, lp4_helm3ddlpn_direct, &
+       lp4_helm3dslp_paired_matrix, &
        lp4_helm3ddlp_paired_matrix, lp4_helm3dslpn_paired_matrix, lp4_helm3ddlpn_paired_matrix, lp4_helm3d_nfactors
   implicit none
   private
+  public :: kernel                                           ! for the sum of all operators in layerpot.f90
   public :: lp_helm3dslp_direct_r64, lp_helm3ddlp_direct_r64, lp_helm3dsdlp_direct_r64, lp_helm3dslpn_direct_r64
   public :: lp_helm3ddlpn_direct_r64, lp_helm3dsdlpn_direct_r64, lp_helm3dslp_paired_matrix_r64
   public :: lp_helm3dslpn_paired_matrix_r64, lp_helm3ddlp_paired_matrix_r64, lp_helm3ddlpn_paired_matrix_r64
@@ -27,7 +30,8 @@ module lp_helm3d_mod
   public :: lp8_helm3ddlp_direct_r64, lp8_helm3dslp_direct_r64, lp8_helm3dslpn_direct_r64, lp8_helm3ddlpn_direct_r64
   public :: lp8_helm3ddlp_paired_matrix_r64, lp8_helm3dslp_paired_matrix_r64, lp8_helm3dslpn_paired_matrix_r64
   public :: lp8_helm3ddlpn_paired_matrix_r64
-  public :: lp4_helm3ds_r64, lp4_helm3dd_r64, lp4_helm3dsn_r64, lp4_helm3ddn_r64, lp4_helm3dslp_paired_matrix_r64
+  public :: lp4_helm3dslp_direct_r64, lp4_helm3ddlp_direct_r64, lp4_helm3dslpn_direct_r64, lp4_helm3ddlpn_direct_r64
+  public :: lp4_helm3dslp_paired_matrix_r64
   public :: lp4_helm3ddlp_paired_matrix_r64, lp4_helm3dslpn_paired_matrix_r64, lp4_helm3ddlpn_paired_matrix_r64
   public :: lp4_helm3d_nfactors
   public :: split_factors, distance_bound
@@ -731,92 +735,56 @@ contains
     end do
   end subroutine
 
-  ! -1 where a patch spans too many waves for the 36 nodes of order 8, else 0. With r the largest distance of a node from their
-  ! center, |k| r is at most 6. For real k it may be more where |k| times the distance of all targets from all nodes is at most 12.
-  function too_many_waves(m,tx,n,sx,zk) result(info)
-    integer(int64),intent(in) :: m,n
-    real(r64),intent(in) :: tx(3,m),sx(3,n)
-    complex(r64),intent(in) :: zk
-    integer(c_int) :: info
-    real(r64) :: radius,longest
-
-    longest=distance_bound(m,tx,n,sx,radius)
-    info=0
-    if(aimag(zk)==0.and.abs(zk)*longest<=12)return
-    if(.not.abs(zk)*radius<=6)info=-1
-  end function
-
-  ! A bound on the distances of m targets from n nodes: the largest distance of a target from the center of the nodes plus that of
-  ! a node, radius. It is rounded up to a power of 2^(1/4), so that a patch and its neighbours have few of them.
-  function distance_bound(m,tx,n,sx,radius) result(longest)
-    integer(int64),intent(in) :: m,n
-    real(r64),intent(in) :: tx(3,m),sx(3,n)
-    real(r64),intent(out) :: radius
-    real(r64) :: longest,center(3)
-    integer(int64) :: i
-
-    center=sum(sx,2)/n
-    radius=0
-    do i=1,n
-      radius=max(radius,norm2(sx(:,i)-center))
-    end do
-    longest=0
-    do i=1,m
-      longest=max(longest,norm2(tx(:,i)-center))
-    end do
-    longest=2**(ceiling(4*log(longest+radius)/log(2._r64))/4._r64)
-  end function
-
   ! ---- Order 4: direct sums over the n nodes of one rule at the targets ids ----
   ! The nodes s_j are relative to origin, so d=x_i-origin-s_j. The weight and 1/(4 pi) are in the normals n_j already, or for the
   ! SLP and SLPn in the density rho_j, so the sums take 4 pi K. The columns of a result that are not in ids stay as they are. The
   ! array factors belongs to the tuned kernels (orders/vr4.f90), and the plain code leaves it alone.
 
   ! u(i) = sum_j e^(ikR)/R rho_j
-  subroutine lp4_helm3ds_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)
+  subroutine lp4_helm3dslp_direct_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n)
     real(r64),intent(inout) :: factors(lp4_helm3d_nfactors)
     complex(r64),intent(in) :: rho(n),zk
     complex(r64),intent(inout) :: u(*)
 
-    if(lp4_helm3ds(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)==0)return
+    if(lp4_helm3dslp_direct(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)==0)return
     call direct_at(SLP,1,m,ids,tx,origin,n,sx,zk,rho,u)
   end subroutine
 
   ! u(i) = sum_j (1-ikR) e^(ikR) (n_j.d)/R^3 rho_j
-  subroutine lp4_helm3dd_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)
+  subroutine lp4_helm3ddlp_direct_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n)
     real(r64),intent(inout) :: factors(lp4_helm3d_nfactors)
     complex(r64),intent(in) :: rho(n),zk
     complex(r64),intent(inout) :: u(*)
 
-    if(lp4_helm3dd(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)==0)return
+    if(lp4_helm3ddlp_direct(m,ids,tx,origin,n,sx,snx,rho,zk,factors,u)==0)return
     call direct_at(DLP,1,m,ids,tx,origin,n,sx,zk,rho,u,snx)
   end subroutine
 
   ! g(:,i) = -sum_j (1-ikR) e^(ikR) d/R^3 rho_j
-  subroutine lp4_helm3dsn_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)
+  subroutine lp4_helm3dslpn_direct_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n)
     real(r64),intent(inout) :: factors(lp4_helm3d_nfactors)
     complex(r64),intent(in) :: rho(n),zk
     complex(r64),intent(inout) :: g(3,*)
 
-    if(lp4_helm3dsn(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)==0)return
+    if(lp4_helm3dslpn_direct(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)==0)return
     call direct_at(SLPn,3,m,ids,tx,origin,n,sx,zk,rho,g)
   end subroutine
 
   ! g(:,i) = sum_j ((1-ikR) n_j - (3 (1-ikR) - k^2 R^2) (n_j.d) d/R^2) e^(ikR)/R^3 rho_j
-  subroutine lp4_helm3ddn_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)
+  subroutine lp4_helm3ddlpn_direct_r64(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n)
     real(r64),intent(inout) :: factors(lp4_helm3d_nfactors)
     complex(r64),intent(in) :: rho(n),zk
     complex(r64),intent(inout) :: g(3,*)
 
-    if(lp4_helm3ddn(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)==0)return
+    if(lp4_helm3ddlpn_direct(m,ids,tx,origin,n,sx,snx,rho,zk,factors,g)==0)return
     call direct_at(DLPn,3,m,ids,tx,origin,n,sx,zk,rho,g,snx)
   end subroutine
 

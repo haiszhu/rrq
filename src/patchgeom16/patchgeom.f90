@@ -5,32 +5,20 @@ module patchgeom
   use iso_fortran_env, only: int64
   use iso_c_binding, only: dp=>c_double, c_int
   use ieee_arithmetic, only: ieee_is_finite
+  use pg_tables_mod
   use pg_vr16
   use pg_vr8
   use pg_vr4
   implicit none
   private
-  public :: pg_child_r64, pg_surface_bend_r64, pg_upsample_r64, pg_interpolate_r64, pg_density_r64, pg_route_r64
+  public :: pg_child_r64, pg_surface_bend_r64, pg_upsample_r64, pg_interpolate_r64, pg_route_r64
   public :: bernstein_rho, bernstein_rho_off
+  public :: pg_tables, pg_gpu_reserve, pg_gpu_copy, pg_gpu_free
   public :: pg_batch, pg_bounds_r64, pg_candidate_r64, pg_target_balls_r64, pg_level_r64
   public :: pg_route_grouped_r64, pg_build_batch_r64
 
-  ! These are one loop each, in the platform's folder. The arguments tell the order.
-  ! The sources of a level: x = P x_v at its nodes, with the normals and the density from the same P. The even and odd parts
-  ! under the reflection of the triangle go apart, which halves the products.
-  interface pg_interpolate_r64
-    procedure pg8_interpolate_r64, pg4_interpolate_r64
-  end interface
-  ! rho_i = scale w_i (P density)_i at the nodes of a level.
-  interface pg_density_r64
-    procedure pg4_density_r64
-  end interface
-  ! The group of each target: the first level all of whose ellipses with foci p and q exclude it,
-  ! |y-p|+|y-q| > r |p-q|, or near, or self. Order 16 has balls, |y-c| > r, in place of the ellipses, and its body is below.
-  interface pg_route_r64
-    module procedure pg16_route_r64
-    procedure pg8_route_r64, pg4_route_r64
-  end interface
+  ! The loops of one order, in the platform's folder. Their interfaces and arguments are in orders/.
+  public :: pg8_interpolate_r64,pg4_interpolate_r64,pg4_density_r64,pg16_route_r64,pg8_route_r64,pg4_route_r64
 
   type :: pg_batch
     integer(c_int) :: targets=0
@@ -41,6 +29,105 @@ module patchgeom
   end type
 
 contains
+  ! Step 1 of the pipeline: the finer nodes x of all levels of ikernel, with their unit normals nx, weights w and the
+  ! density rho. With the rule's nodes u_i and weights w_i, and P the interpolation from the patch's nodes u_j,
+  !   x(u_i) = P x_j,  N = x_u x x_v at u_i,  w = w_i |N|,  nx = +-N/|N|,  rho = P sigma_j.
+  ! info=-1 for normals that vanish, -3 for a device that is not written yet.
+  subroutine pg_interpolate_r64(ikernel,ref,device,npatches,nv,sx,snx,rts,rps,nin,sigma,n,x,nx,w,rho,info)
+    integer, intent(in) :: ikernel
+    type(pg_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches,nv
+    real(dp), intent(in) :: sx(3,nv,npatches),snx(3,nv,npatches),rts(3,nv,npatches),rps(3,nv,npatches)
+    integer, intent(in) :: nin
+    real(dp), intent(in) :: sigma(nin,nv,npatches)
+    integer, intent(in) :: n                                      ! ref%n(ikernel)
+    real(dp), intent(out) :: x(3,n,npatches),nx(3,n,npatches),w(n,npatches),rho(nin,n,npatches)
+    integer, intent(out) :: info
+    real(dp) :: normal(3,136),orient,area                         ! as large as order 16 needs
+    integer(int64) :: bad
+    integer :: p,i
+    if(device/=0)then                                             ! the GPU. No code yet: order 4
+      info=pg8_gpu_interpolate_r32(ikernel,ref%gpu,nv,npatches,sx,nin,sigma,x,nx)
+      return
+    end if
+    do p=1,npatches
+      ! N at the patch's nodes, and the sign that turns it along snx for the whole patch.
+      orient=0
+      do i=1,nv
+        normal(:,i)=cross(rts(:,i,p),rps(:,i,p))
+        orient=orient+dot_product(normal(:,i),snx(:,i,p))
+      end do
+      info=-1
+      if(.not.ieee_is_finite(orient).or.abs(orient)<=0)return
+      orient=sign(1._dp,orient)
+      ! x, w_i N and rho at the finer nodes.
+      if(pg16_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),nin,sigma(1,1,p),n,x(1,1,p),nx(1,1,p),rho(1,1,p))/=0)then
+        if(pg8_interpolate(ikernel,ref,sx(1,1,p),normal,nin,sigma(1,1,p),n,x(1,1,p),nx(1,1,p),rho(1,1,p))/=0)then
+          if(pg4_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),normal,nin,sigma(1,1,p),n, &
+               x(1,1,p),nx(1,1,p),rho(1,1,p),info)/=0)return
+        end if
+      end if
+      bad=0
+      do i=1,n
+        area=sqrt(nx(1,i,p)**2+nx(2,i,p)**2+nx(3,i,p)**2)
+        bad=bad+merge(0,1,area>0)+merge(0,1,area<=huge(area))    ! apart, so that the loop is vector code
+        w(i,p)=area
+        area=orient/area
+        nx(1,i,p)=nx(1,i,p)*area
+        nx(2,i,p)=nx(2,i,p)*area
+        nx(3,i,p)=nx(3,i,p)*area
+      end do
+      if(bad>0)return
+    end do
+    info=0
+  end subroutine
+
+  ! Step 2 of the pipeline: the group of each target, by its distance from the patch. Up to 2 is far enough for a sum over
+  ! the finer nodes of a level, the higher the finer: level l of ref is group l+2-nlevel. 3 is near and 4 on the patch.
+  ! hself is self, but false on the pieces of a cut patch, where a target can be far from one piece and near another.
+  subroutine pg_route_r64(ikernel,ref,device,npatches,local_start,m,tx,self,hself,nv,sx,rts,rps,r_vert,n,x,w,group,info,tnx)
+    integer, intent(in) :: ikernel
+    type(pg_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    integer(int64), intent(in) :: local_start(npatches+1),m       ! targets local_start(p) to local_start(p+1)-1 of patch p
+    real(dp), intent(in) :: tx(3,m)
+    logical, intent(in) :: self(m),hself(m)
+    integer, intent(in) :: nv
+    real(dp), intent(in) :: sx(3,nv,npatches),rts(3,nv,npatches),rps(3,nv,npatches),r_vert(3,3,npatches)
+    integer, intent(in) :: n
+    real(dp), intent(in) :: x(3,n,npatches),w(n,npatches)
+    integer, intent(out) :: group(m),info
+    real(dp), intent(in), optional :: tnx(3,m)                    ! target normals, Stokes traction only
+    real(dp) :: bend(7)
+    integer(int64) :: a,k
+    integer :: p
+    if(device/=0)then                                             ! the GPU. No code yet: order 4
+      info=pg8_gpu_route_r32(ikernel,ref%gpu,ref%margin,nv,m,local_start,tx,hself,sx,group)
+      return
+    end if
+    info=0
+    do p=1,npatches
+      a=local_start(p); k=local_start(p+1)-a
+      if(k==0)cycle
+      ! The first level that is far enough: outside its balls at order 16, outside its ellipses at orders 8 and 4.
+      if(pg16_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),n,x(:,:,p),w(:,p),group(a:a+k-1),info)==0)then
+        if(info/=0)return
+        cycle
+      end if
+      if(nv==36)call pg_surface_bend_r64(sx(:,:,p),r_vert(:,:,p),ref%on_surface,bend)
+      if(pg8_classify(ikernel,ref,k,tx(:,a:a+k-1),self(a:a+k-1),hself(a:a+k-1),sx(:,:,p),r_vert(:,:,p),bend, &
+           group(a:a+k-1))==0)cycle
+      if(present(tnx))then
+        if(pg4_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),rts(:,:,p),rps(:,:,p),group(a:a+k-1), &
+             tnx(:,a:a+k-1))==0)cycle
+      else
+        if(pg4_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),rts(:,:,p),rps(:,:,p),group(a:a+k-1))==0)cycle
+      end if
+      info=-2                                                     ! no such order
+      return
+    end do
+  end subroutine
+
   ! One of the two halves of the triangle v, cut at its edge e=(branch+1)/2, which ends at vertex e. The first half
   ! keeps the end of the edge, the second its start. The cut is off the middle, so that no node of the patch is on it.
   pure function pg_child_r64(v,branch) result(child)

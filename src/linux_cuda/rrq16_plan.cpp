@@ -3,12 +3,12 @@
 #include "rrq16_stokes.hpp"
 #include "rrq16_helmholtz.hpp"
 #include <cmath>
-#include "../layerpot16/linux_cuda/lp16_cuda.h"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/launch.h"
-#include "../../external/LineQuaaadrature/src/rootfinder16/linux_cuda/rf16_cuda.h"
-#include "../../external/LineQuaaadrature/src/linepot16/linux_cuda/linepot16_cuda.h"
-#include "../../external/LineQuaaadrature/src/ssqmoments16/linux_cuda/ssq16_cuda.h"
-#include "../../external/LineQuaaadrature/src/solidangle16/linux_cuda/sa16_cuda.h"
+#include "layerpot16/linux_cuda/lp16_cuda.h"
+#include "quatapprox16/linux_cuda/launch.h"
+#include "rootfinder16/linux_cuda/rf16_cuda.h"
+#include "linepot16/linux_cuda/linepot16_cuda.h"
+#include "ssqmoments16/linux_cuda/ssq16_cuda.h"
+#include "solidangle16/linux_cuda/sa16_cuda.h"
 
 #include <algorithm>
 #include <climits>
@@ -164,7 +164,7 @@ template<class T> struct Plan<T>::Impl {
     detail::HelmholtzClose helmholtz_view() {
         if constexpr(std::is_same_v<T,double>)
             return {patches,n,int(close_count),offsets,source,normal,source_weight,close_tx,self,pivots,info,swap_slot,
-                    frame,grad,lu,fm,edge,deriv,harmonics,local_tx,w1,w3,w5,omega,cubic,jacobian};
+                    frame,lu,fm,edge,deriv,harmonics,local_tx,w1,w3,w5,omega,cubic,jacobian};
         else return {};
     }
 

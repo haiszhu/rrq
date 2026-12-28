@@ -10,6 +10,7 @@ module rrq8_cuda
   public :: rrq8_cuda_create, rrq8_cuda_query, rrq8_cuda_apply_r32, rrq8_cuda_apply_r64
   public :: rrq8_cuda_apply_device_r32, rrq8_cuda_apply_device_r64
   public :: rrq8_cuda_store_matrix, rrq8_cuda_matrix_r32, rrq8_cuda_matrix_r64
+  public :: rrq8_cuda_reserve_r32, rrq8_cuda_copy_in_r32, rrq8_cuda_copy_out_r32, rrq8_gpu_density_r32, rrq8_gpu_close_r32
 
   integer, parameter, public :: RRQ8_LAP3DDLP = 1, RRQ8_LAP3DSLPN = 2, RRQ8_LAP3DSLP = 3, RRQ8_LAP3DDLPN = 4
   integer, parameter, public :: RRQ8_HELM3DDLP = 6, RRQ8_HELM3DSLP = 7, RRQ8_HELM3DSLPN = 8, RRQ8_HELM3DDLPN = 9
@@ -113,6 +114,44 @@ module rrq8_cuda
       import :: c_ptr
       type(c_ptr), value :: plan
     end subroutine
+    ! The step-by-step flow, in FP32 with the fits in FP64: rrq8_steps.cu. Its arrays are addresses on the device.
+    integer(c_int) function rrq8_cuda_reserve_r32(ikernel,npatches,m,address) bind(C)
+      import :: c_int,int64
+      integer(c_int), intent(in) :: ikernel,npatches
+      integer(int64), intent(in) :: m
+      integer(int64), intent(out) :: address(10)
+    end function
+    integer(c_int) function rrq8_cuda_copy_in_r32(tables,sources,start,m,tx,tnx,self,hself,nin,sigma,address) bind(C)
+      import :: c_int,c_double,int64,rrq8_tables,rrq8_sources
+      type(rrq8_tables), intent(in) :: tables
+      type(rrq8_sources), intent(in) :: sources
+      integer(int64), intent(in) :: start(*),m
+      real(c_double), intent(in) :: tx(3,*),tnx(3,*),sigma(*)
+      type(*), intent(in) :: self(*),hself(*)                ! default logicals
+      integer(c_int), intent(in) :: nin
+      integer(int64), intent(out) :: address(7)
+    end function
+    integer(c_int) function rrq8_cuda_copy_out_r32(u,m,ids,nout,nt,pot) bind(C)
+      import :: c_int,c_double,int64
+      real(c_double), intent(in) :: u(*)
+      integer(int64), intent(in) :: m
+      integer(c_int), intent(in) :: ids(*),nout,nt
+      real(c_double), intent(out) :: pot(nout,nt)
+    end function
+    integer(c_int) function rrq8_gpu_density_r32(ikernel,zk,nv,npatches,sigma,f,back) bind(C)
+      import :: c_int,c_double
+      integer(c_int), intent(in) :: ikernel,nv,npatches
+      complex(c_double), intent(in) :: zk
+      real(c_double), intent(in) :: sigma(*)
+      real(c_double), intent(inout) :: f(*),back(*)
+    end function
+    integer(c_int) function rrq8_gpu_close_r32(ikernel,nv,npatches,m,start,group,frame,uc,back,u) bind(C)
+      import :: c_int,c_double,int64
+      integer(c_int), intent(in) :: ikernel,nv,npatches,group(*)
+      integer(int64), intent(in) :: m,start(*)
+      real(c_double), intent(in) :: frame(*),uc(*),back(*)
+      real(c_double), intent(inout) :: u(*)
+    end function
     function last_error() bind(C,name='rrq8_cuda_last_error') result(text)
       import :: c_ptr
       type(c_ptr) :: text

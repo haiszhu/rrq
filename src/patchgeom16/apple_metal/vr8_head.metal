@@ -1,5 +1,5 @@
 // Order 8 of the local Laplace, Helmholtz and Stokes DLP, SLP, SLPn and DLPn in
-// FP32, for rrq8_metal.m. EQUATION is 0, 1 or 2 and LAYER 0 to 3 in these orders.
+// FP32: what the kernels of every library start with. EQUATION is 0, 1 or 2 and LAYER 0 to 3 in these orders.
 //
 // Everything of a patch is in its local frame: axes e1, e3 x e1 and e3, the
 // normal of the vertex plane, origin off the patch and lengths times alpha, so
@@ -22,6 +22,9 @@
 // The Laplace layers and, times a phase, the Helmholtz ones are rows of these
 // for each close pair. The Stokes ones are sums of them for the densities that
 // a density gives, see close.
+//
+// SEPARATE = 1 has one kernel for each step, in its submodule and with order 16's names and an 8. SEPARATE = 0 has the
+// kernels that take several steps at once: mid, close_rows and Stokes' close. Both call the same functions.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -50,7 +53,7 @@ enum {
     TERMS = 10
 };
 
-// As rrq8_metal.m has them.
+// As launch.h has them.
 struct Patch {
     float m[3][3], m_lo[3][3], c[3], c_lo[3];       // local x = m (x - c), the rows of m
     float alpha, orientation;                       // sign of the edges' winding against the normals
@@ -71,7 +74,7 @@ struct Tables {
     float wave[2], wave2, series[5][TERMS][2];      // wavenumber, its |k|^2 and the series of phase
     int terms;
 };
-struct Call {
+struct Call {                                       // of the merged kernels
     int targets, blocks;                            // of route
     int patches, rule, node, nodes;                 // of mid: the rule, its first node and size
     int first, base, close;                         // the first pair or patch, or the end of a rule's pairs, the
@@ -83,3 +86,4 @@ constant float PI4 = 0.079577471545947667884f;
 
 inline float3 load(device const float *a) { return float3(a[0], a[1], a[2]); }
 inline float4 load4(constant float *a) { return float4(a[0], a[1], a[2], a[3]); }
+inline float4 load4(device const float *a) { return float4(a[0], a[1], a[2], a[3]); }

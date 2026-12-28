@@ -3,7 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 
-enum { NORMALS, CHARGES, DIPOLES, MONOPOLES };
+enum { NORMALS, CHARGES, DIPOLES, MONOPOLES, NODES };
 /* The VR4 nodes by even and odd parts, and the bubbles of the degree-4 positions. */
 enum { NE = 6, NO = 4, NPE = 3, NPO = 2 };
 
@@ -34,10 +34,10 @@ void columns(const double *p, int64_t ldp, const double *src, int nsrc, int npos
 }
 /* Rows r1 and r0, from the interpolated x-x0, N and sigma in the two lanes. */
 static inline __attribute__((always_inline))
-void finish(const int kind, const float64x2_t v[7], float64x2_t w, int64_t r0, int64_t r1,
-            double *x, double *out, float64x2_t range[2])
+void finish(const int kind, float64x2_t v[7], float64x2_t w, int64_t r0, int64_t r1,
+            double *x, double *out, const double *x0, double *rho, float64x2_t range[2])
 {
-    const float64x2_t s = vmulq_f64(w, v[6]);
+    const float64x2_t s = kind == NODES ? w : vmulq_f64(w, v[6]);
     const float64x2_t n2 = vfmaq_f64(vfmaq_f64(vmulq_f64(v[3], v[3]), v[4], v[4]), v[5], v[5]);
     range[0] = vminq_f64(range[0], n2);
     range[1] = vmaxq_f64(range[1], n2);
@@ -59,8 +59,12 @@ void finish(const int kind, const float64x2_t v[7], float64x2_t w, int64_t r0, i
         }
         return;
     }
+    if (kind == NODES) {
+        for (int c = 0; c < 3; ++c) v[c] = vaddq_f64(vdupq_n_f64(x0[c]), v[c]);
+        vst1q_lane_f64(rho + r1, v[6], 1); vst1q_lane_f64(rho + r0, v[6], 0);
+    }
     vst1q_f64(x + 3*r1, vzip2q_f64(v[0], v[1])); vst1q_lane_f64(x + 3*r1 + 2, v[2], 1);
-    if (kind == NORMALS) {
+    if (kind != CHARGES) {
         const float64x2_t nx = vmulq_f64(s, v[3]), ny = vmulq_f64(s, v[4]), nz = vmulq_f64(s, v[5]);
         vst1q_f64(out + 3*r1, vzip2q_f64(nx, ny)); vst1q_lane_f64(out + 3*r1 + 2, nz, 1);
         vst1q_f64(out + 3*r0, vzip1q_f64(nx, ny)); vst1q_lane_f64(out + 3*r0 + 2, nz, 0);
@@ -75,7 +79,7 @@ void finish(const int kind, const float64x2_t v[7], float64x2_t w, int64_t r0, i
 static inline __attribute__((always_inline))
 int32_t interpolate(const int kind, int64_t neven, int64_t nodd, int64_t ldp, const double *pe, const double *po,
                     const double *se, const double *so, const int32_t *pair_a, const int32_t *pair_b,
-                    const double *w, double scale, double *x, double *out)
+                    const double *w, double scale, double *x, double *out, const double *x0, double *rho)
 {
     float64x2_t range[2] = {vdupq_n_f64(INFINITY), vdupq_n_f64(0)};
     if (kind == DIPOLES) scale *= -0.5;
@@ -96,7 +100,7 @@ int32_t interpolate(const int kind, int64_t neven, int64_t nodd, int64_t ldp, co
             const int64_t a0 = pair_a[k0] - 1, a1 = pair_a[k1] - 1;
             const float64x2_t weight = vmulq_n_f64(vld1q_lane_f64(w + a1, vld1q_dup_f64(w + a0), 1), scale);
             if (k0 >= nodd) {
-                finish(kind, e[h], weight, a0, a1, x, out, range);
+                finish(kind, e[h], weight, a0, a1, x, out, x0, rho, range);
                 continue;
             }
             float64x2_t plus[7], minus[7];
@@ -104,8 +108,8 @@ int32_t interpolate(const int kind, int64_t neven, int64_t nodd, int64_t ldp, co
                 plus[c] = vaddq_f64(e[h][c], o[h][c]);
                 minus[c] = vsubq_f64(e[h][c], o[h][c]);
             }
-            finish(kind, minus, weight, pair_b[k0] - 1, pair_b[k1] - 1, x, out, range);
-            finish(kind, plus, weight, a0, a1, x, out, range);
+            finish(kind, minus, weight, pair_b[k0] - 1, pair_b[k1] - 1, x, out, x0, rho, range);
+            finish(kind, plus, weight, a0, a1, x, out, x0, rho, range);
         }
     }
     return !(vminvq_f64(range[0]) > 0 && vmaxvq_f64(range[1]) < INFINITY);
@@ -122,16 +126,17 @@ int32_t interpolate(const int kind, int64_t neven, int64_t nodd, int64_t ldp, co
  * for the row weights w, whichever is given. The packed sources of layerpot16's
  * potentials take the place of both,
  *   dipole(:,i) = [x, |x|^2, -nw/2, -x.nw] or monopole(:,i) = [x, |x|^2, q, q, unused],
- * and x is not set. pe and po have ldp rows, a multiple of four, those
+ * and x is not set. Given rho, x(:,i) = x0+(x-x0), nw(:,i) = scale w(i) N and rho(i) = sigma. pe and po have ldp rows, a multiple of four, those
  * of po past nodd zero. Four pairs at a time, the fourteen column sums of a
  * part in registers. info is 1 for an |N| that is not positive or not finite. */
 void pg4_interpolate_r64(int64_t neven, int64_t nodd, int64_t ldp, const double *pe, const double *po,
                              const double *se, const double *so, const int32_t *pair_a, const int32_t *pair_b,
                              const double *w, double scale,
-                             double *x, double *nw, double *q, double *dipole, double *monopole, int32_t *info)
+                             double *x, double *nw, double *q, double *dipole, double *monopole, int32_t *info,
+                             const double *x0, double *rho)
 {
-#define LEVEL(kind, out) interpolate(kind, neven, nodd, ldp, pe, po, se, so, pair_a, pair_b, w, scale, x, out)
-    *info = dipole ? LEVEL(DIPOLES, dipole) : monopole ? LEVEL(MONOPOLES, monopole) : nw ? LEVEL(NORMALS, nw) : LEVEL(CHARGES, q);
+#define LEVEL(kind, out) interpolate(kind, neven, nodd, ldp, pe, po, se, so, pair_a, pair_b, w, scale, x, out, x0, rho)
+    *info = rho ? LEVEL(NODES, nw) : dipole ? LEVEL(DIPOLES, dipole) : monopole ? LEVEL(MONOPOLES, monopole) : nw ? LEVEL(NORMALS, nw) : LEVEL(CHARGES, q);
 #undef LEVEL
 }
 
@@ -208,7 +213,7 @@ void quad_off(const double *S, double reach, double tilt, const quad_r64 *q, con
     }
 }
 
-enum { NLEVEL = 6, NGROUP = NLEVEL + 2 };
+enum { NLEVEL = 6, NGROUP = NLEVEL + 2, GROUP1 = -3 };
 /* The tests of a target off the surface: none, by height, or by height and normal. */
 enum { ANY, HEIGHT, TILT };
 
@@ -217,6 +222,8 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
            const double *points, const double *rho, const double *rho_off, const double *surface, double reach, double tilt,
            int32_t *group, int64_t *counts, int64_t *ids)
 {
+    /* Without counts, group(m) has each target's group, and ids is scratch. */
+    const int lists = counts != 0;
     /* Edges 12, 23, 31, then the medians from 1, 2 and 3. */
     static const int8_t from[6] = {0, 1, 2, 0, 1, 2}, to[6] = {1, 2, 0, 5, 3, 4};
     double on[NLEVEL], off_t[NLEVEL], c[6], p[6][3], ratio[6];
@@ -247,7 +254,8 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
     static const int32_t yes = 1;
     const int32x4_t bit = {0, 1, 2, 3};
     int64_t at[NGROUP] = {0}, left = m;
-    int32_t *list = group + NGROUP*stride;
+    int32_t *list = lists ? group + NGROUP*stride : (int32_t *)ids;
+    const int32x4_t level1 = vdupq_n_s32(GROUP1);
     if (test == ANY) {
         /* |y - p| + |y - q| is at least twice the distance from the chord's
          * midpoint, so every ratio passes level 1 beyond this sphere. */
@@ -272,7 +280,8 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
             const uint32x4_t out = vbicq_u32(vuzp1q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b)), vtstq_u32(sf, sf));
             const uint32_t of = vaddvq_u32(vandq_u32(out, one));
             const uint8x16_t id = vreinterpretq_u8_s32(vaddq_s32(vdupq_n_s32((int32_t)i), lane));
-            vst1q_u8((uint8_t *)(group + at[0]), vqtbl1q_u8(id, vld1q_u8(pack[of])));
+            if (lists) vst1q_u8((uint8_t *)(group + at[0]), vqtbl1q_u8(id, vld1q_u8(pack[of])));
+            else vst1q_s32(group + i, level1);
             vst1q_u8((uint8_t *)(list + left), vqtbl1q_u8(id, vld1q_u8(pack[15 - of])));
             at[0] += members[of];
             left += 4 - members[of];
@@ -356,6 +365,17 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
             g = vsubq_u32(g, vuzp1q_u32(vreinterpretq_u32_u64(in[0]), vreinterpretq_u32_u64(in[1])));
         }
         g = vbslq_u32(sf, vdupq_n_u32(NLEVEL + 1), g);
+        if (!lists) {
+            int32_t l[4], k4[4];
+            const int32x4_t to = vaddq_s32(vreinterpretq_s32_u32(g), level1);
+            if (test != ANY && n == 4) {
+                vst1q_s32(group + i, to);
+                continue;
+            }
+            vst1q_s32(l, id); vst1q_s32(k4, to);
+            for (int k = 0; k < n; ++k) group[l[k] - 1] = k4[k];
+            continue;
+        }
         uint32_t of = vaddvq_u32(vshlq_u32(vdupq_n_u32(1), vaddq_s32(vreinterpretq_s32_u32(vshlq_n_u32(g, 2)), bit)));
         if (n < 4) of &= 0x11111111u*((1u << n) - 1);
 #pragma clang loop unroll(full)
@@ -364,6 +384,7 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
             at[l] += members[of & 15];
         }
     }
+    if (!lists) return;
     for (int l = 0; l < NGROUP; ++l) {
         for (int64_t k = 0; k < at[l]; ++k) ids[k] = group[l*stride + k];
         ids += counts[l] = at[l];
@@ -381,7 +402,8 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
  * and 23, all from the source point x0.
  * A target takes the first level l = 1..6 with t > (r + 1/r)/2 for
  * r = rho(l), nonincreasing, 7 when there is none and 8 when self. counts(8)
- * and ids(m), one-based; group(m+3,9) is scratch and m < 2^31.
+ * and ids(m), one-based; group(m+3,9) is scratch and m < 2^31. Without counts,
+ * group(m) has the level less 4 of each target, and ids(m+3) is scratch.
  * Given surface, r = rho_off(l) for a target off the source's surface, that
  * is |s| > w, with d = x - x0, a = surface(:,1).d, b = surface(:,2).d and
  * s = surface(:,3).d - a (S1 a + S2 b) - S3 b^2, S = surface(:,4): the

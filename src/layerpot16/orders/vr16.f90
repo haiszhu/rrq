@@ -2,7 +2,8 @@
 ! apple_arm64/ and linux_x86/ in *_layerpot_vr16.c and gemv136*.c, portable/ in layerpot_vr16.c. A kernel returns 0 when it did
 ! the work. Otherwise it declines, and the caller goes on with its own plain code. An absent argument arrives as a null pointer.
 module lp16_kernels_mod
-  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_size_t, c_double, c_double_complex
+  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_size_t, c_double, c_double_complex, c_f_pointer, c_loc
+  use patchgeom, only: pg_tables
   implicit none
   public
 
@@ -259,4 +260,93 @@ module lp16_kernels_mod
       complex(c_double_complex), intent(out) :: rows(*)
     end function
   end interface
+contains
+  ! One level's sum over its n nodes, pot(:,i) = sum_j K(tx(:,i)-x_j) w_j rho_j for the nt targets i of ids. The kernels take
+  ! the targets and give the sums one after another.
+  integer function lp16_direct(ikernel,zk,nv,nt,ids,tx,n,x,nx,w,nin,rho,nout,pot,tnx)
+    integer, intent(in) :: ikernel,nv,nin,nout
+    complex(c_double_complex), intent(in) :: zk
+    integer(c_int64_t), intent(in) :: nt,ids(nt),n
+    real(c_double), intent(in) :: tx(3,*),x(3,n),nx(3,n),w(n)
+    real(c_double), intent(in), target :: rho(nin,n)
+    real(c_double), intent(inout) :: pot(nout,*)
+    real(c_double), intent(in), optional :: tnx(3,*)
+    complex(c_double_complex), pointer, contiguous :: zrho(:),zu(:)
+    integer(c_int64_t) :: i
+    integer :: k
+    lp16_direct=1
+    if(nv/=136)return
+    block                                           ! arrays only for this order
+      real(c_double) :: t(3,nt),a(3,nt)
+      real(c_double), target :: u(nout,nt)
+      do i=1,nt
+        t(:,i)=tx(:,ids(i))
+        if(present(tnx))a(:,i)=tnx(:,ids(i))
+      end do
+      call c_f_pointer(c_loc(rho),zrho,[n])
+      call c_f_pointer(c_loc(u),zu,[nout/2*nt])
+      select case(ikernel)
+      case(1); lp16_direct=lp16_lap3d_backend_r64(nt,t,n,x,nx,w,rho,ud=u)
+      case(2); lp16_direct=lp16_lap3dn_backend_r64(nt,t,n,x,sw=w,sigma=rho,gs=u)
+      case(3); lp16_direct=lp16_lap3d_backend_r64(nt,t,n,x,sw=w,sigma=rho,us=u)
+      case(4); lp16_direct=lp16_lap3dn_backend_r64(nt,t,n,x,nx,w,rho,gd=u)
+      case(5); lp16_direct=lp16_lap3ddlpnn_backend_r64(nt,t,n,x,nx,w,rho,u)
+      case(6); lp16_direct=lp16_helm3d_backend_r64(nt,t,n,x,nx,w,zk,zrho,ud=zu)
+      case(7); lp16_direct=lp16_helm3d_backend_r64(nt,t,n,x,sw=w,zk=zk,sigma=zrho,us=zu)
+      case(8); lp16_direct=lp16_helm3dn_backend_r64(nt,t,n,x,sw=w,zk=zk,sigma=zrho,gs=zu)
+      case(9); lp16_direct=lp16_helm3dn_backend_r64(nt,t,n,x,nx,w,zk,zrho,gd=zu)
+      case(10); lp16_direct=lp16_sto3d_backend_r64(nt,t,n,x,nx,w,rho,ud=u)
+      case(11); lp16_direct=lp16_sto3d_backend_r64(nt,t,n,x,sw=w,sigma=rho,us=u)
+      case(12); lp16_direct=lp16_sto3dn_backend_r64(nt,t,a,n,x,sw=w,sigma=rho,us=u)
+      case(13); lp16_direct=lp16_sto3dn_backend_r64(nt,t,a,n,x,nx,w,rho,ud=u)
+      end select
+      if(lp16_direct/=0)return
+      do k=1,nout                                     ! by rows: a column alone is a call of memcpy
+        pot(k,ids)=u(k,:)
+      end do
+    end block
+  end function
+
+  ! One batch of a level's rows, for the matrix: K w at the nodes x of rule r times the interpolation P from the patch's own, by the
+  ! even and odd halves of both. nc is the number of values at a target, 6 for a symmetric Stokes block, and half is for the products.
+  integer function lp16_paired_matrix(ikernel,zk,ref,r,nt,t,a,n,x,nx,w,nc,K,half,rows)
+    integer, intent(in) :: ikernel,r,nc
+    complex(c_double_complex), intent(in) :: zk
+    type(pg_tables), intent(in) :: ref
+    integer(c_int64_t), intent(in) :: nt,n
+    real(c_double), intent(in) :: t(3,nt),a(3,nt),x(3,n),nx(3,n),w(n)
+    real(c_double), intent(inout) :: K(nc*nt*n),half(nc*nt,ref%nv),rows(nc*nt,ref%nv)
+    integer :: j,m,ldp
+    external :: dgemm
+    lp16_paired_matrix=1
+    if(ref%nv/=136)return
+    associate(pa=>ref%pair_a(:,r),pb=>ref%pair_b(:,r),neven=>ref%neven(r),nodd=>ref%nodd(r),pa0=>ref%pair_a(:,0),pb0=>ref%pair_b(:,0))
+    select case(ikernel)
+    case(1); lp16_paired_matrix=lp16_lap3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
+    case(2); lp16_paired_matrix=lp16_lap3dslpn_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
+    case(3); lp16_paired_matrix=lp16_lap3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
+    case(4); lp16_paired_matrix=lp16_lap3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
+    case(5); lp16_paired_matrix=lp16_lap3ddlpnn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
+    case(6); lp16_paired_matrix=lp16_helm3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,zk,pa,pb,neven,nodd,K)
+    case(7); lp16_paired_matrix=lp16_helm3dslp_paired_matrix_r64(nt,t,n,x,w,zk,pa,pb,neven,nodd,K)
+    case(8); lp16_paired_matrix=lp16_helm3dslpn_paired_matrix_r64(nt,t,n,x,w,zk,pa,pb,neven,nodd,K)
+    case(9); lp16_paired_matrix=lp16_helm3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,zk,pa,pb,neven,nodd,K)
+    case(10); lp16_paired_matrix=lp16_sto3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
+    case(11); lp16_paired_matrix=lp16_sto3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
+    case(12); lp16_paired_matrix=lp16_sto3dslpn_paired_matrix_r64(nt,t,a,n,x,w,pa,pb,neven,nodd,K)
+    case(13); lp16_paired_matrix=lp16_sto3ddlpn_paired_matrix_r64(nt,t,a,n,x,nx,w,pa,pb,neven,nodd,K)
+    end select
+    if(lp16_paired_matrix/=0)return
+    m=int(nc*nt); ldp=size(ref%p_even,1)
+    call dgemm('N','N',m,72,neven,1._c_double,K,m,ref%p_even(1,1,r),ldp,0._c_double,half,m)
+    call dgemm('N','N',m,64,nodd,1._c_double,K(1+m*neven),m,ref%p_odd(1,1,r),ldp,0._c_double,half(1,73),m)
+    do j=1,64
+      rows(:,pa0(j))=half(:,j)+half(:,72+j)
+      rows(:,pb0(j))=half(:,j)-half(:,72+j)
+    end do
+    do j=65,72
+      rows(:,pa0(j))=half(:,j)
+    end do
+    end associate
+  end function
 end module

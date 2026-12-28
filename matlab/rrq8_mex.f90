@@ -1,4 +1,3 @@
-! rrq16_mex.f90 for RRQ8. The Laplace apply of rrq8_mod and the far sums.
 module rrq8_mex_state
   use iso_fortran_env, only: real64, int64
   use rrq8_mod, only: rrq8_reference, rrq8_workspace

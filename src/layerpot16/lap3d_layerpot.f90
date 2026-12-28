@@ -13,9 +13,11 @@ module lp_lap3d_mod
   use lp8_kernels_mod, only: lp8_lap3ddlp_direct, lp8_lap3dslp_direct, lp8_lap3dslpn_direct, lp8_lap3ddlpn_direct, &
        lp8_lap3ddlpnn_direct, lp8_lap3ddlp_paired_matrix, lp8_lap3dslp_paired_matrix, lp8_lap3dslpn_paired_matrix, &
        lp8_lap3ddlpn_paired_matrix, lp8_lap3ddlpnn_paired_matrix
-  use lp4_kernels_mod, only: lp4_lap3dd, lp4_lap3ds, lp4_lap3dsn, lp4_lap3ddn, lp4_lap3ddnn
+  use lp4_kernels_mod, only: lp4_lap3ddlp_direct, lp4_lap3dslp_direct, lp4_lap3dslpn_direct, lp4_lap3ddlpn_direct, &
+       lp4_lap3ddlpnn_direct
   implicit none
   private
+  public :: kernel                                           ! for the sum of all operators in layerpot.f90
   public :: lp_lap3d_rule_r64
   public :: lp_lap3dslp_direct_r64, lp_lap3ddlp_direct_r64, lp_lap3dsdlp_direct_r64, lp_lap3dslpn_direct_r64
   public :: lp_lap3ddlpnn_direct_r64, lp_lap3ddlpn_direct_r64, lp_lap3dsdlpn_direct_r64, lp_lap3ddlp_paired_matrix_r64
@@ -28,7 +30,8 @@ module lp_lap3d_mod
   public :: lp8_lap3ddlp_direct_r64, lp8_lap3dslp_direct_r64, lp8_lap3dslpn_direct_r64, lp8_lap3ddlpn_direct_r64
   public :: lp8_lap3ddlpnn_direct_r64, lp8_lap3ddlp_paired_matrix_r64, lp8_lap3dslp_paired_matrix_r64
   public :: lp8_lap3dslpn_paired_matrix_r64, lp8_lap3ddlpn_paired_matrix_r64, lp8_lap3ddlpnn_paired_matrix_r64
-  public :: lp4_lap3dd_r64, lp4_lap3ds_r64, lp4_lap3dsn_r64, lp4_lap3ddn_r64, lp4_lap3ddnn_r64
+  public :: lp4_lap3ddlp_direct_r64, lp4_lap3dslp_direct_r64, lp4_lap3dslpn_direct_r64, lp4_lap3ddlpn_direct_r64
+  public :: lp4_lap3ddlpnn_direct_r64
 
   integer,parameter :: DLP=1, SLPn=2, SLP=3, DLPn=4, DLPnn=5
   real(r64),parameter :: pi=acos(-1._r64)
@@ -622,52 +625,52 @@ contains
   ! normals n_j already, so the sums take 4 pi K. The columns of a result that are not in ids stay as they are.
 
   ! ud(i) = sum_j (n_j.d)/R^3. dipole(:,j) = [s_j,|s_j|^2,-n_j/2,-s_j.n_j] has two products ready for the tuned kernel.
-  subroutine lp4_lap3dd_r64(m,ids,tx,origin,n,dipole,ud)
+  subroutine lp4_lap3ddlp_direct_r64(m,ids,tx,origin,n,dipole,ud)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),dipole(8,n)
     real(r64),intent(inout) :: ud(*)
 
-    if(lp4_lap3dd(m,ids,tx,origin,n,dipole,ud)==0)return
+    if(lp4_lap3ddlp_direct(m,ids,tx,origin,n,dipole,ud)==0)return
     call direct_at(DLP,1,m,ids,tx,origin,n,dipole(:3,:),ud,snx=-2*dipole(5:7,:))
   end subroutine
 
   ! us(i) = sum_j q_j/R, with monopole(:,j) = [s_j,|s_j|^2,q_j,unused].
-  subroutine lp4_lap3ds_r64(m,ids,tx,origin,n,monopole,us)
+  subroutine lp4_lap3dslp_direct_r64(m,ids,tx,origin,n,monopole,us)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),monopole(8,n)
     real(r64),intent(inout) :: us(*)
 
-    if(lp4_lap3ds(m,ids,tx,origin,n,monopole,us)==0)return
+    if(lp4_lap3dslp_direct(m,ids,tx,origin,n,monopole,us)==0)return
     call direct_at(SLP,1,m,ids,tx,origin,n,monopole(:3,:),us,q=monopole(5,:))
   end subroutine
 
   ! gs(:,i) = -sum_j q_j d/R^3
-  subroutine lp4_lap3dsn_r64(m,ids,tx,origin,n,sx,sq,gs)
+  subroutine lp4_lap3dslpn_direct_r64(m,ids,tx,origin,n,sx,sq,gs)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),sq(n)
     real(r64),intent(inout) :: gs(3,*)
 
-    if(lp4_lap3dsn(m,ids,tx,origin,n,sx,sq,gs)==0)return
+    if(lp4_lap3dslpn_direct(m,ids,tx,origin,n,sx,sq,gs)==0)return
     call direct_at(SLPn,3,m,ids,tx,origin,n,sx,gs,q=sq)
   end subroutine
 
   ! gd(:,i) = sum_j (n_j - 3 (n_j.d) d/R^2)/R^3
-  subroutine lp4_lap3ddn_r64(m,ids,tx,origin,n,sx,snx,gd)
+  subroutine lp4_lap3ddlpn_direct_r64(m,ids,tx,origin,n,sx,snx,gd)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n)
     real(r64),intent(inout) :: gd(3,*)
 
-    if(lp4_lap3ddn(m,ids,tx,origin,n,sx,snx,gd)==0)return
+    if(lp4_lap3ddlpn_direct(m,ids,tx,origin,n,sx,snx,gd)==0)return
     call direct_at(DLPn,3,m,ids,tx,origin,n,sx,gd,snx=snx)
   end subroutine
 
   ! hd(:,i) = sum_j 3 ((n_j.d) (5 d d^T/R^2 - I) - d n_j^T - n_j d^T)/R^5, as xx, xy, xz, yy, yz, zz
-  subroutine lp4_lap3ddnn_r64(m,ids,tx,origin,n,sx,snx,hd)
+  subroutine lp4_lap3ddlpnn_direct_r64(m,ids,tx,origin,n,sx,snx,hd)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),origin(3),sx(3,n),snx(3,n)
     real(r64),intent(inout) :: hd(6,*)
 
-    if(lp4_lap3ddnn(m,ids,tx,origin,n,sx,snx,hd)==0)return
+    if(lp4_lap3ddlpnn_direct(m,ids,tx,origin,n,sx,snx,hd)==0)return
     call direct_at(DLPnn,6,m,ids,tx,origin,n,sx,hd,snx=snx)
   end subroutine
 

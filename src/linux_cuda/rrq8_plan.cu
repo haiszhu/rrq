@@ -3,7 +3,7 @@
 // self pairs and keeps nothing. A stored matrix replaces all but the mid sums.
 #include "rrq8_plan.hpp"
 #include "rrq8_patch.cuh"
-#include "../layerpot16/linux_cuda/layerpot_mid_vr8.cuh"
+#include "layerpot_mid_vr8.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -34,16 +34,14 @@ __global__ void input_kernel(const rrq8_cuda_tables *tables,int first,int patche
     const auto at=[&](const double *a,size_t n) { return a ? a+n*p:nullptr; };
     const double *sx=g.sx+3*nv*p;
     du+=3*nv*i; dv+=3*nv*i; snx+=3*nv*i;
-    double c[nv][3],orient=0,area=0,mean[3]={0,0,0};
-    for(int l=0;l<nv;++l) { pg8::cross(du+3*l,dv+3*l,c[l]); orient+=dot(c[l],snx+3*l); }
-    for(int l=0;l<nv;++l) {
-        area+=tables->mid_w[l]*sqrt(dot(c[l],c[l]));
-        for(int k=0;k<3;++k) { jn[3*(nv*p+l)+k]=orient<0 ? -c[l][k]:c[l][k]; mean[k]+=sx[3*l+k]; }
-    }
     Patch<double>& q=scratch[i];
-    int code=0;
-    if(!(fabs(orient)>0) || !make_patch(*tables,{sx,jn+3*nv*p,at(g.vertices,9),at(g.edge,3*ng),at(g.deriv,3*ng)},q)) code=1;
-    else if(pg8::bent(tables->corners,sx,du,dv)) code=2;
+    jn+=3*nv*p;
+    int code=load_patch(*tables,snx,du,dv,{sx,jn,at(g.vertices,9),at(g.edge,3*ng),at(g.deriv,3*ng)},jn,q);
+    double area=0,mean[3]={0,0,0};
+    for(int l=0;l<nv;++l) {
+        area+=tables->mid_w[l]*sqrt(dot(jn+3*l,jn+3*l));
+        for(int k=0;k<3;++k) mean[k]+=sx[3*l+k];
+    }
     for(int k=0;k<3;++k) { centers[3*p+k]=q.frame.center[k]; balls[4*p+k]=ball ? ball[4*i+k]:mean[k]/nv; }
     balls[4*p+3]=ball ? ball[4*i+3]:6.25*area;
     if(!(balls[4*p+3]>0 && balls[4*p+3]<1e300)) code=1;
@@ -92,18 +90,6 @@ template<class A,int in,int out,bool complex> __global__ void close_kernel(const
     }
 }
 
-template<class F> auto with_kernel(int kernel,F f)
-{
-#define RRQ8_CASE(k) case k: return f(std::integral_constant<int,k>{})
-    switch(kernel) {
-    RRQ8_CASE(RRQ8_LAP_DLP); RRQ8_CASE(RRQ8_LAP_SLPN); RRQ8_CASE(RRQ8_LAP_SLP); RRQ8_CASE(RRQ8_LAP_DLPN);
-    RRQ8_CASE(RRQ8_HELM_DLP); RRQ8_CASE(RRQ8_HELM_SLP); RRQ8_CASE(RRQ8_HELM_SLPN); RRQ8_CASE(RRQ8_HELM_DLPN);
-    RRQ8_CASE(RRQ8_STO_DLP); RRQ8_CASE(RRQ8_STO_SLP); RRQ8_CASE(RRQ8_STO_SLPN); RRQ8_CASE(RRQ8_STO_DLPN);
-    }
-#undef RRQ8_CASE
-    throw std::invalid_argument("unknown order-8 kernel");
-}
-
 template<class A> class Plan {
     int device,kernel,patches,targets,bits;
     size_t in,out,row;                                 // numbers per node, per target and in a row
@@ -131,6 +117,7 @@ public:
     Plan(const rrq8_cuda_tables& t,const rrq8_cuda_sources& s,const rrq8_cuda_targets& b,int kernel_,const double *zk_,int close_bits)
         : device(current()),kernel(kernel_),patches(s.patches),targets(b.targets),bits(close_bits),host(new rrq8_cuda_tables(t)),tables(&t,1),totals(classes)
     {
+        if(!known(kernel)) throw std::invalid_argument("unknown order-8 kernel");
         with_kernel(kernel,[&](auto k) { in=inputs(k)*parts(k); out=outputs(k)*parts(k); row=row_size(k); });
         if(patches<1 || targets<1) throw std::invalid_argument("invalid number of patches or targets");
         if(!s.sx || !s.snx || !s.du || !s.dv || !b.xyz) throw std::invalid_argument("missing geometry");
@@ -307,11 +294,7 @@ private:
         interp.upload(a.data(),a.size());
         weight.upload(std::vector<A>(t.mid_w,t.mid_w+nmid).data(),nmid);
         mid.interp=interp.data(); mid.weight=weight.data();
-        constexpr int column[]={0,0,1,2,3,4,0,2,1,3,5,6,7,8};      // of the class limits
-        const int c=column[kernel];
-        pg8::Cuts& cuts=search.cuts;
-        for(int l=0;l<levels;++l) { cuts.beside[l]=t.beside[c][l]; cuts.over[l]=t.over[c][l]; cuts.surface[l]=t.surface[c==5][l]; }
-        cuts.bent=c==0 || c==5;
+        search.cuts=cuts_of(t,kernel);
         search.sparse=outputs(kernel)>1 ? 2:5;
     }
 

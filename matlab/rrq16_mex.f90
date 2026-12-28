@@ -149,7 +149,7 @@ subroutine rrq16_candidate_r64(ikernel,sx,rts,rps,center,r2,info)
   real(real64), intent(out) :: center(3),r2
   integer, intent(out) :: info
   integer, parameter :: n1=171
-  integer, parameter :: RRQ16_HELM3DDLPN=9  ! Also build with the Laplace-only rrq16_mod.
+  integer, parameter :: RRQ16_HELM3DDLPN=9
   real(real64) :: src(136,9),geo(n1,9),x(3,n1),w(n1),c(3,1),rad(1),u(3),v(3)
   integer :: j
   external :: dgemm

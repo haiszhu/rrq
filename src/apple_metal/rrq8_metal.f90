@@ -2,13 +2,13 @@
 ! the Apple GPU in FP32. See rrq8_metal.h for the array extents and rrq8_tables.f90 for the
 ! tables.
 module rrq8_metal
-  use iso_c_binding, only: c_int, c_long_long, c_float, c_double, c_float_complex, c_double_complex, c_ptr, c_null_ptr, &
-      c_char, c_associated, c_f_pointer
+  use iso_c_binding, only: c_int, c_int64_t, c_long_long, c_float, c_double, c_float_complex, c_double_complex, c_ptr, c_null_ptr
   implicit none
   private
   public :: rrq8_metal_sources, rrq8_metal_tables, rrq8_metal_targets
   public :: rrq8_metal_create_r32, rrq8_metal_apply_r32, rrq8_metal_apply_c32, rrq8_metal_destroy
-  public :: rrq8_metal_pairs, rrq8_metal_root_failures, rrq8_metal_last_error, rrq8_metal_error
+  public :: rrq8_metal_copy_in_r32, rrq8_metal_copy_out_r32, rrq8_metal_close_r32
+  public :: rrq8_metal_pairs, rrq8_metal_root_failures, rrq8_metal_last_error
   public :: RRQ8_DLP, RRQ8_SLP, RRQ8_SLPN, RRQ8_DLPN
   public :: RRQ8_HELM_DLP, RRQ8_HELM_SLP, RRQ8_HELM_SLPN, RRQ8_HELM_DLPN
   public :: RRQ8_STO_DLP, RRQ8_STO_SLP, RRQ8_STO_SLPN, RRQ8_STO_DLPN
@@ -65,6 +65,35 @@ module rrq8_metal
       complex(c_float_complex), intent(in) :: sigma(*)
       complex(c_float_complex), intent(out) :: u(*)
     end function
+    ! For the steps one by one. An array on the device is its address.
+    integer(c_int) function rrq8_metal_copy_in_r32(sources,tables,local_start,m,tx,tnx,self,hself,nin,sigma,address) bind(C)
+      import
+      type(rrq8_metal_sources), intent(in) :: sources
+      type(rrq8_metal_tables), intent(in) :: tables
+      integer(c_int64_t), intent(in) :: local_start(*)
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*),tnx(*),sigma(*)
+      type(*), intent(in) :: self(*),hself(*)                 ! default logicals
+      integer(c_int), value :: nin
+      integer(c_int64_t), intent(out) :: address(7)
+    end function
+    integer(c_int) function rrq8_metal_copy_out_r32(u,m,ids,nout,nt,pot) bind(C)
+      import
+      type(*), intent(in) :: u(*)
+      integer(c_int64_t), value :: m
+      integer(c_int), intent(in) :: ids(*)
+      integer(c_int), value :: nout,nt
+      real(c_double), intent(inout) :: pot(*)
+    end function
+    ! Step 8, of what steps 7 and 4 left, uc and back: added to pot.
+    integer(c_int) function rrq8_metal_close_r32(ikernel,tables,nv,m,local_start,group,frame,uc,back,pot) bind(C)
+      import
+      integer(c_int), intent(in) :: ikernel,nv
+      type(c_ptr), value :: tables
+      integer(c_int64_t), intent(in) :: m
+      type(*), intent(in) :: local_start(*),group(*),frame(*),uc(*),back(*)
+      type(*), intent(inout) :: pot(*)
+    end function
     subroutine rrq8_metal_pairs(plan,pairs) bind(C)
       import
       type(c_ptr), value :: plan
@@ -82,21 +111,4 @@ module rrq8_metal
       type(c_ptr), value :: plan
     end subroutine
   end interface
-
-contains
-  ! The message of the last failure on this thread.
-  function rrq8_metal_error() result(message)
-    character(:), allocatable :: message
-    character(kind=c_char), pointer :: text(:)
-    type(c_ptr) :: p
-    integer :: n
-    message=''
-    p=rrq8_metal_last_error()
-    if(.not.c_associated(p))return
-    call c_f_pointer(p,text,[256])
-    do n=1,256
-      if(text(n)==char(0))exit
-      message=message//text(n)
-    end do
-  end function
 end module

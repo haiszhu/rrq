@@ -1,5 +1,5 @@
 #include "rrq16_helmholtz.hpp"
-#include "../../external/QuatApproximation/src/quatapprox16/linux_cuda/launch.h"
+#include "quatapprox16/linux_cuda/launch.h"
 #include <algorithm>
 #include <climits>
 #include <stdexcept>
@@ -432,8 +432,9 @@ void check(cudaError_t status,const char *stage)
     if(status!=cudaSuccess) throw std::runtime_error(std::string(stage)+": "+cudaGetErrorString(status));
 }
 
-template<Operator op>
-void build_rows(const HelmholtzClose& p,const double *values,const double *coefficients,double *rows)
+// rows is for all pairs, or empty: then it is filled anew for each window of patches, and done(first,count,rows) uses it.
+template<Operator op,class F>
+void build_rows(const HelmholtzClose& p,const double *values,const double *coefficients,double *rows,F done)
 {
     using pg16::Array;
     constexpr int halves=op==Operator::slp ? 2:1;
@@ -442,11 +443,14 @@ void build_rows(const HelmholtzClose& p,const double *values,const double *coeff
     check(cudaMemcpy(offsets.data(),p.offsets,offsets.size()*sizeof(int),cudaMemcpyDeviceToHost),"read pair offsets");
     for(int i=0;i<p.patches;++i) std::fill(owner.begin()+offsets[i],owner.begin()+offsets[i+1],i);
     const int window=std::min(p.patches,patch_window),capacity=std::min(p.m,pair_window);
-    // Each polynomial on all patches of a window.
-    std::vector<double> polynomials(size_t(vr)*vr*window);
-    for(size_t i=0;i<polynomials.size();++i)
-        polynomials[i]=values[i%vr+vr*(i/(size_t(vr)*window))];
-    const Array<double> density(polynomials),change(coefficients,size_t(vr)*vr);
+    const Array<double> polynomials(values,size_t(vr)*vr),change(coefficients,size_t(vr)*vr);
+    Array<double> part;
+    if(!rows) {
+        int most=0;
+        for(int first=0;first<p.patches;first+=window)
+            most=std::max(most,offsets[std::min(first+window,p.patches)]-offsets[first]);
+        part.resize(size_t(most)*row_components<op>*vr);
+    }
     const Array<double> fits(size_t(halves)*modes*vr*window);
     const Array<double> moments(size_t(capacity)*moment_count<op>),weights(size_t(capacity)*sets<op>*modes);
     const Array<int> patches(owner);
@@ -461,18 +465,10 @@ void build_rows(const HelmholtzClose& p,const double *values,const double *coeff
         const int begin=offsets[first],end=offsets[first+count];
         if(begin==end) continue;
         const size_t f=first;
-        const double *grad=p.grad+3*vr*vr*f,*lu=p.lu+4*vr*vr*f,*normal=p.snx+3*vr*f,*frame=p.frame+13*f;
-        const int *pivots=p.pivots+vr*f,*info=p.info+f;
-        for(int k=0;k<vr;++k) {
-            const double *s=density.data()+size_t(k)*vr*window;
-            double *a=fits.data()+size_t(k)*count*halves*modes;
-            if constexpr(op==Operator::slp)
-                check(qa16_cuda_lap3dslp_fit_r64(count,grad,s,lu,pivots,info,normal,frame,p.fm+vr*vr*f,a,nullptr),"fit polynomials");
-            else if constexpr(op==Operator::slpn)
-                check(qa16_cuda_lap3dslpn_fit_r64(count,grad,s,lu,pivots,info,normal,frame,a,nullptr),"fit polynomials");
-            else
-                check(qa16_cuda_lap3ddlp_fit_r64(count,grad,s,lu,pivots,info,a,nullptr),"fit polynomials");
-        }
+        double *window_rows=rows ? rows:part.data()-size_t(begin)*row_components<op>*vr;     // from the first pair of all
+        check(qa16_cuda_polynomial_fit_r64(count,op==Operator::slp ? QA16_FIT_SLP:op==Operator::slpn ? QA16_FIT_NORMAL:QA16_FIT_SCALAR,
+            polynomials.data(),p.lu+4*vr*vr*f,p.pivots+vr*f,p.info+f,p.snx+3*vr*f,p.frame+13*f,op==Operator::slp ? p.fm+vr*vr*f:nullptr,
+            fits.data(),nullptr),"fit polynomials");
         for(int j=begin;j<end;j+=capacity) {
             const int m=std::min(capacity,end-j);
             std::vector<Tile> host;
@@ -486,10 +482,11 @@ void build_rows(const HelmholtzClose& p,const double *values,const double *coeff
             check(cudaGetLastError(),"moments of the edge rule");
             check(qa16_cuda_backward_r64(plan.get(),m,p.local_tx+3*size_t(j),moments.data(),weights.data(),nullptr),
                   "translate backwards");
-            row_kernel<op><<<int(host.size()),vr>>>(tiles.data(),j,first,count,p.frame,weights.data(),fits.data(),change.data(),rows);
+            row_kernel<op><<<int(host.size()),vr>>>(tiles.data(),j,first,count,p.frame,weights.data(),fits.data(),change.data(),window_rows);
             check(cudaGetLastError(),"Laplace weights");
             check(cudaDeviceSynchronize(),"Laplace weights");
         }
+        done(first,count,window_rows);
     }
 }
 
@@ -504,29 +501,37 @@ template<class F> void dispatch(Operator op,F f)
     }
 }
 
-template<Operator op,bool real>
-void evaluate(const Helmholtz& h,const HelmholtzClose& c,const HelmholtzMid& m,const HelmholtzGather& g,
-              const double *sigma,double *out,cudaStream_t stream)
+template<bool real>
+Wave<real> powers(const double *k)
 {
     Wave<real> w;
-    w.norm2=h.k[0]*h.k[0]+h.k[1]*h.k[1];
-    if constexpr(real) w.k=h.k[0];
-    else w.k={h.k[0],h.k[1]};
+    w.norm2=k[0]*k[0]+k[1]*k[1];
+    if constexpr(real) w.k=k[0];
+    else w.k={k[0],k[1]};
     const auto product=[](auto a,auto b) {
         if constexpr(real) return a*b;
         else return Complex{a.re*b.re-a.im*b.im,a.re*b.im+a.im*b.re};
     };
     w.k2=product(w.k,w.k); w.k3=product(w.k2,w.k); w.k5=product(w.k3,w.k2);
+    return w;
+}
+
+template<Operator op,bool real>
+void evaluate(const Helmholtz& h,const HelmholtzClose& c,const HelmholtzMid& m,const HelmholtzGather& g,
+              const double *sigma,double *out,cudaStream_t stream)
+{
+    const Wave<real> w=powers<real>(h.k);
     if(!h.mid_values.empty()) {
         interpolate<<<dim3(m.patches,4),128,0,stream>>>(m,sigma,h.q.data());
         check(cudaGetLastError(),"interpolate Helmholtz density");
         mid_kernel<op,real><<<m.patches,128,0,stream>>>(m,w,h.q.data(),h.mid_values.data());
         check(cudaGetLastError(),"evaluate Helmholtz mid");
     }
-    if(!h.close_values.empty()) {
+    if(!h.rows.empty()) {
         close_kernel<op,real><<<c.patches,128,0,stream>>>(c,h.rows.data(),w,sigma,h.close_values.data());
         check(cudaGetLastError(),"evaluate Helmholtz close");
     }
+    if(!g.targets) return;                             // rrq16_steps.cu adds the values of the pairs itself
     gather<2*components<op>><<<(unsigned(g.targets)+127)/128,128,0,stream>>>(
         g,h.mid_values.data(),h.close_values.data(),out);
     check(cudaGetLastError(),"gather Helmholtz");
@@ -539,7 +544,23 @@ void Helmholtz::setup(const HelmholtzClose& p,const double *values,const double 
         constexpr Operator layer=decltype(tag)::value;
         rows.resize(size_t(p.m)*row_components<layer>*vr);
         close_values.resize(size_t(p.m)*2*components<layer>);
-        build_rows<layer>(p,values,coefficients,rows.data());
+        build_rows<layer>(p,values,coefficients,rows.data(),[](int,int,const double*) {});
+    });
+}
+
+void Helmholtz::close(const HelmholtzClose& p,const double *values,const double *coefficients,const double *sigma)
+{
+    dispatch(op,[&](auto tag) {
+        constexpr Operator layer=decltype(tag)::value;
+        close_values.resize(size_t(p.m)*2*components<layer>);
+        build_rows<layer>(p,values,coefficients,nullptr,[&](int first,int count,const double *part) {
+            HelmholtzClose c=p;                        // the pairs keep their numbers
+            const size_t f=size_t(vr)*first;
+            c.offsets+=first; c.sx+=3*f; c.snx+=3*f; c.sw+=f;
+            if(k[1]==0) close_kernel<layer,true><<<count,128>>>(c,part,powers<true>(k),sigma+2*f,close_values.data());
+            else close_kernel<layer,false><<<count,128>>>(c,part,powers<false>(k),sigma+2*f,close_values.data());
+            check(cudaGetLastError(),"evaluate Helmholtz close");
+        });
     });
 }
 

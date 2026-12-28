@@ -122,11 +122,11 @@ static inline __attribute__((always_inline)) void sto3d_mid(int kind,int64_t im,
  * sn(3,n) the normals scaled by weight and 3/(4 pi); and the tractions along
  * tnx of the forces scaled by -3/(4 pi) and of the double layer, its normals
  * by 3/(4 pi). */
-int lp4_sto3ds(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_sto3dslp_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *sx,const double *f,double *u) { sto3d_mid(MID_S,m,ids,tx,0,origin,n,sx,0,f,u); return 0; }
-int lp4_sto3dd(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_sto3ddlp_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *sx,const double *sn,const double *f,double *u) { sto3d_mid(MID_D,m,ids,tx,0,origin,n,sx,sn,f,u); return 0; }
-int lp4_sto3dsn(int64_t m,const int64_t *ids,const double *tx,const double *tnx,const double *origin,int64_t n,
+int lp4_sto3dslpn_direct(int64_t m,const int64_t *ids,const double *tx,const double *tnx,const double *origin,int64_t n,
         const double *sx,const double *f,double *u) { sto3d_mid(MID_SN,m,ids,tx,tnx,origin,n,sx,0,f,u); return 0; }
-int lp4_sto3ddn(int64_t m,const int64_t *ids,const double *tx,const double *tnx,const double *origin,int64_t n,
+int lp4_sto3ddlpn_direct(int64_t m,const int64_t *ids,const double *tx,const double *tnx,const double *origin,int64_t n,
         const double *sx,const double *sn,const double *f,double *u) { sto3d_mid(MID_DN,m,ids,tx,tnx,origin,n,sx,sn,f,u); return 0; }

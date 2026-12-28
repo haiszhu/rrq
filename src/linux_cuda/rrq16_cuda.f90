@@ -1,7 +1,7 @@
 ! Linux CUDA backend for local Laplace and Stokes layers. See rrq16_cuda.h
 ! for the column-major array extents and the orientation of sampled edges.
 module rrq16_cuda
-  use iso_c_binding, only: c_int, c_double, c_double_complex, c_float, c_ptr, c_null_ptr
+  use iso_c_binding, only: c_int, c_int64_t, c_double, c_double_complex, c_float, c_ptr, c_null_ptr
   implicit none
   private
   public :: rrq16_cuda_create_vr_stokes_r64
@@ -32,6 +32,7 @@ module rrq16_cuda
   public :: rrq16_cuda_apply_r64, rrq16_cuda_apply_r32
   public :: rrq16_cuda_apply_device_r64, rrq16_cuda_apply_device_r32
   public :: rrq16_cuda_destroy, rrq16_cuda_last_error, rrq16_cuda_fallback_edges
+  public :: rrq16_cuda_reserve_r64, rrq16_cuda_copy_in_r64
 
   ! Use c_loc on contiguous host arrays with TARGET. Keep them alive until
   ! plan creation or one-shot evaluation returns. All geometric data are real(c_double).
@@ -372,5 +373,23 @@ module rrq16_cuda
       import
       type(c_ptr), value :: plan
     end subroutine
+    ! The step-by-step flow, in FP64: rrq16_steps.cu. Every address is one struct on the host, which the steps share.
+    integer(c_int) function rrq16_cuda_reserve_r64(ikernel,npatches,m,address) bind(C)
+      import
+      integer(c_int), intent(in) :: ikernel,npatches
+      integer(c_int64_t), intent(in) :: m
+      integer(c_int64_t), intent(out) :: address(13)
+    end function
+    integer(c_int) function rrq16_cuda_copy_in_r64(sources,start,tx,tnx,self,hself,nin,sigma, &
+        koorn_v,koorn_u,address) bind(C)
+      import
+      type(rrq16_cuda_vr_sources), intent(in) :: sources
+      integer(c_int64_t), intent(in) :: start(*)
+      real(c_double), intent(in) :: tx(3,*),tnx(3,*),sigma(*)
+      type(*), intent(in) :: self(*),hself(*)                ! default logicals
+      integer(c_int), intent(in) :: nin
+      real(c_double), intent(in), target :: koorn_v(136,136),koorn_u(136,136)     ! for Helmholtz. They stay on the host
+      integer(c_int64_t), intent(out) :: address(7)
+    end function
   end interface
 end module

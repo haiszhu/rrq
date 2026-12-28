@@ -1,7 +1,7 @@
 ! Apple Metal backend for the local scalar Laplace and Helmholtz DLP, SLP, SLPn
 ! and DLPn and the local Stokes layers. See rrq16_metal.h for the column-major array extents and the orientation of sampled edges.
 module rrq16_metal
-  use iso_c_binding, only: c_int, c_float, c_double, c_double_complex, c_ptr, c_null_ptr
+  use iso_c_binding, only: c_int, c_int64_t, c_float, c_double, c_double_complex, c_ptr, c_null_ptr
   implicit none
   private
   public :: rrq16_geometry
@@ -21,6 +21,7 @@ module rrq16_metal
   public :: RRQ16_HELMHOLTZ_DLP, RRQ16_HELMHOLTZ_SLP, RRQ16_HELMHOLTZ_SLPN, RRQ16_HELMHOLTZ_DLPN
   public :: rrq16_metal_create_r64, rrq16_metal_apply_r64, rrq16_metal_apply_pairs_r64
   public :: rrq16_metal_create_r32, rrq16_metal_apply_r32, rrq16_metal_apply_pairs_r32
+  public :: rrq16_metal_tables, rrq16_metal_copy_in_r64, rrq16_metal_density_r64, rrq16_metal_close_r64
   public :: rrq16_metal_destroy, rrq16_metal_last_error, rrq16_metal_fallback_edges
 
   ! The fields of a Stokes plan's mask.
@@ -43,6 +44,14 @@ module rrq16_metal
     type(c_ptr) :: wparam=c_null_ptr, interp=c_null_ptr, gl=c_null_ptr, wgl=c_null_ptr
     type(c_ptr) :: leg=c_null_ptr, hi=c_null_ptr, lo=c_null_ptr
     integer(c_int) :: edge_nodes=0            ! samples per edge: n, or 29n (also 0)
+  end type
+
+  ! The tables of the steps, the same for all patches: rrq16_metal_tables of patchgeom16's launch.h.
+  type, bind(C) :: rrq16_metal_tables
+    integer(c_int) :: nodes(4)=0, groups(4)=0
+    type(c_ptr) :: offsets=c_null_ptr, types=c_null_ptr, interp=c_null_ptr, weights=c_null_ptr
+    type(c_ptr) :: gl=c_null_ptr, wgl=c_null_ptr, leg=c_null_ptr, wparam=c_null_ptr, refine=c_null_ptr
+    type(c_ptr) :: koorn_v=c_null_ptr, koorn_u=c_null_ptr
   end type
 
   ! The sources and targets of rrq16_cuda in src/linux_cuda, field for field.
@@ -69,6 +78,33 @@ module rrq16_metal
   end type
 
   interface
+    ! For the steps one by one. An array on the device is its address, and a value two FP32 numbers.
+    integer(c_int) function rrq16_metal_copy_in_r64(tables,npatches,ne,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,local_start,m, &
+        tx,tnx,self,hself,nin,sigma,address) bind(C)
+      import
+      type(rrq16_metal_tables), intent(in) :: tables
+      integer(c_int), value :: npatches,ne,nin
+      real(c_double), intent(in) :: sx(*),snx(*),sw(*),rts(*),rps(*),r_vert(*),sxbd(*),sxbd_deriv(*),tx(*),tnx(*),sigma(*)
+      integer(c_int64_t), intent(in) :: local_start(*)
+      integer(c_int64_t), value :: m
+      type(*), intent(in) :: self(*),hself(*)                 ! default logicals
+      integer(c_int64_t), intent(out) :: address(7)
+    end function
+    ! Step 4 for Helmholtz: back gets the density and the wave number's constants.
+    integer(c_int) function rrq16_metal_density_r64(zk,sigma,back) bind(C)
+      import
+      complex(c_double_complex), intent(in) :: zk
+      type(*), intent(in) :: sigma(*)
+      type(*), intent(inout) :: back(*)
+    end function
+    ! Step 8, of what step 7 left in uc: added to pot.
+    integer(c_int) function rrq16_metal_close_r64(ikernel,tables,npatches,group,frame,uc,back,pot) bind(C)
+      import
+      integer(c_int), value :: ikernel,npatches
+      type(rrq16_metal_tables), intent(in) :: tables
+      type(*), intent(in) :: group(*),frame(*),uc(*),back(*)
+      type(*), intent(inout) :: pot(*)
+    end function
     integer(c_int) function rrq16_metal_create_local_r64(plan,a,b) bind(C)
       import
       type(c_ptr), intent(out) :: plan

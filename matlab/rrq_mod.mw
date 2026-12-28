@@ -1,0 +1,170 @@
+$ void pg_gpu_reserve(double bytes, int64_t *address);
+$ int rrq_close_r64_mex_();
+$ int rrq_edge_r64_mex_();
+$ int rrq_frame_r64_mex_();
+$ int rrq_density_r64_mex_();
+
+@function [nd,nf,f,back] = rrq_density_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,group,nv,sx,snx,sw,nin,sigma)
+% Step 4: the densities to fit, f, and what puts their results together again, back.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+nd = ref.nd(ikernel); nf = ref.nf(ikernel); most = nf; nback = ref.nback(ikernel);
+address = ref.address; npatches1 = npatches+1; nodes = nv*npatches; densities = nv*nf*npatches;
+zk = complex(zk);
+if isscalar(sx)   % on the GPU: every array is an address
+  own = ref.nfit(ikernel,2) == 1;   % the steps make their arrays, with two FP32 numbers a value
+  bytes = 4*nd*nv*npatches*(nf == 1)*(1+own);
+# pg_gpu_reserve(double bytes, output int64_t[1] f);
+  bytes = 4*nback*m*~own;
+# pg_gpu_reserve(double bytes, output int64_t[1] back);
+# rrq_density_r64_mex_(int[1] ikernel, dcomplex[1] zk, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t group, int[1] nv, int64_t sx, int64_t snx, int64_t sw, int[1] nin, int64_t sigma, int[1] nd, inout int[1] nf, int64_t f, int64_t back, output int[1] info);
+else
+  f = zeros(nd,densities); back = zeros(nback,m);
+  if device ~= 0, info = -3; else
+# rrq_density_r64_mex_(int[1] ikernel, dcomplex[1] zk, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nv,npatches] sw, int[1] nin, double[nin,nodes] sigma, int[1] nd, inout int[1] nf, inout double[nd,densities] f, inout double[nback,m] back, output int[1] info);
+  end
+  f = reshape(f,nd,nv,most,npatches); f = f(:,:,1:nf,:);
+end
+if info == -3, text = sprintf('rrq_density_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','rrq_density_r64: info = %d',info); end
+end
+
+@function [frame,qhat] = rrq_frame_r64_mex(ikernel,ref,device,npatches,nv,sx,snx,sw,r_vert)
+% Step 4: the frame of each patch, and the direction of its normals.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.address; nodes = nv*npatches; corners = 3*npatches;
+if isscalar(sx)   % on the GPU: every array is an address
+  frame = sx; qhat = sx;   % copy-in has made them with the patches
+# rrq_frame_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int[1] nv, int64_t sx, int64_t snx, int64_t sw, int64_t r_vert, int64_t frame, int64_t qhat, output int[1] info);
+else
+  frame = zeros(13,npatches); qhat = zeros(3,npatches);
+  if device ~= 0, info = -3; else
+# rrq_frame_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nv,npatches] sw, double[3,corners] r_vert, inout double[13,npatches] frame, inout double[3,npatches] qhat, output int[1] info);
+  end
+end
+if info == -3, text = sprintf('rrq_frame_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','rrq_frame_r64: info = %d',info); end
+end
+
+@function [nr,edge,deriv] = rrq_edge_r64_mex(ref,device,npatches,nv,sx,ne,sxbd,sxbd_deriv)
+% Step 4: the nodes and tangents of the three edges.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+nr = ref.nr;
+address = ref.address; nodes = nv*npatches; edges = 3*ne*npatches; samples = 3*nr*npatches;
+if isscalar(sx)   % on the GPU: every array is an address
+  edge = sx; deriv = sx;   % copy-in has made them with the patches
+# rrq_edge_r64_mex_(int64_t[1] address, int[1] device, int[1] npatches, int[1] nv, int64_t sx, int[1] ne, int64_t sxbd, int64_t sxbd_deriv, int[1] nr, int64_t edge, int64_t deriv, output int[1] info);
+else
+  edge = zeros(3,samples); deriv = zeros(3,samples);
+  if device ~= 0, info = -3; else
+# rrq_edge_r64_mex_(int64_t[1] address, int[1] device, int[1] npatches, int[1] nv, double[3,nodes] sx, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nr, inout double[3,samples] edge, inout double[3,samples] deriv, output int[1] info);
+  end
+  edge = reshape(edge,3,nr,3,npatches); deriv = reshape(deriv,3,nr,3,npatches);
+end
+if info == -3, text = sprintf('rrq_edge_r64: not written yet for nv %d, device %d',ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','rrq_edge_r64: info = %d',info); end
+end
+
+@function pot = rrq_close_r64_mex(ikernel,ref,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot)
+% Step 8: the results put together and turned back to the original axes, added to pot.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.address; npatches1 = npatches+1; results = nf*m;
+if isscalar(frame)   % on the GPU: every array is an address
+# rrq_close_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t group, int64_t frame, int64_t qhat, int[1] nc, int[1] nf, int64_t uc, int64_t back, int[1] nout, int64_t pot, output int[1] info);
+else
+  nback = ref.nback(ikernel);
+  if device ~= 0, info = -3; else
+# rrq_close_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, int[m] group, double[13,npatches] frame, double[3,npatches] qhat, int[1] nc, int[1] nf, double[nc,results] uc, double[nback,m] back, int[1] nout, inout double[nout,m] pot, output int[1] info);
+  end
+end
+if info == -3, text = sprintf('rrq_close_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','rrq_close_r64: info = %d',info); end
+end
+
+@function A = rrq_close_matrix_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P,nin,far,nc,near,nout,A)
+% Step 8 of the matrix: the rows, back to the original axes and the whole patch, added to A. A = 0 to start.
+% CPU: written. GPU: not written yet, matrices there come after the apply.
+persistent told
+na = nout*nin*nv/(1+any(ikernel == 6:9)); nnear = nc*ref.nd(ikernel)*nv;
+if isscalar(A), A = zeros(na,m); end
+A = reshape(A,na,m);
+address = ref.address; npatches1 = npatches+1; nodes = nv*npatches;
+zk = complex(zk);
+if device ~= 0, info = -3; else
+# FORTRAN rrq_close_matrix_r64_mex(int[1] ikernel, dcomplex[1] zk, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, double[13,npatches] frame, double[3,npatches] qhat, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nv,npatches] sw, double[nv,nodes] P, int[1] nin, double[na,m] far, int[1] nc, double[nnear,m] near, int[1] nout, inout double[na,m] A, output int[1] info);
+end
+if info == -3, text = sprintf('rrq_close_matrix_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','rrq_close_matrix_r64: info = %d',info); end
+if npatches == 1, A = reshape(A,nout*m,[]); end   % one patch: a row for each target and component
+end
+
+@function ref = rrq_reference_r64_mex(nv)
+% The tables of one order: nv = 136, 36 or 10 nodes on a patch, for order 16, 8 or 4. ref has the addresses of the compiled tables, one for
+% each library, and the sizes of what the steps return.
+# FORTRAN rrq_reference_r64_mex(int[1] nv, output int64_t[5] ref, output int[3] edge, output int[13,9] sizes, output int[1] info);
+if info ~= 0, error('rrq:info','rrq_reference_r64: info = %d',info); end
+ref = struct('address',ref(1),'pg',ref(2),'qa',ref(3),'linepot',ref(4),'solidangle',ref(5),'nv',nv,'nr',edge(1),'ng',edge(2),'ncorr',edge(3), ...
+    'n',sizes(:,[1 8]),'nd',sizes(:,2),'nf',sizes(:,3),'nc',sizes(:,4),'nfit',sizes(:,[5 9]),'nmap',sizes(:,6),'nback',sizes(:,7));
+end
+
+@function [nh,start,hm,hids,pself,hself,hx,hnx,hw,hts,hps,hvert,hne,hxbd,hxbd_deriv,hsigma] = rrq_har_r64_mex(ref,npatches,local_start,m,ids,self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma)
+% Cut the high aspect ratio patches into pieces, on the CPU: nh patches with hm targets. The first call cuts, the second fetches the pieces.
+address = ref.address; nodes = nv*npatches; corners = 3*npatches; edges = 3*ne*npatches; npatches1 = npatches+1;
+sigma = reshape(sigma,nin,nodes); on = double(self);
+hne = ne; nh = 0; hm = 0;
+for fetch = 0:1
+  if fetch == 1 && nh == npatches, break, end   % nothing is cut
+  nh1 = nh+1; hnodes = nv*nh; hcorners = 3*nh; hedges = 3*ne*nh;
+# FORTRAN rrq_har_r64_mex(int64_t[1] address, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, int[m] ids, int[m] on, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nv,npatches] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nin, double[nin,nodes] sigma, int[1] fetch, inout int[1] nh, inout int64_t[1] hm, output int64_t[nh1] start, output int[hm] hids, output int[hm] pself, output int[hm] hself, output double[3,hnodes] hx, output double[3,hnodes] hnx, output double[nv,nh] hw, output double[3,hnodes] hts, output double[3,hnodes] hps, output double[3,hcorners] hvert, output double[3,hedges] hxbd, output double[3,hedges] hxbd_deriv, output double[nin,hnodes] hsigma, output int[1] info);
+  if info ~= 0, error('rrq:info','rrq_har_r64: info = %d',info); end
+end
+if nh == npatches
+  start = local_start; hids = ids; pself = self; hself = self; hx = sx; hnx = snx; hw = sw; hts = rts; hps = rps; hvert = r_vert; hxbd = sxbd; hxbd_deriv = sxbd_deriv; hsigma = reshape(sigma,nin,nv,npatches);
+else
+  pself = pself ~= 0; hself = hself ~= 0; hids = hids(:).';
+  hx = reshape(hx,3,nv,nh); hnx = reshape(hnx,3,nv,nh); hts = reshape(hts,3,nv,nh); hps = reshape(hps,3,nv,nh); hvert = reshape(hvert,3,3,nh);
+  hxbd = reshape(hxbd,3,ne,3,nh); hxbd_deriv = reshape(hxbd_deriv,3,ne,3,nh); hsigma = reshape(hsigma,nin,nv,nh);
+end
+end
+
+@function [local_start,htx,htnx,self,hself,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,sigma] = rrq_copy_in_r64_mex(device,npatches,local_start,m,tx,tnx,self,hself,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma)
+% Copy a group's inputs to the GPU, once. From here on they are addresses. On the CPU nothing is copied.
+% GPU: orders 16 and 8 on Metal. Not written yet for order 4.
+persistent told
+nodes = nv*npatches; corners = 3*npatches; edges = 3*ne*npatches; npatches1 = npatches+1; on = double(self); hon = double(hself); rho = reshape(sigma,nin,nodes);
+# FORTRAN rrq_copy_in_r64_mex(int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, double[3,m] tnx, int[m] on, int[m] hon, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nv,npatches] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nin, double[nin,nodes] rho, output int64_t[14] address, output int[1] info);
+if info == -3, text = sprintf('rrq_copy_in_r64: not written yet for nv %d, device %d, the arrays stay in MATLAB',nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','rrq_copy_in_r64: info = %d',info); end
+htx = tx; htnx = tnx;
+if device ~= 0 && info == 0
+  address = num2cell(address);
+  [local_start,htx,htnx,self,hself,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,sigma] = address{:};
+end
+end
+
+$ int rrq_copy_out_r64_mex_();
+
+@function [pot,info] = rrq_copy_out_r64_mex(device,nt,m,ids,nout,u)
+% Wait, add up the patches' values at each target, and copy them out, once. The arrays on the GPU are then free.
+% CPU: written. GPU: orders 16 and 8 on Metal. Not written yet for order 4.
+persistent told
+pot = zeros(nout,nt);
+if device ~= 0
+  if ~isscalar(u), u = 0; end   % no address: the steps did not run on the GPU
+# rrq_copy_out_r64_mex_(int[1] device, int[1] nt, int64_t[1] m, int[m] ids, int[1] nout, int64_t u, inout double[nout,nt] pot, output int[1] info);
+else
+  u = reshape(u,nout,m);
+# rrq_copy_out_r64_mex_(int[1] device, int[1] nt, int64_t[1] m, int[m] ids, int[1] nout, double[nout,m] u, inout double[nout,nt] pot, output int[1] info);
+end
+if info == -3, text = sprintf('rrq_copy_out_r64: not written yet for device %d',device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end, info = 0; end
+end

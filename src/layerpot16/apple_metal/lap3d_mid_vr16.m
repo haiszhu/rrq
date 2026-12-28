@@ -160,6 +160,18 @@ int lp16_metal_mid_create(lp16_metal_mid_plan **plan, id<MTLDevice> device, int 
     return 0;
 }
 
+int lp16_metal_mid_all_rows(lp16_metal_mid_plan *plan)
+{
+    if (!plan) return 1;
+    LP16MetalMidPlan *m = (__bridge LP16MetalMidPlan *)(void *)plan;
+    Region *region = m->regions.contents;
+    long rows = 0;
+    for (long i = 0; i < (long)levels * m->patches; rows += region[i++].nodes) region[i].source = (int)rows;
+    if (rows > INT_MAX) return 1;
+    m->rows = (int)rows;
+    return 0;
+}
+
 int lp16_metal_mid_destroy(lp16_metal_mid_plan *plan)
 {
     if (plan) (void)(__bridge_transfer LP16MetalMidPlan *)(void *)plan;

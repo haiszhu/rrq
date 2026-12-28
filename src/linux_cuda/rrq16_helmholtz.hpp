@@ -12,14 +12,14 @@ namespace rrq16::detail {
 // The fits of unit densities are so large that a smooth density loses eight digits.
 //
 // Borrowed device arrays. The first group lasts as long as the plan. Setup
-// alone reads the rest, which the plan then releases.
+// and close read the rest, and a plan releases it after setup.
 struct HelmholtzClose {
     int patches,n,m;
     const int *offsets;
     const double *sx,*snx,*sw,*tx;
 
     const int *self,*pivots,*info,*slot;
-    const double *frame,*grad,*lu,*fm,*edge,*deriv,*harmonics,*local_tx;
+    const double *frame,*lu,*fm,*edge,*deriv,*harmonics,*local_tx;
     const double *w1,*w3,*w5,*omega,*cubic,*jacobian;
 };
 struct HelmholtzMid {
@@ -44,6 +44,8 @@ struct Helmholtz {
     // and coefficients(136,136), its inverse.
     void setup(const HelmholtzClose& p,const double *values,const double *coefficients);
     void setup(std::size_t source_rows,std::size_t mid_pairs);
+    // close_values for one density. It makes the weights for some patches at a time and does not keep them.
+    void close(const HelmholtzClose& p,const double *values,const double *coefficients,const double *sigma);
     // sigma(2,136,P) and out(2,components,targets) hold (real,imaginary).
     void apply(const HelmholtzClose& c,const HelmholtzMid& m,const HelmholtzGather& g,
                const double *sigma,double *out,cudaStream_t stream) const;

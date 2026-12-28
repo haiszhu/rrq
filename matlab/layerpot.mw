@@ -1,0 +1,41 @@
+$ void pg_gpu_reserve(double bytes, int64_t *address);
+$ int lp_direct_r64_mex_();
+
+@function pot = lp_direct_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,group,n,x,nx,w,nin,rho,nout,tnx)
+% Step 3: the sum over the finer nodes, at the targets far enough for it.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.pg;
+zk = complex(zk);
+if isscalar(tx)   % on the GPU: every array is an address
+  bytes = 4*nout*m*(1+(ref.nfit(ikernel,2) == 1));   % 1: two FP32 numbers a value
+# pg_gpu_reserve(double bytes, output int64_t[1] pot);
+# lp_direct_r64_mex_(int[1] ikernel, dcomplex[1] zk, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t group, int[1] n, int64_t x, int64_t nx, int64_t w, int[1] nin, int64_t rho, int[1] nout, int64_t pot, output int[1] info, int64_t tnx);
+else
+  npatches1 = npatches+1; fine = n*npatches;
+  if isempty(tnx), tnx = zeros(3,m); end
+  pot = zeros(nout,m);
+  rho = reshape(rho,nin,fine);
+# lp_direct_r64_mex_(int[1] ikernel, dcomplex[1] zk, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, int[1] n, double[3,fine] x, double[3,fine] nx, double[n,npatches] w, int[1] nin, double[nin,fine] rho, int[1] nout, inout double[nout,m] pot, output int[1] info, double[3,m] tnx);
+end
+if info == -3, text = sprintf('lp_direct_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','lp_direct_r64: info = %d',info); end
+end
+
+@function far = lp_paired_matrix_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,group,n,x,nx,w,nin,nout,tnx)
+% Step 3 of the matrix: the rows of that sum.
+% CPU: written. GPU: not written yet, matrices there come after the apply.
+persistent told
+na = nout*nin*ref.nv/(1+any(ikernel == 6:9));
+address = ref.pg; npatches1 = npatches+1; fine = n*npatches;
+if isempty(tnx), tnx = zeros(3,m); end
+zk = complex(zk);
+far = zeros(na,m);
+if device ~= 0, info = -3; else
+# FORTRAN lp_paired_matrix_r64_mex(int[1] ikernel, dcomplex[1] zk, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, int[1] n, double[3,fine] x, double[3,fine] nx, double[n,npatches] w, int[1] nin, int[1] nout, inout double[na,m] far, output int[1] info, double[3,m] tnx);
+end
+if info == -3, text = sprintf('lp_paired_matrix_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','lp_paired_matrix_r64: info = %d',info); end
+end

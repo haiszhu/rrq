@@ -8,23 +8,10 @@
 
 namespace rrq8 {
 namespace {
-using lp8::Complex; using qa8::nf;
-constexpr int threads=128;
+using lp8::Complex; using qa8::nf; using qa8::Block; using qa8::shared_bytes; using qa8::fields_size;
 __host__ __device__ constexpr int edge_table(int k) { return ng*qa8::moments(fit_of(k)); }     // numbers of a patch
 // Codes of a patch: 1 singular fit. counts: roots, nonfinite results, long waves.
 struct Status { int code,patch,roots,nonfinite,waves; };
-
-struct Block {
-#ifdef __CUDA_ARCH__
-    __host__ __device__ int id() const { return threadIdx.x; }
-    __host__ __device__ int size() const { return blockDim.x; }
-    __host__ __device__ void sync() const { __syncthreads(); }
-#else
-    __host__ __device__ int id() const { return 0; }
-    __host__ __device__ int size() const { return 1; }
-    __host__ __device__ void sync() const {}
-#endif
-};
 
 // The fits of a batch
 template<class S> struct Fits {
@@ -36,17 +23,7 @@ template<class S> struct Fits {
     Status *status;
 };
 
-// The matrix of a fit takes 97 KB of shared memory in FP64, so one block runs on each
-// SM. The right side joins it if there is only one.
-extern __shared__ double memory[];
-template<class S> constexpr size_t shared_bytes(int columns)
-{
-    return sizeof(S)*(4*nf*nf+(columns==1 ? qa8::right_side(1):0))+nf*sizeof(long long)+nf*sizeof(int);
-}
-__host__ __device__ constexpr int fields_size(int k,int columns)
-{
-    return (columns==1 ? 0:qa8::right_side(columns))+qa8::field(columns)+qa8::second_field(fit_of(k),columns);
-}
+extern __shared__ double memory[];                    // of shared_bytes
 
 template<class S,class A,int kernel,int M>
 __global__ void fit_kernel(Fits<S> f,const Patch<double> *frames,Patch<S> *patches,const long long *offsets,const A *sigma)
@@ -89,6 +66,7 @@ template<class S> __device__ bool too_long(const double *x,const pg8::Frame<S>& 
     return lp8::helm3d_too_long(wave,S(sqrt(pg8::dot(d,d)))+p.size);
 }
 
+// This kernel and row_kernel take steps 5 to 8 at once.
 template<class S,class A,int kernel>
 __global__ void value_kernel(Fits<S> f,const long long *offsets,const int *ids,const A *sigma,A *u)
 {

@@ -1,5 +1,6 @@
 #ifndef RRQ8_CUDA_H
 #define RRQ8_CUDA_H
+#include "patchgeom16/linux_cuda/launch.h"  /* the operators and the reference tables */
 
 #ifdef __cplusplus
 extern "C" {
@@ -8,29 +9,6 @@ extern "C" {
 /* The order-8 layers of rrq8_mod on the GPU: 36 VR8 nodes per patch, GL8 edges
    and a quaternion fit of degree 9. All arrays are column-major HOST arrays in
    double. P=patches>0, N=targets>0. */
-enum { RRQ8_NODES=36, RRQ8_FIT_NODES=55, RRQ8_LEVELS=6, RRQ8_MID_NODES=654 };
-/* The operators have the numbers of rrq8_mod. There is no Laplace DLPnn (5). */
-enum { RRQ8_LAP_DLP=1, RRQ8_LAP_SLPN, RRQ8_LAP_SLP, RRQ8_LAP_DLPN,
-       RRQ8_HELM_DLP=6, RRQ8_HELM_SLP, RRQ8_HELM_SLPN, RRQ8_HELM_DLPN,
-       RRQ8_STO_DLP, RRQ8_STO_SLP, RRQ8_STO_SLPN, RRQ8_STO_DLPN };
-
-/* Reference tables, from rrq8_cuda_tables_r64 in rrq8_cuda.f90. The comments
-   give the Fortran shapes, reversed in C. */
-typedef struct rrq8_cuda_tables {
-    double gl[8], wgl[8], bary[8];       /* GL8 nodes, weights and barycentric weights */
-    double legendre[8][8];               /* (8,8) GL values to Legendre coefficients */
-    double swap[8][8];                   /* (8,8) moments of powers to GL weights */
-    double koorn_u[36][36], koorn_v[36][36];  /* VR8 values to Koornwinder coefficients and back */
-    double corners[36][3];               /* (3,36) VR8 values to vertices */
-    double edge_p[36][24], edge_dp[36][24];   /* (24,36) to the edges 3->1, 1->2, 2->3 and d/dt */
-    double fit_interp[36][55];           /* (55,36) VR8 values to the VR10 nodes of the fit */
-    double fit_modes[36][55];            /* (55,36) Koornwinder polynomials there */
-    double mid_p[36][654], mid_w[654];   /* (654,36) VR8 values to the mid rules, and their weights */
-    int mid_nodes[6];                    /* nodes of the rules, the first is VR8 */
-    double beside[9][6], over[9][6];     /* class limits by columns of the 9 kernel groups */
-    double surface[2][6], on_surface;
-} rrq8_cuda_tables;
-
 typedef struct rrq8_cuda_sources {
     int patches;
     const double *sx, *snx;              /* (3,36,P), of the normals only the side counts */
@@ -72,7 +50,7 @@ int rrq8_cuda_create(rrq8_cuda_plan **out, const rrq8_cuda_tables *tables, const
    stay direct sums. A failure, such as too little memory, leaves the plan as it was. */
 int rrq8_cuda_store_matrix(rrq8_cuda_plan *plan);
 
-/* The whole matrix of the local part, on the host, as rrq_matrix_r64. Patch p has the
+/* The whole matrix of the local part, on the host, as rrq_matrix_mesh_r64. Patch p has the
    m=start[p+1]-start[p] targets target[start[p]...], from 0 and in order, and the block
    (nout*m,nin*36) by columns from A[nout*nin*36*start[p]], components fastest. For
    Helmholtz each entry is (real,imaginary), so all offsets in A double.

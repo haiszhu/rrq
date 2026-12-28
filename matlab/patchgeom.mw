@@ -1,0 +1,49 @@
+$ void pg_gpu_reserve(double bytes, int64_t *address);
+$ int pg_interpolate_r64_mex_();
+$ int pg_route_r64_mex_();
+
+@function [n,x,nx,w,rho] = pg_interpolate_r64_mex(ikernel,ref,device,npatches,nv,sx,snx,rts,rps,nin,sigma)
+% Step 1: finer nodes on every patch, with the density on them. Without nin and sigma, only the nodes.
+% CPU: written. GPU: orders 16 and 8 on Metal, where x has the nodes, normals, weights and density. No code yet for order 4.
+persistent told
+n = ref.n(ikernel,1+(device ~= 0)); address = ref.pg;
+if isscalar(sx)   % on the GPU: every array is an address
+  if nargin < 10, nin = 0; sigma = 0; end
+  bytes = 48*n*npatches*(ref.nfit(ikernel,2) ~= 1);   % 1: the step makes its arrays
+# pg_gpu_reserve(double bytes, output int64_t[1] x);
+# pg_gpu_reserve(double bytes, output int64_t[1] nx);
+  w = x; rho = x;
+# pg_interpolate_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int[1] nv, int64_t sx, int64_t snx, int64_t rts, int64_t rps, int[1] nin, int64_t sigma, int[1] n, int64_t x, int64_t nx, int64_t w, int64_t rho, output int[1] info);
+else
+  if nargin < 10, nin = 0; sigma = zeros(0,nv*npatches); end
+  nodes = nv*npatches; fine = n*npatches;
+  x = zeros(3,fine); nx = zeros(3,fine); w = zeros(n,npatches); rho = zeros(nin,fine);
+  sigma = reshape(sigma,nin,nodes);
+# pg_interpolate_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[3,nodes] rts, double[3,nodes] rps, int[1] nin, double[nin,nodes] sigma, int[1] n, inout double[3,fine] x, inout double[3,fine] nx, inout double[n,npatches] w, inout double[nin,fine] rho, output int[1] info);
+  x = reshape(x,3,n,npatches); nx = reshape(nx,3,n,npatches); rho = reshape(rho,nin,n,npatches);
+end
+if info == -3, text = sprintf('pg_interpolate_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','pg_interpolate_r64: info = %d',info); end
+end
+
+@function group = pg_route_r64_mex(ikernel,ref,device,npatches,local_start,m,tx,self,hself,nv,sx,rts,rps,r_vert,n,x,w,tnx)
+% Step 2: sort the targets of each patch: up to 2 far enough, 3 near, 4 on the patch.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4.
+persistent told
+address = ref.pg;
+if isscalar(sx)   % on the GPU: every array is an address
+  bytes = 4*m;
+# pg_gpu_reserve(double bytes, output int64_t[1] group);
+# pg_route_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t self, int64_t hself, int[1] nv, int64_t sx, int64_t rts, int64_t rps, int64_t r_vert, int[1] n, int64_t x, int64_t w, int64_t group, output int[1] info, int64_t tnx);
+else
+  npatches1 = npatches+1; nodes = nv*npatches; corners = 3*npatches; fine = n*npatches;
+  if isempty(tnx), tnx = zeros(3,m); end
+  group = zeros(m,1);
+  self = double(self); hself = double(hself);
+# pg_route_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] self, int[m] hself, int[1] nv, double[3,nodes] sx, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] n, double[3,fine] x, double[n,npatches] w, inout int[m] group, output int[1] info, double[3,m] tnx);
+end
+if info == -3, text = sprintf('pg_route_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','pg_route_r64: info = %d',info); end
+end

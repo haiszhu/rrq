@@ -609,6 +609,7 @@ void Stokes<T>::apply(const StokesClose<T>& p,const T *sigma,T *out,cudaStream_t
             finish(8,Dn);
         }
     }
+    if(!out) return;                                   // rrq16_steps.cu adds the values of the pairs itself
     int k=0;
     for(int op : {1,2,4,8}) if(p.mask&op) {
         check(gather_vector<T>(p.targets,p.start,p.pairs,p.values+3*m*k,out+3ull*p.targets*k,stream),

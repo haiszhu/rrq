@@ -3,7 +3,7 @@ module rrq16_mod
   use, intrinsic :: iso_c_binding, only: c_int, c_bool
   implicit none
   private
-  public :: rrq16_reference_r64, rrq16_apply_r64, rrq16_matrix_r64
+  public :: rrq16_reference_r64, nearest_cut
 
   integer, parameter, public :: RRQ16_LAP3DDLP = 1, RRQ16_LAP3DSLPN = 2, RRQ16_LAP3DSLP = 3, RRQ16_LAP3DDLPN = 4
   integer, parameter, public :: RRQ16_LAP3DDLPNN = 5, RRQ16_HELM3DDLP = 6, RRQ16_HELM3DSLP = 7
@@ -58,6 +58,8 @@ module rrq16_mod
     real(r64) :: har_edge_dp(3*gl24,n20)
   end type rrq16_reference
 
+#ifndef RRQ_TABLES_ONLY
+  public :: rrq16_apply_r64, rrq16_matrix_r64
   type, public :: rrq16_workspace
 
     real(r64), allocatable :: har_sx(:,:,:), har_snx(:,:,:)
@@ -92,6 +94,7 @@ module rrq16_mod
     real(r64), allocatable :: local_edge(:,:), local_deriv(:,:), edge_basis(:,:), edge_values(:,:)
     logical, allocatable :: selfbuf(:)
   end type rrq16_workspace
+#endif
 
 contains
 
@@ -501,6 +504,7 @@ contains
     nearest_cut=maxloc(gap,dim=1)
   end function
 
+#ifndef RRQ_TABLES_ONLY
   subroutine mid_geometry(ref,work,l1,l2,sx,snx,rts,rps,info)
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     type(rrq16_reference), intent(in) :: ref
@@ -3628,5 +3632,6 @@ contains
     end do panels
 #endif
   end subroutine rrq16_matrix_r64
+#endif
 
 end module rrq16_mod

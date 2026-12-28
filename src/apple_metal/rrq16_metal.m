@@ -34,13 +34,13 @@
 // result are real and imaginary parts.
 #import <Metal/Metal.h>
 #import "rrq16_metal.h"
-#import "../layerpot16/apple_metal/lp16_metal.h"
-#import "../../external/LineQuaaadrature/src/linepot16/apple_metal/linepot16_metal.h"
-#import "../../external/QuatApproximation/src/quatapprox16/apple_metal/launch.h"
-#import "../../external/LineQuaaadrature/src/rootfinder16/apple_metal/rf16_metal.h"
-#import "../../external/LineQuaaadrature/src/solidangle16/apple_metal/sa16_metal.h"
-#import "../../external/LineQuaaadrature/src/ssqmoments16/apple_metal/ssq16_metal.h"
-#include <complex.h>
+#import "layerpot16/apple_metal/lp16_metal.h"
+#import "linepot16/apple_metal/linepot16_metal.h"
+#import "quatapprox16/apple_metal/launch.h"
+#import "rootfinder16/apple_metal/rf16_metal.h"
+#import "solidangle16/apple_metal/sa16_metal.h"
+#import "ssqmoments16/apple_metal/ssq16_metal.h"
+#include "rrq16_pack.h"
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -74,9 +74,9 @@ struct call {
     float constants[4];
 };
 
-// What a setup kernel of rrq16_helmholtz.metal is called with: its struct Rows.
+// What the Helmholtz kernels are called with: struct Rows of quatapprox16's edge_weights_vr16.metal.
 struct rows {
-    int first, base;
+    int first, base, kept;
 };
 
 // What makes a scalar layer Helmholtz's: the wave number and the Koornwinder
@@ -107,10 +107,7 @@ const char *rrq16_metal_last_error(void)
     int layer;         // dlp, slp, slpn or dlpn
     size_t close, mid; // pairs
     id<MTLComputePipelineState> contract, gather, project_swaps;
-    // The close sum's constants, as rrq16_close.metal declares them.
-    struct {
-        float gl[24][2], lambda[24][2], two_pi[2], scale[2], gl_low[24];
-    } constants;
+    struct constants constants;
     qa16_metal_kernels *qa;
     rf16_metal_kernels *rf;
     linepot16_metal_kernels *line;
@@ -184,40 +181,6 @@ const char *rrq16_metal_last_error(void)
 #define PAIR(array, i) ((double)(array)[2 * (i)] + (array)[2 * (i) + 1])
 // A pair plan's array of third floats; an FP32 plan has none.
 #define LOW(buffer, at) (p->single ? NULL : (float *)(buffer).contents + (at))
-
-// count doubles, less shift's three components in turn when given, in
-// double: as float pairs (width 2), where low takes each value's third
-// float, or rounded to float (width 1).
-static void pack(const double *v, size_t count, const double *shift, int width, float *out, float *low)
-{
-    for (size_t i = 0; i < count; ++i) {
-        const double x = shift ? v[i] - shift[i % 3] : v[i];
-        const float high = (float)x;
-        out[width * i] = high;
-        if (width == 1) continue;
-        const float next = (float)(x - high);
-        out[2 * i + 1] = next;
-        if (low) low[i] = (float)(x - high - next);
-    }
-}
-
-// x - a - b t to the last bit: an edge sample less its line is about 50 times
-// smaller than either, and the close sum interpolates the difference.
-static double less_line(double x, double a, double b, double t)
-{
-    const double p = b * t, low = fma(b, t, -p);
-    const double s = x - a, u = s - x, first = (x - (s - u)) - (a + u);
-    const double v = s - p, w = v - s, second = (s - (v - w)) - (p + w);
-    return v + (first + second - low);
-}
-
-// The mean VR node of a patch, sx(3,136): the origin of its packing frame
-// and CUDA's centroid.
-static void centroid(const double *sx, double *center)
-{
-    center[0] = center[1] = center[2] = 0;
-    for (size_t i = 0; i < 408; ++i) center[i % 3] += sx[i] / 136;
-}
 
 // The close sum and the gather of rrq16_close.metal. A Stokes plan compiles
 // rrq16_stokes.metal after it and takes that file's kernels.
@@ -513,36 +476,6 @@ static int prepare_swaps(RRQ16MetalPlan *p)
     return qa16_metal_fused_bind_cubic(p->fused, p->swap_slot, p->cubic) ? fail("fused plan") : 0;
 }
 
-// The phase's constants, as rrq16_helmholtz.metal declares them: with u = k/|k|
-// the coefficients of x^q, x = |k|^2 r^2, in cos z, cos z + z sin z,
-// k sin z/z, g/r^3 with g = sin z - z cos z, and (k^2 sin z/r - 3 g/r^3)/r^2.
-struct wave {
-    float k[2][2], square[2][2], size[2], quarter[2], series[5][14][2][2];
-};
-
-static void fill_wave(struct wave *out, const double k[2])
-{
-    const double _Complex z = CMPLX(k[0], k[1]), square = z * z;
-    const double length = cabs(z), size = k[0] * k[0] + k[1] * k[1], quarter = 1 / (4 * M_PI);
-    const double _Complex u = length > 0 ? z / length : 1;
-    pack((const double *)&z, 2, NULL, 2, out->k[0], NULL);
-    pack((const double *)&square, 2, NULL, 2, out->square[0], NULL);
-    pack(&size, 1, NULL, 2, out->size, NULL);
-    pack(&quarter, 1, NULL, 2, out->quarter, NULL);
-    double _Complex power = 1;  // u^(2q)
-    double even = 1;            // (-1)^q/(2q)!
-    for (int q = 0; q < 14; ++q, power *= u * u, even /= -(2.0 * q) * (2 * q - 1)) {
-        const double odd = even / (2 * q + 1), a = (2 * q + 2) * (2 * q + 3), b = (2 * q + 4) * (2 * q + 5);
-        const double _Complex value[] = {
-            even * power,
-            even * (1 - 2 * q) * power,
-            odd * length * power * u,
-            odd * (2 * q + 2) / a * length * length * length * power * u * u * u,
-            -odd * (2 * q + 2) * (2 * q + 4) / (a * b) * pow(length, 5) * power * u * u * u * u * u};
-        for (int f = 0; f < 5; ++f) pack((const double *)(value + f), 2, NULL, 2, out->series[f][q][0], NULL);
-    }
-}
-
 // The complex rows of a Helmholtz plan's close pairs, a window of patches at a
 // time: the weights at the edge nodes, their projection onto the density and
 // the phase.
@@ -585,7 +518,7 @@ static int create_rows(RRQ16MetalPlan *p)
         for (last = first + 1; last < p->patches && last - first < window[1] &&
                                offsets[last + 1] - offsets[first] <= window[0]; ++last) {}
         if (offsets[last] == offsets[first]) continue;
-        const struct rows call = {first, offsets[first]};
+        const struct rows call = {first, offsets[first], 0};
         const MTLSize patches = MTLSizeMake(last - first, 1, 1), threads = MTLSizeMake(RRQ16_METAL_CLOSE, 1, 1);
         id<MTLCommandBuffer> commands = [p->queue commandBuffer];
         id<MTLComputeCommandEncoder> pass = begin(commands, p->edge_weights);
@@ -651,31 +584,13 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
         NSMutableData *all = [NSMutableData dataWithLength:18 * q * P * sizeof(double)];
         if (!all) return fail("the host cannot hold the edge samples");
         double *x = all.mutableBytes, *dx = x + 9 * q * P;
-        for (size_t r = 0; r < 3 * P; ++r, x += 3 * q, dx += 3 * q) {
-            const double *x0 = g->sx + 408 * (r / 3), *s = g->sxbd + 3 * n * r, *ds = g->dsxbd + 3 * n * r;
-            for (size_t i = 0; i < n; ++i)
-                for (size_t j = n; j < q; ++j)
-                    for (size_t c = 0; c < 3; ++c) {
-                        x[3 * j + c] += g->interp[q * i + j] * (s[3 * i + c] - x0[c]);
-                        dx[3 * j + c] += g->interp[q * i + j] * ds[3 * i + c];
-                    }
-            for (size_t j = 3 * n; j < 3 * q; ++j) x[j] += x0[j % 3];
-            memcpy(x, s, 3 * n * sizeof(double));
-            memcpy(dx, ds, 3 * n * sizeof(double));
-        }
+        for (size_t r = 0; r < 3 * P; ++r, x += 3 * q, dx += 3 * q)
+            refine_edge(g->sxbd + 3 * n * r, g->dsxbd + 3 * n * r, g->sx + 408 * (r / 3), g->interp, n, q, x, dx);
         refined.sxbd = all.mutableBytes;
         refined.dsxbd = refined.sxbd + 9 * q * P;
         g = &refined;
     }
-    // The pair close sum's nodes, with their barycentric weights up to a common factor.
-    for (size_t k = 0; k < n; ++k) {
-        const double lambda = sqrt((1 - g->gl[k] * g->gl[k]) * g->wgl[k]) * (k % 2 ? 1 : -1);
-        pack(g->gl + k, 1, NULL, 2, p->constants.gl[k], p->constants.gl_low + k);
-        pack(&lambda, 1, NULL, 2, p->constants.lambda[k], NULL);
-    }
-    const double two_pi = 2 * M_PI, scale = -1 / (4 * M_PI);
-    pack(&two_pi, 1, NULL, 2, p->constants.two_pi, NULL);
-    pack(&scale, 1, NULL, 2, p->constants.scale, NULL);
+    pack_constants(g->gl, g->wgl, n, &p->constants);
 
     id<MTLDevice> device = p->device;
     if (qa16_metal_create(&p->qa, device) || rf16_metal_create(&p->rf, device) ||
@@ -784,6 +699,9 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     } else {
         pack(g->interp, q * n, NULL, 2, interp.contents, NULL);
     }
+    const struct edges edges = {ends.contents, LOW(ends_low, 0), edge.contents, deriv.contents,
+                                p->deriv_low ? p->deriv_low.contents : NULL, root_sx.contents, LOW(root_sx_low, 0),
+                                coeff.contents, LOW(coeff_low, 0), LOW(p->root_line, 0)};
     for (size_t b = 0; b < P; ++b) {
         // The origin is the mean VR node and the gauge the mean normal.
         double origin[3], normal[3] = {0, 0, 0};
@@ -799,35 +717,9 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
         for (size_t j = (size_t)g->offsets[b]; j < (size_t)g->offsets[b + 1]; ++j)
             pack(g->targets_xyz + 3 * (size_t)g->close_ids[j], 3, origin, w, (float *)tx.contents + w * 3 * j,
                  LOW(tx_low, 3 * j));
-        for (size_t e = 0; e < 3; ++e) {
-            const size_t r = 3 * b + e;
-            // An edge runs from the vertex before its own to its own.
-            pack(g->vertices + 9 * b + 3 * ((e + 2) % 3), 3, origin, w, (float *)ends.contents + w * 6 * r,
-                 LOW(ends_low, 6 * r));
-            pack(g->vertices + 9 * b + 3 * e, 3, origin, w, (float *)ends.contents + w * (6 * r + 3),
-                 LOW(ends_low, 6 * r + 3));
-            // The base rule: its nodes and tangents, then per component its
-            // samples and their first 16 Legendre coefficients. A pair plan
-            // adds the samples less the line of the first two and the third
-            // floats the level-4 polish and the close sum read.
-            pack(g->sxbd + 3 * q * r, 3 * n, origin, w, (float *)edge.contents + w * 3 * n * r, NULL);
-            pack(g->dsxbd + 3 * q * r, 3 * n, NULL, w, (float *)deriv.contents + w * 3 * n * r,
-                 p->deriv_low ? (float *)p->deriv_low.contents + 3 * n * r : NULL);
-            for (size_t c = 0; c < 3; ++c) {
-                double x[24], k16[16] = {0}, line[24];
-                float low[16];
-                for (size_t j = 0; j < n; ++j) {
-                    x[j] = g->sxbd[3 * (q * r + j) + c] - origin[c];
-                    for (size_t k = 0; k < 16; ++k) k16[k] += g->leg[n * j + k] * x[j];
-                }
-                pack(x, n, NULL, w, (float *)root_sx.contents + w * n * (3 * r + c), LOW(root_sx_low, n * (3 * r + c)));
-                pack(k16, 16, NULL, w, (float *)coeff.contents + w * 16 * (3 * r + c), low);
-                if (p->single) continue;
-                memcpy((float *)coeff_low.contents + 2 * (3 * r + c), low, 2 * sizeof(float));
-                for (size_t j = 0; j < n; ++j) line[j] = less_line(x[j], k16[0], k16[1], g->gl[j]);
-                pack(line, n, NULL, 2, (float *)p->root_line.contents + 2 * n * (3 * r + c), NULL);
-            }
-        }
+        for (size_t e = 0; e < 3; ++e)
+            pack_edge(&edges, b, e, w, n, g->leg, g->gl, g->vertices + 9 * b, origin, g->sxbd + 3 * q * (3 * b + e),
+                      g->dsxbd + 3 * q * (3 * b + e));
     }
 
     const int count = (int)P, order = (int)n;
@@ -1556,6 +1448,7 @@ static int encode_helmholtz(RRQ16MetalPlan *p, bool gather, id<MTLCommandBuffer>
     if (!p->close) return 0;
     id<MTLComputeCommandEncoder> pass = begin(commands, p->contract);
     BIND(pass, p->offsets, p->rows, p->sigma, p->values);
+    [pass setBytes:&(struct rows){0} length:sizeof(struct rows) atIndex:4];
     [pass dispatchThreadgroups:MTLSizeMake(p->patches, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(RRQ16_METAL_CLOSE, 1, 1)];
     if (gather) gather_close(p, pass);

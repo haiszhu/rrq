@@ -1,5 +1,7 @@
 #ifndef RRQ8_METAL_H
 #define RRQ8_METAL_H
+#include <stdbool.h>
+#include "patchgeom16/apple_metal/launch.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,11 +17,6 @@ extern "C" {
    The Laplace SLPn and DLPn are gradients at the target, the Helmholtz ones too,
    with the kernel exp(ikr)/(4 pi r). The Stokes ones are tractions, with unit
    viscosity, the Stokeslet's 1/(8 pi) and the stresslet's 3/(4 pi). */
-enum {
-    RRQ8_DLP = 0, RRQ8_SLP = 1, RRQ8_SLPN = 2, RRQ8_DLPN = 3,
-    RRQ8_HELM_DLP = 4, RRQ8_HELM_SLP = 5, RRQ8_HELM_SLPN = 6, RRQ8_HELM_DLPN = 7,
-    RRQ8_STO_DLP = 8, RRQ8_STO_SLP = 9, RRQ8_STO_SLPN = 10, RRQ8_STO_DLPN = 11
-};
 
 /* Host arrays, column-major and FP64, in one global frame. P=patches>0. They
    may be released as soon as create returns. The nodes are those of the
@@ -36,16 +33,6 @@ typedef struct rrq8_metal_sources {
                                             accurate and slower, 0 for 1 */
     double zk[2];                        /* the Helmholtz wavenumber, real and imaginary part */
 } rrq8_metal_sources;
-
-/* The same for all patches, from rrq8_metal_reference_r64 in rrq8_tables.f90.
-   R=654, the nodes of VR orders 8, 9, 11, 14, 18 and 21. */
-typedef struct rrq8_metal_tables {
-    const double *mid_interp, *mid_weights; /* (R,36) from the VR8 nodes, (R) before the Jacobian */
-    const double *gl, *wgl, *leg;        /* (8), (8), (8,8) GL8 values to Legendre coefficients */
-    const double *koorn_v, *koorn_u;     /* (36,36) Koornwinder polynomials at the VR8 nodes, one a column, and the inverse */
-    const double *koorn_du, *koorn_dv;   /* (36,36) derivatives in the reference triangle, from and at the VR8 nodes */
-    const double *edge_interp;           /* (24,36) from the VR8 nodes to the GL8 nodes of the edges, in sxbd's order */
-} rrq8_metal_tables;
 
 typedef struct rrq8_metal_targets {
     int targets;                         /* N>0 */
@@ -75,6 +62,21 @@ int rrq8_metal_create_r32(rrq8_metal_plan **plan, const rrq8_metal_sources *sour
 int rrq8_metal_apply_r32(rrq8_metal_plan *plan, const float *sigma, float *u);
 /* The same for a Helmholtz plan, with complex sigma and u as pairs of floats. */
 int rrq8_metal_apply_c32(rrq8_metal_plan *plan, const float *sigma, float *u);
+
+/* A group's inputs for the steps one by one, copied to the GPU, and the result copied back. address has the device arrays
+   start(2,m), the patch of each target and its number, tx(3,m,2), high and low parts, tnx(3,m), self(m) and hself(m), the
+   patches, each in its own frame, and sigma(nin,36,P). -1 for a patch that is degenerate or not finite, -100 for one too
+   bent, as above, -4 without a GPU. */
+int rrq8_metal_copy_in_r32(const rrq8_metal_sources *sources, const rrq8_metal_tables *tables, const int64_t *local_start,
+                           int64_t m, const double *tx, const double *tnx, const int *self, const int *hself, int nin,
+                           const double *sigma, int64_t address[7]);
+/* Waits for all steps, adds the values u(nout,m) of the patches up at the targets, ids(m) from 1, and frees the device arrays.
+   -100 if a step failed, -3 for u=NULL. */
+int rrq8_metal_copy_out_r32(const void *u, int64_t m, const int *ids, int nout, int nt, double *pot);
+
+/* In rrq8_copy.m: patch q in its own frame, false if it is degenerate or not finite, and whether n numbers are finite. */
+bool rrq8_metal_pack(const rrq8_metal_sources *sources, const rrq8_metal_tables *tables, int q, struct patch *patch, bool *bent);
+bool rrq8_metal_finite(const double *x, size_t n);
 
 /* Pairs of a patch and a target: the six mid rules, near and self. */
 void rrq8_metal_pairs(const rrq8_metal_plan *plan, long long pairs[8]);

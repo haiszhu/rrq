@@ -173,15 +173,15 @@ static inline __attribute__((always_inline)) void lap3d_mid(int kind,int64_t im,
  * over 4 pi. The targets are the columns ids(m), from 1, of tx and of the
  * results. No target may sit on a source. The potentials take them packed,
  * dipole(:,j) = [s, |s|^2, -n/2, -s.n] and monopole(:,j) = [s, |s|^2, q, unused]. */
-int lp4_lap3dd(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_lap3ddlp_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *dipole,double *ud) { lap3d_potential(MID_D,m,ids,tx,origin,n,dipole,ud); return 0; }
-int lp4_lap3ds(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_lap3dslp_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *monopole,double *us) { lap3d_potential(MID_S,m,ids,tx,origin,n,monopole,us); return 0; }
 /* Gradients at the targets, gs(3,:) and gd(3,:), and the Hessian hd(6,:) in
  * the order xx,xy,xz,yy,yz,zz. */
-int lp4_lap3dsn(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_lap3dslpn_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *sx,const double *q,double *gs) { lap3d_mid(MID_SN,m,ids,tx,origin,n,sx,q,gs); return 0; }
-int lp4_lap3ddn(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_lap3ddlpn_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *sx,const double *sn,double *gd) { lap3d_mid(MID_DN,m,ids,tx,origin,n,sx,sn,gd); return 0; }
-int lp4_lap3ddnn(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
+int lp4_lap3ddlpnn_direct(int64_t m,const int64_t *ids,const double *tx,const double *origin,int64_t n,
         const double *sx,const double *sn,double *hd) { lap3d_mid(MID_DNN,m,ids,tx,origin,n,sx,sn,hd); return 0; }

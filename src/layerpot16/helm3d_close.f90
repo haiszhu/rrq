@@ -33,6 +33,7 @@ module lp_helm3d_close_mod
   use lp_helm3d_mod, only: split_factors, distance_bound
   implicit none
   private
+  public :: lp_helm3d_density_r64
   public :: lp_helm3dsdlp_closepanel_r64, lp_helm3dslpn_closepanel_r64, lp_helm3ddlpn_closepanel_r64
   public :: lp_helm3dslpn_split_r64, lp_helm3ddlpn_split_r64, lp_helm3ddlp_rmax_r64, lp_helm3dslp_split_apply_r64
   public :: lp_helm3ddlp_split_apply_r64, lp_helm3dslpn_split_apply_r64, lp_helm3ddlpn_split_apply_r64
@@ -624,5 +625,247 @@ contains
 
     if (lp4_helm3ddlpn_split(m,tx,n,sx,snx,sw,zk,factors,lap,a)==0) return
     call split_rows(DLPn,3,m,tx,n,sx,sw,zk,lap(:3,:,:),a,snx,lap(4,:,:))
+  end subroutine
+
+  ! ---- The densities to fit, for every order ----
+  ! In step 4 of the pipeline. By the splitting above, the value at a near target x is
+  !   u(x) = smooth(x) + L[F(x,.) sigma](x),  and for the DLPn + the Laplace DLP of grad F(x,.) sigma,
+  ! for the Laplace layer L. The densities F(x,.) sigma depend on the target, but they are sums of nf densities f that do not:
+  !   F(x_j,.) sigma = sum_i c_i(x_j) f_i.
+  ! Where the patch has few waves, |zk| r <= 1.25, F(x,.) spans few functions: at order 16 f is sigma and sigma times 31 of them,
+  ! for the real and the imaginary part of sigma, and at order 8 a basis of all F(x_j,.) sigma. Else f_i is the i-th Koornwinder
+  ! polynomial, and c_i the coefficient of F(x_j,.) sigma. At order 4 f_i is 1 at node i and 0 at the others, and c_i is
+  ! F(x_j,y_i) sigma_i.
+  ! back(:,k), of the k-th near target of patch p counted from local_start(p), has smooth and then c_i and, for the DLPn, the three
+  ! of the gradient, for each i, all complex. nf comes in as the most there can be and goes out as the largest number of a patch.
+  ! info=-3 for a device that is not written yet, -5 where a patch of order 8 has too many waves.
+  subroutine lp_helm3d_density_r64(ikernel, zk, corners, koorn_u, koorn_v, device, npatches, local_start, m, tx, group, nv, sx, &
+       snx, sw, sigma, factors, nf, f, nback, back, info)
+    integer, intent(in) :: ikernel, device, npatches, nv
+    complex(real64), intent(in) :: zk
+    real(real64), intent(in) :: corners(3,nv)                ! from the nodes to the corners
+    real(real64), intent(in) :: koorn_u(nv,nv), koorn_v(nv,nv)    ! from the nodes to Koornwinder coefficients, and back
+    integer(int64), intent(in) :: local_start(npatches+1), m
+    real(real64), intent(in) :: tx(3,m)
+    integer, intent(in) :: group(m), nback
+    real(real64), intent(in) :: sx(3,nv,npatches), snx(3,nv,npatches), sw(nv,npatches)
+    complex(real64), intent(in) :: sigma(nv,npatches)
+    real(real64), intent(inout) :: factors(lp4_helm3d_nfactors)   ! order 4's polynomials, kept from patch to patch, from 0
+    integer, intent(inout) :: nf
+    real(real64), intent(inout) :: f(nv,nf,npatches), back(nback,m)
+    integer, intent(out) :: info
+    external :: dgemm, dgeqp3, dorgqr
+    integer, parameter :: qr_width=32
+    real(real64), parameter :: qr_cutoff=1.25_real64
+    real(real64), allocatable :: txc(:,:), h(:,:,:,:), g(:,:,:,:), c(:,:,:,:), q(:,:), left(:,:,:,:), work(:), lap(:,:,:)
+    complex(real64), allocatable :: smooth(:), rows(:,:)
+    complex(real64) :: z
+    real(real64) :: tau(nsource), vertex(3,3), diameter, waves
+    integer(int64) :: j, k, m1, most, nd
+    integer :: a, b, i, l, n, nc, ng, p, parts, pivots(256), samples      ! at most 256 samples
+
+    info=-3
+    if (device/=0) return
+    info=0
+    nc=merge(3,1,ikernel==SLPn.or.ikernel==DLPn)             ! components of smooth
+    ng=merge(4,1,ikernel==DLPn)                              ! F, or F and its gradient
+    parts=merge(1,2,aimag(zk)==0)                            ! F is real for real zk
+    f=0
+    n=1
+    most=0                                                   ! near targets of a patch
+    do p=1,npatches
+      m1=0
+      do j=local_start(p),local_start(p+1)-1
+        if (group(j)>=3) m1=m1+1
+      end do
+      most=max(most,m1)
+    end do
+    allocate(txc(3,most),g(nv,2,ng,most),smooth(nc*most))
+    if (nv/=10) allocate(c(2,ng,most,nv))                    ! c_i(x_j), or its gradient's, is c(:,:,j,i)
+    if (nv==36) allocate(q(36,24),h(36,2,most,2))
+    if (nv/=136) then
+      ! Laplace rows of 0, of 1, and of 1 for the DLP that the DLPn has as a fourth. A row of the kernel is F, or its gradient,
+      ! times the Laplace row plus the smooth part, so that rows of 0 leave the smooth part and rows of 1 add F, or its gradient.
+      allocate(lap(merge(4,nc,ikernel==DLPn),most*nv,0:2),rows(nc*most*nv,0:2))
+      lap=0
+      lap(:nc,:,1)=1
+      if (ikernel==DLPn) lap(4,:,2)=1
+    end if
+    do p=1,npatches
+      m1=0
+      do j=local_start(p),local_start(p+1)-1
+        if (group(j)<3) cycle
+        m1=m1+1
+        txc(:,m1)=tx(:,j)
+      end do
+      if (m1==0) cycle
+      a=0                                                    ! the number of densities of this patch
+
+      if (nv==136) then
+        ! h(j,:,:,k) = F-1 and its gradient
+        if (allocated(h)) deallocate(h)
+        allocate(h(m1,ng,parts,nv))
+        select case (ikernel)
+        case (DLP); call lp_helm3ddlp_split_apply_r64(m1,txc,sx(:,:,p),snx(:,:,p),sw(:,p),zk,sigma(:,p),h,smooth)
+        case (SLP); call lp_helm3dslp_split_apply_r64(m1,txc,sx(:,:,p),sw(:,p),zk,sigma(:,p),h,smooth)
+        case (SLPn); call lp_helm3dslpn_split_apply_r64(m1,txc,sx(:,:,p),sw(:,p),zk,sigma(:,p),h,smooth)
+        case (DLPn); call lp_helm3ddlpn_split_apply_r64(m1,txc,sx(:,:,p),snx(:,:,p),sw(:,p),zk,sigma(:,p),h,smooth)
+        end select
+        if (abs(zk)*lp_helm3ddlp_rmax_r64(m1,txc,sx(:,:,p))<=qr_cutoff) then
+          ! An orthonormal basis q of h at some of the targets, by a QR with pivots. For the DLPn the samples go through F-1 and its
+          ! gradient, which is scaled to the patch.
+          samples=merge(256,64,ikernel==DLPn)
+          if (allocated(q)) deallocate(q,work,left)
+          allocate(q(nv,samples),left(m1,ng,parts,qr_width-1),work(nv*samples))
+          vertex=matmul(sx(:,:,p),transpose(corners))
+          diameter=maxval(norm2(vertex-cshift(vertex,1,dim=2),dim=1))
+          do i=1,samples
+            if (ikernel==DLPn) then
+              l=mod(i-1,4*parts)
+              q(:,i)=h(1+int((i-0.5_real64)*m1/samples),1+mod(l,4),1+l/4,:)
+              if (mod(l,4)/=0) q(:,i)=diameter/samples*q(:,i)
+            else
+              k=int((i-0.5_real64)*m1*parts/samples)
+              q(:,i)=h(1+mod(k,m1),1,1+int(k/m1),:)
+            end if
+          end do
+          pivots=0
+          call dgeqp3(nv,samples,q,nv,pivots,tau,work,size(work),info)
+          if (info==0) call dorgqr(nv,qr_width-1,qr_width-1,q,nv,tau,work,size(work),info)
+          if (info/=0) return
+          call dgemm('N','N',int(m1)*ng*parts,qr_width-1,nv,1._real64,h,int(m1)*ng*parts,q,nv,0._real64,left,int(m1)*ng*parts)
+          ! F sigma = sigma + sum_i (h.q_i) sigma q_i, and i times that for the imaginary part of sigma
+          do b=1,merge(2,1,any(aimag(sigma(:,p))/=0))
+            f(:,a+1,p)=merge(real(sigma(:,p),real64),aimag(sigma(:,p)),b==1)
+            c(:,:,:m1,a+1)=0
+            c(b,1,:m1,a+1)=1
+            do i=1,qr_width-1
+              f(:,a+1+i,p)=f(:,a+1,p)*q(:,i)
+              do j=1,m1
+                do l=1,ng
+                  z=left(j,l,1,i)
+                  if (parts==2) z=cmplx(left(j,l,1,i),left(j,l,2,i),real64)
+                  if (b==2) z=cmplx(0,1,real64)*z
+                  c(:,l,j,a+1+i)=[real(z,real64),aimag(z)]
+                end do
+              end do
+            end do
+            a=a+qr_width
+          end do
+        else
+          do k=1,nv
+            do l=1,ng
+              do j=1,m1
+                z=h(j,l,1,k)+merge(1,0,l==1)
+                if (parts==2) z=z+cmplx(0,h(j,l,2,k),real64)
+                z=z*sigma(k,p)
+                g(k,:,l,j)=[real(z,real64),aimag(z)]
+              end do
+            end do
+          end do
+        end if
+      else if (nv==36) then
+        ! g(:,:,:,j) = F sigma and its gradient at the nodes
+        waves=abs(zk)*lp8_helm3ddlp_rmax_r64(m1,txc,sx(:,:,p))
+        if (waves>lp8_helm3d_waves) info=-5
+        if (info/=0) return
+        select case (ikernel)
+        case (DLP); call lp8_helm3ddlp_split_apply_r64(m1,txc,sx(:,:,p),snx(:,:,p),sw(:,p),zk,sigma(:,p),g,smooth)
+        case (SLP); call lp8_helm3dslp_split_apply_r64(m1,txc,sx(:,:,p),sw(:,p),zk,sigma(:,p),g,smooth)
+        case (SLPn); call lp8_helm3dslpn_split_apply_r64(m1,txc,sx(:,:,p),sw(:,p),zk,sigma(:,p),g,smooth)
+        case (DLPn)
+          ! F sigma is the density f sigma of the DLP, its gradient k^2 d times that of the SLP, c sigma, and the smooth part is the
+          ! rows without a Laplace part, times sigma.
+          call lp8_helm3ddlp_split_apply_r64(m1,txc,sx(:,:,p),snx(:,:,p),sw(:,p),zk,sigma(:,p),h,smooth)
+          call lp8_helm3dslp_split_apply_r64(m1,txc,sx(:,:,p),sw(:,p),zk,sigma(:,p),h(:,:,:,2),smooth)
+          call lp8_helm3ddlpn_split_r64(m1,txc,sx(:,:,p),snx(:,:,p),sw(:,p),zk,lap,lap,rows)
+          do j=1,m1
+            g(:,:,1,j)=h(:,:,j,1)
+            do l=1,3
+              do k=1,36
+                z=zk*zk*cmplx(h(k,1,j,2),h(k,2,j,2),real64)
+                g(k,1,l+1,j)=(txc(l,j)-sx(l,k,p))*real(z,real64)
+                g(k,2,l+1,j)=(txc(l,j)-sx(l,k,p))*aimag(z)
+              end do
+            end do
+          end do
+          smooth(:3*m1)=0
+          do k=1,36
+            do i=1,3
+              do j=1,m1
+                smooth(j+m1*(i-1))=smooth(j+m1*(i-1))+rows(i+3*(j-1+m1*(k-1)),0)*sigma(k,p)
+              end do
+            end do
+          end do
+        end select
+        if (ikernel/=DLPn.and.waves<=qr_cutoff) then
+          call lp8_helm3d_split_basis_r64(m1,g,1.e-10_real64,nd,q)
+          a=int(nd)
+          f(:,:a,p)=q(:,:a)
+          if (a>0) call dgemm('T','N',2*int(m1),a,36,1._real64,g,36,q,36,0._real64,c,2*int(most))
+        end if
+      else
+        ! c_i(x_j) = g(i,:,:,j), for the densities 1 at one node and 0 at the others
+        k=nv
+        do b=0,merge(2,1,ikernel==DLPn)
+          select case (ikernel)
+          case (DLP); call lp4_helm3ddlp_split_r64(m1,txc,k,sx(:,:,p),snx(:,:,p),sw(:,p),zk,factors,lap(1,1,b),rows(1,b))
+          case (SLP); call lp4_helm3dslp_split_r64(m1,txc,k,sx(:,:,p),snx(:,:,p),sw(:,p),zk,factors,lap(1,1,b),rows(1,b))
+          case (SLPn); call lp4_helm3dslpn_split_r64(m1,txc,k,sx(:,:,p),snx(:,:,p),sw(:,p),zk,factors,lap(1,1,b),rows(1,b))
+          case (DLPn); call lp4_helm3ddlpn_split_r64(m1,txc,k,sx(:,:,p),snx(:,:,p),sw(:,p),zk,factors,lap(1,1,b),rows(1,b))
+          end select
+        end do
+        smooth(:nc*m1)=0
+        do i=1,nv
+          do j=1,m1
+            k=nc*(j-1+m1*(i-1))
+            do l=1,nc
+              smooth(j+m1*(l-1))=smooth(j+m1*(l-1))+rows(k+l,0)*sigma(i,p)
+            end do
+            do l=1,ng
+              z=rows(k+max(l-1,1),min(l,2))-rows(k+max(l-1,1),0)
+              z=z*sigma(i,p)
+              g(i,1,l,j)=real(z,real64)
+              g(i,2,l,j)=aimag(z)
+            end do
+          end do
+        end do
+        a=nv
+        do i=1,nv
+          f(i,i,p)=1
+        end do
+      end if
+
+      if (a==0) then
+        a=nv
+        f(:,:nv,p)=koorn_v
+        call dgemm('T','T',2*ng*int(m1),nv,nv,1._real64,g,nv,koorn_u,nv,0._real64,c,2*ng*int(most))
+      end if
+      do j=1,m1
+        k=local_start(p)+j-1
+        do i=1,nc
+          back(2*i-1,k)=real(smooth(j+m1*(i-1)),real64)
+          back(2*i,k)=aimag(smooth(j+m1*(i-1)))
+        end do
+        b=2*nc
+        do i=1,a
+          do l=1,ng
+            if (nv==10) then
+              back(b+1,k)=g(i,1,l,j)
+              back(b+2,k)=g(i,2,l,j)
+            else
+              back(b+1,k)=c(1,l,j,i)
+              back(b+2,k)=c(2,l,j,i)
+            end if
+            b=b+2
+          end do
+        end do
+        back(b+1:,k)=0
+      end do
+      n=max(n,a)
+    end do
+    ! f without the densities that no patch has
+    if (n<nf.and.npatches>1) f=reshape(f(:,:n,:),shape(f),pad=[0._real64])
+    nf=n
   end subroutine
 end module

@@ -335,10 +335,10 @@ int name(int64_t m,const int64_t *ids,const double *tx,const double *origin,int6
  * times weight and 1/(4 pi). The targets are the columns ids(m), from 1, of
  * tx and of the complex results out(:) or, for the gradients, out(3,:). No
  * target may sit on a source. */
-DIRECT(lp4_helm3ds,HELM_S)
-DIRECT(lp4_helm3dd,HELM_D)
-DIRECT(lp4_helm3dsn,HELM_SN)
-DIRECT(lp4_helm3ddn,HELM_DN)
+DIRECT(lp4_helm3dslp_direct,HELM_S)
+DIRECT(lp4_helm3ddlp_direct,HELM_D)
+DIRECT(lp4_helm3dslpn_direct,HELM_SN)
+DIRECT(lp4_helm3ddlpn_direct,HELM_DN)
 
 // One target and the n sources, two per vector: its Laplace rows lap(nout,n)
 // and for the DLPn lapd(n), without the factor 1/(4 pi).
