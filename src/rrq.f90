@@ -243,8 +243,9 @@ contains
     integer, intent(in) :: nt
     real(r64), intent(in) :: tx(3,nt)
     integer, intent(in) :: self_patch(nt),npatches
-    integer(int64), intent(in) :: local_start(npatches+1),npair
-    integer, intent(in) :: local_targets(npair)
+    integer(int64), intent(in) :: npair
+    integer(int64), intent(in), target :: local_start(npatches+1)
+    integer, intent(in), target :: local_targets(npair)
     type(rrq_plan), pointer, intent(in) :: plan
     integer, intent(in) :: flow
     integer, intent(in) :: nv
@@ -262,10 +263,13 @@ contains
     real(r64), allocatable, target :: ptx(:,:),ptnx(:,:)
     integer(int64), pointer, contiguous :: start(:)
     integer, pointer, contiguous :: hids(:)
+    integer, allocatable, target :: list(:)
     logical, pointer, contiguous :: pself(:),hself(:)
     real(r64), pointer, contiguous :: htx(:,:),htnx(:,:),hx(:,:,:),hnx(:,:,:),hw(:,:),hts(:,:,:),hps(:,:,:),hvert(:,:,:)
     real(r64), pointer, contiguous :: hxbd(:,:,:,:),hxbd_deriv(:,:,:,:),hP(:,:,:)
     real(r64), allocatable, target :: eye(:,:,:)
+    real(r64), pointer, contiguous :: rows(:,:)
+    logical :: inplace
     real(r64) :: none(0,nv,npatches),rho(0,nv,npatches)
     integer(int64) :: i,j,k,m
     integer :: device,err,hne,n,na,nc,nh,nr,p
@@ -311,12 +315,19 @@ contains
       do p=1,npatches
         self(local_start(p):local_start(p+1)-1)=self_patch(local_targets(local_start(p):local_start(p+1)-1))==p
       end do
-      call rrq_har_r64(ref,npatches,local_start,npair,[(int(k),k=1,npair)],self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv, &
+      list=[(int(k),k=1,npair)]
+      call rrq_har_r64(ref,npatches,local_start,npair,list,self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv, &
           nv,eye,plan%work(1),nh,start,m,hids,pself,hself,hx,hnx,hw,hts,hps,hvert,hne,hxbd,hxbd_deriv,hP,info)
       if(info/=0)return
       call rrq_reserve_r64(ikernel,ref,device,nh,m,nin,nout,na,plan%work(1),info)
       if(info/=0)return
-      plan%work(1)%A(:,:m)=0
+      inplace=nh==npatches.and.ref%inplace(ikernel)
+      if(inplace)then
+        rows=>plan%work(1)%A
+      else
+        rows=>plan%work(1)%far
+        plan%work(1)%A(:,:m)=0
+      end if
       n=ref%pg%n(ikernel); nr=ref%linepot%nr; nc=ref%qa%nc(ikernel)
       ids=local_targets(hids); ptx=tx(:,ids); allocate(ptnx(3,m)); ptnx=0; if(present(tnx))ptnx=tnx(:,ids)
 
@@ -325,16 +336,19 @@ contains
       if(info/=0)return
 
       associate(work=>plan%work(1))
-      associate(x=>work%x,nx=>work%nx,w=>work%w,group=>work%group,far=>work%far,hA=>work%A, &
+      associate(x=>work%x,nx=>work%nx,w=>work%w,group=>work%group,hA=>work%A, &
           frame=>work%frame,qhat=>work%qhat,edge=>work%edge,deriv=>work%deriv,fit=>work%fit,rfc=>work%rfc,troot=>work%troot, &
-          weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction,omega=>work%omega,near=>work%near)
-      call pg_interpolate_r64(ikernel,ref%pg,device,nh,nv,hx,hnx,hts,hps,0,none,n,x,nx,w,rho,info)
+          weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction, &
+          nmoment=>ref%nmoment(ikernel),moments=>work%moments,omega=>work%omega,near=>work%near)
+      call pg_route_r64(ikernel,ref%pg,device,nh,start,m,htx,pself,hself,nv,hx,hts,hps,hvert,0,x,w,group,info,htnx, &
+          work%mid_ptr,work%mid_ids)
+      if(info/=0)return
+      call pg_interpolate_r64(ikernel,ref%pg,device,nh,nv,hx,hnx,hts,hps,0,none, &
+          n,x,nx,w,rho,info,work%mid_ptr,work%mid_pack)
       if(info/=0)return
 
-      call pg_route_r64(ikernel,ref%pg,device,nh,start,m,htx,pself,hself,nv,hx,hts,hps,hvert,n,x,w,group,info,htnx)
-      if(info/=0)return
-
-      call lp_paired_matrix_r64(ikernel,zk,ref%pg,device,nh,start,m,htx,group,n,x,nx,w,nin,work%lp,nout,far,info,htnx)
+      call lp_paired_matrix_r64(ikernel,zk,ref%pg,device,nh,start,m,htx,group,n,x,nx,w,nin,work%lp,nout,rows,info,htnx, &
+          work%mid_ptr,work%mid_ids,work%mid_pack)
       if(info/=0)return
 
       call rrq_frame_r64(ikernel,ref,device,nh,nv,hx,hnx,hw,hvert,frame,qhat,info)
@@ -345,22 +359,25 @@ contains
       if(info/=0)return
 
       call linepot_build_ssq_weights_r64(ikernel,ref%linepot,device,nh,start,m,htx,group,nr,edge, &
-          rfc,troot,weff1,weff3,weff5,correction,info)
+          rfc,troot,weff1,weff3,weff5,correction,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
       call linepot_line3weights_uniform_refinement_r64(ikernel,ref%linepot,device,nh,start,m,htx,group,nr,edge,rfc, &
           weff1,weff3,weff5,info)
       if(info/=0)return
 
       call solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref%solidangle,device,nh,start,m,htx,pself,hself,group,qhat, &
-          nr,edge,deriv,hvert,rfc,troot,weff1,weff3,weff5,omega,info)
+          nr,edge,deriv,hvert,rfc,troot,weff1,weff3,weff5,nmoment,moments,omega,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
 
       call qa_edge_translate_r64(ikernel,ref%qa,device,nh,start,m,htx,group,frame,qhat,nr,edge,deriv,nin,fit, &
-          rfc,troot,weff1,weff3,weff5,correction,omega,nc,near,info,htnx)
+          rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,near,info,htnx,work%nclose,work%near_ids, &
+          work%tswap,work%wswap)
       if(info/=0)return
 
       call rrq_close_matrix_r64(ikernel,zk,ref,device,nh,start,m,htx,group,frame,qhat,nv,hx,hnx,hw,hP, &
-          nin,work%lp,far,nc,near,nout,hA,info)
+          nin,work%lp,work%far,nc,near,nout,hA,info,work%nclose,work%near_ids,inplace)
       if(info/=0)return
 
       call rrq_copy_out_r64(device,int(npair),m,hids,na,hA,A,info)
@@ -395,8 +412,9 @@ contains
     integer, intent(in) :: nt
     real(r64), intent(in) :: tx(3,nt)
     integer, intent(in) :: self_patch(nt),npatches
-    integer(int64), intent(in) :: local_start(npatches+1),npair
-    integer, intent(in) :: local_targets(npair)
+    integer(int64), intent(in) :: npair
+    integer(int64), intent(in), target :: local_start(npatches+1)
+    integer, intent(in), target :: local_targets(npair)
     type(rrq_plan), pointer, intent(in) :: plan
     integer, intent(in) :: flow
     integer, intent(in) :: nv
@@ -501,14 +519,17 @@ contains
       associate(work=>plan%work(1))
       associate(x=>work%x,nx=>work%nx,w=>work%w,rho=>work%rho,group=>work%group,u=>work%u,f=>work%f,back=>work%back, &
           frame=>work%frame,qhat=>work%qhat,edge=>work%edge,deriv=>work%deriv,fit=>work%fit,rfc=>work%rfc,troot=>work%troot, &
-          weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction,omega=>work%omega,uc=>work%uc)
-      call pg_interpolate_r64(ikernel,ref%pg,device,nh,nv,hx,hnx,hts,hps,nin,hsigma,n,x,nx,w,rho,info)
+          weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction, &
+          nmoment=>ref%nmoment(ikernel),moments=>work%moments,omega=>work%omega,uc=>work%uc)
+      call pg_route_r64(ikernel,ref%pg,device,nh,start,m,htx,pself,hself,nv,hx,hts,hps,hvert,0,x,w,group,info,htnx, &
+          work%mid_ptr,work%mid_ids)
+      if(info/=0)return
+      call pg_interpolate_r64(ikernel,ref%pg,device,nh,nv,hx,hnx,hts,hps,nin,hsigma, &
+          n,x,nx,w,rho,info,work%mid_ptr,work%mid_pack)
       if(info/=0)return
 
-      call pg_route_r64(ikernel,ref%pg,device,nh,start,m,htx,pself,hself,nv,hx,hts,hps,hvert,n,x,w,group,info,htnx)
-      if(info/=0)return
-
-      call lp_direct_r64(ikernel,zk,ref%pg,device,nh,start,m,htx,group,n,x,nx,w,nin,rho,work%lp,nout,u,info,htnx)
+      call lp_direct_r64(ikernel,zk,ref%pg,device,nh,start,m,htx,group,n,x,nx,w,nin,rho,work%lp,nout,u,info,htnx, &
+          work%mid_ptr,work%mid_ids,work%mid_pack)
       if(info/=0)return
 
       nf=ref%qa%nf(ikernel)
@@ -522,21 +543,24 @@ contains
       if(info/=0)return
 
       call linepot_build_ssq_weights_r64(ikernel,ref%linepot,device,nh,start,m,htx,group,nr,edge, &
-          rfc,troot,weff1,weff3,weff5,correction,info)
+          rfc,troot,weff1,weff3,weff5,correction,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
       call linepot_line3weights_uniform_refinement_r64(ikernel,ref%linepot,device,nh,start,m,htx,group,nr,edge,rfc, &
           weff1,weff3,weff5,info)
       if(info/=0)return
 
       call solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref%solidangle,device,nh,start,m,htx,pself,hself,group,qhat, &
-          nr,edge,deriv,hvert,rfc,troot,weff1,weff3,weff5,omega,info)
+          nr,edge,deriv,hvert,rfc,troot,weff1,weff3,weff5,nmoment,moments,omega,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
 
       call qa_translate_edge_integrand_r64(ikernel,ref%qa,device,nh,start,m,htx,group,frame,qhat,nr,edge,deriv,nd,nf,fit, &
-          rfc,troot,weff1,weff3,weff5,correction,omega,nc,uc,info,htnx)
+          rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,uc,info,htnx, &
+          nclose=work%nclose,near_ids=work%near_ids,tswap=work%tswap,wswap=work%wswap)
       if(info/=0)return
 
-      call rrq_close_r64(ikernel,ref,device,nh,start,m,group,frame,qhat,nc,nf,uc,back,nout,u,info)
+      call rrq_close_r64(ikernel,ref,device,nh,start,m,group,frame,qhat,nc,nf,uc,back,nout,u,info,work%nclose,work%near_ids)
       if(info/=0)return
 
       call rrq_copy_out_r64(device,nt,m,hids,nout,u,pot,info)
@@ -562,7 +586,7 @@ contains
         if(associated(w%start))deallocate(w%start,w%ids)
         if(associated(w%hx))deallocate(w%self,w%hx,w%hnx,w%hw,w%hts,w%hps,w%hvert,w%hxbd,w%hxbd_deriv,w%hsigma)
         if(associated(w%x).and.all(w%most>=0))deallocate(w%x,w%nx,w%w,w%rho,w%group,w%frame,w%qhat,w%edge,w%deriv,w%f,w%back, &
-            w%fit,w%rfc,w%troot,w%correction,w%weff1,w%weff3,w%weff5,w%omega,w%uc,w%u,w%far,w%near,w%A,stat=k)
+            w%fit,w%rfc,w%troot,w%correction,w%weff1,w%weff3,w%weff5,w%moments,w%omega,w%uc,w%u,w%far,w%near,w%A,stat=k)
         end associate
       end do
     end if

@@ -1,4 +1,4 @@
-// What the libraries launch their CUDA kernels with, one kernel for each step of rrq at order 8. launch.cu has the bodies.
+// What the libraries launch their CUDA kernels with, one kernel for each step of rrq at orders 8 and 4. launch.cu has the bodies.
 #ifndef PG_LAUNCH_H
 #define PG_LAUNCH_H
 #include <stdint.h>
@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 enum { RRQ16_NODES=136, RRQ8_NODES=36, RRQ8_FIT_NODES=55, RRQ8_LEVELS=6, RRQ8_MID_NODES=654 };
+enum { RRQ4_NODES=10, RRQ4_RULES=382, RRQ4_MID_NODES=244 };      /* the nodes of all mid rules, and the most of one kernel */
 /* The operators have the numbers of rrq8_mod. There is no Laplace DLPnn (5). */
 enum { RRQ8_LAP_DLP=1, RRQ8_LAP_SLPN, RRQ8_LAP_SLP, RRQ8_LAP_DLPN,
        RRQ8_HELM_DLP=6, RRQ8_HELM_SLP, RRQ8_HELM_SLPN, RRQ8_HELM_DLPN,
@@ -29,6 +30,25 @@ typedef struct rrq8_cuda_tables {
     double beside[9][6], over[9][6];     /* class limits by columns of the 9 kernel groups */
     double surface[2][6], on_surface;
 } rrq8_cuda_tables;
+
+/* The tables of order 4, from rrq4_gpu_reference_r64 in rrq4_tables.f90, in their Fortran shapes. A layer is a kernel, in the
+   order of rrq4_layer in launch.cuh. */
+typedef struct rrq4_cuda_tables {
+    const double *mid_interp, *mid_weights;      /* (rows,15) from the nodes and bubbles to the nodes of all rules, and (rows) */
+    const double *gl, *wgl, *leg;                /* (8), (8), (8,8) values to Legendre coefficients */
+    const int *first, *last, *shift;             /* (6,12) a rule's nodes among those of a layer, and where they are in mid_interp */
+    const double *rho_off, *rho;                 /* (6,12) the rules' ellipses, away from the surface and on it */
+    const double *hermite, *foci;                /* (15,30) and (6,10) */
+    const double *curvature, *cubic;             /* (10,3) and one number */
+    const double *gl4, *hermite8;                /* (4), (8,8) the edges' four nodes and slopes to eight nodes */
+    const double *panel, *wparam;                /* (80) nodes of the edges' levels 0 to 3, and weights */
+    const double *harmonic_value;                /* (4,64) */
+    const int *harmonic_index;
+    const double *koorn_du, *koorn_dv;           /* (10,10) */
+    const double *edge_interp, *weights;         /* (12,10), (10) */
+    const double *edge_dp, *corners;             /* (12,10), (3,10) */
+    int rows;
+} rrq4_cuda_tables;
 
 /* ---- Device arrays. A step gets their addresses, and starts its kernel without waiting for it. ---- */
 

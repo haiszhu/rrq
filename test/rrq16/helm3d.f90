@@ -2,7 +2,8 @@
 program helm3d
   use iso_fortran_env, only: dp => real64, qp => real128, int64, output_unit
   use ieee_arithmetic, only: ieee_is_finite
-  use rrq16_mod, only: rrq16_reference, rrq16_workspace, rrq16_reference_r64, rrq16_apply_r64, rrq16_matrix_r64, &
+  use rrq_mod, only: rrq_tables, rrq_work, rrq_reference_r64, rrq_apply_r64, rrq_matrix_r64
+  use rrq16_mod, only: &
        RRQ16_HELM3DDLP, RRQ16_HELM3DSLP, RRQ16_HELM3DSLPN, RRQ16_HELM3DDLPN
   use patchgeom, only: pg_upsample_r64, pg_bounds_r64, pg_candidate_r64
   use lp_helm3d_mod, only: lp_helm3ddlp_direct_r64, lp_helm3dslp_direct_r64, &
@@ -16,8 +17,8 @@ program helm3d
     complex(dp) :: sigma(1,nv)
   end type
   type(panel), allocatable :: src(:)
-  type(rrq16_reference) :: ref
-  type(rrq16_workspace) :: wa, wm
+  type(rrq_tables) :: ref
+  type(rrq_work) :: wa, wm
   character(32) :: op
   integer :: kernel, nout, info, face, side, i, j, k, p, q, first, nrow
   integer(int64) :: m, start, finish, rate, shown, ta, tm
@@ -25,10 +26,12 @@ program helm3d
   integer, allocatable :: ids(:)
   logical :: inside(nt)
   logical, allocatable :: self(:)
-  real(dp) :: tx(3,nt), chart(3,3), timeinfo(10), tol, err(3)
+  real(dp) :: tx(3,nt), chart(3,3), tol, err(3)
   real(dp), allocatable :: txc(:,:)
   complex(dp), allocatable :: exact(:,:), pot(:,:), product(:,:), far(:,:), val(:,:), a(:,:)
   complex(dp) :: sl(0:8), dl(0:8), dn(0:8)
+  real(dp), allocatable :: values(:,:), rows(:,:)
+  real(dp) :: density(2,nv)
   external :: zgemv
 
   call get_command_argument(1,op)
@@ -50,7 +53,7 @@ program helm3d
   end select
   nout=merge(3,1,kernel==RRQ16_HELM3DSLPN.or.kernel==RRQ16_HELM3DDLPN)
   print '(a,2f7.2,a,i0,a,i0,a)', trim(op)//'  k (real,imag)',zk,'  VR16 GL16, ',np,' patches, ',nt,' targets'
-  call rrq16_reference_r64(ref,info)
+  call rrq_reference_r64(nv,ref,info)
   if (info/=0) error stop 'RRQ16 reference construction failed'
   allocate(src(np),exact(nout,nt),pot(nout,nt),product(nout,nt),far(nout,nt),val(nout,nt),txc(3,nt))
   call eigenvalues()
@@ -80,7 +83,6 @@ program helm3d
   pot=zero
   product=zero
   far=zero
-  timeinfo=0
   ta=0
   tm=0
   call system_clock(shown,rate)
@@ -93,26 +95,29 @@ program helm3d
       m=size(ids,kind=int64)
       txc(:,:m)=tx(:,ids)
       nrow=nout*int(m)
-      allocate(a(nrow,nv))
+      allocate(a(nrow,nv),rows(2*nrow,nv),values(2*nout,m))
+      density(1,:)=s%sigma(1,:)%re
+      density(2,:)=s%sigma(1,:)%im
 
       ! The unit sphere has outward normal x at every source point x.
       call system_clock(start)
-      call rrq16_apply_r64(kernel,m,txc(:,:m),self,s%x,s%x,s%sw,s%du,s%dv,1,nout,ref,wa,timeinfo,info, &
-           zsigma=s%sigma,zpot=val(:,:m),zpars=[zk],r_vert=s%vertex,sxbd=s%edge,sxbd_deriv=s%tangent)
+      call rrq_apply_r64(kernel,zk,ref,m,txc(:,:m),self,nv,s%x,s%x,s%sw,s%du,s%dv, &
+           s%vertex,gl,s%edge,s%tangent,2,density,wa,2*nout,values,info)
       call system_clock(finish)
       if (info/=0) error stop 'RRQ16 apply failed'
       ta=ta+finish-start
-      pot(:,ids)=pot(:,ids)+val(:,:m)
+      pot(:,ids)=pot(:,ids)+cmplx(values(1::2,:),values(2::2,:),dp)
 
       call system_clock(start)
-      call rrq16_matrix_r64(kernel,m,txc(:,:m),self,s%x,s%x,s%sw,s%du,s%dv,1,nout,ref,wm,timeinfo,info, &
-           zA=a,zpars=[zk],r_vert=s%vertex,sxbd=s%edge,sxbd_deriv=s%tangent)
+      call rrq_matrix_r64(kernel,zk,ref,m,txc(:,:m),self,nv,s%x,s%x,s%sw,s%du,s%dv, &
+           s%vertex,gl,s%edge,s%tangent,2,wm,2*nout,rows,info)
       call system_clock(finish)
       if (info/=0) error stop 'RRQ16 matrix assembly failed'
       tm=tm+finish-start
+      a=cmplx(rows(1::2,:),rows(2::2,:),dp)
       call zgemv('N',nrow,nv,one,a,nrow,s%sigma,1,zero,val,1)
       product(:,ids)=product(:,ids)+val(:,:m)
-      deallocate(a)
+      deallocate(a,rows,values)
 
       ids=pack(all_ids,.not.inside)
       m=size(ids,kind=int64)
@@ -156,7 +161,7 @@ contains
     a=v(:,2)-v(:,1)
     b=v(:,3)-v(:,1)
     do j=1,nv
-      y=v(:,1)+ref%uv(1,j)*a+ref%uv(2,j)*b
+      y=v(:,1)+ref%pg%uv(1,j)*a+ref%pg%uv(2,j)*b
       r=norm2(y)
       s%x(:,j)=y/r
       s%du(:,j)=(a-s%x(:,j)*dot_product(s%x(:,j),a))/r
@@ -168,7 +173,7 @@ contains
       prev=mod(e+1,3)+1
       dy=(v(:,e)-v(:,prev))/2
       do j=1,gl
-        y=v(:,prev)+(1+ref%tgl(j))*dy
+        y=v(:,prev)+(1+ref%linepot%tgl(j))*dy
         r=norm2(y)
         s%edge(:,j,e)=y/r
         s%tangent(:,j,e)=(dy-s%edge(:,j,e)*dot_product(s%edge(:,j,e),dy))/r
@@ -182,9 +187,9 @@ contains
     integer, parameter :: n1=171
     real(dp) :: x(3,n1), normal(3,n1), w(n1), c(3,1), rad(1), center(3), r2, d(3)
     integer :: j, status
-    call pg_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:n1,:),ref%mid_w(:n1),x,normal,w,status)
+    call pg_upsample_r64(s%x,s%du,s%dv,ref%r16%mid_p(:n1,:),ref%r16%mid_w(:n1),x,normal,w,status)
     if (status/=0) error stop 'L1 geometry failed'
-    call pg_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,status)
+    call pg_bounds_r64(x,w,[0,n1],[int(ref%r16%types(1))],c,rad,status)
     if (status/=0) error stop 'L1 bounds failed'
     call pg_candidate_r64(s%x,w,center,r2,status,c(:,1),rad(1))
     if (status/=0) error stop 'Candidate sphere failed'

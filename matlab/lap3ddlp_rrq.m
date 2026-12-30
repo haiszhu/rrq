@@ -1,21 +1,5 @@
 % Run make mex in this directory first. Use CPU_ONLY=1 to omit Metal.
 run(fullfile(fileparts(mfilename('fullpath')),'..','test','rrq16','lap3ddlp.m'));
-patches = struct('sx',sx,'snx',snx,'sw',sw,'rts',rts,'rps',rps,'r_vert',r_vert,'sxbd',sxbd,'sxbd_deriv',sxbd_deriv);
-targets = struct('tx',tx,'patch',repelem(1:npatch,136));
-[plan,ball] = rrq_create(1,1,0,patches,targets,'cpu:1');
-rrq_destroy(plan);
-
-% Use the plan's bounds for the complementary far sum.
-ref = rrq_reference_r64_mex(136);
-local = cell(1,npatch);
-far = zeros(ntarget,1);
-for patch = 1:npatch
-  outside = sum((tx-ball(1:3,patch)).^2,1) >= ball(4,patch);
-  outside(136*(patch-1)+(1:136)) = false;
-  local{patch} = find(~outside);
-  far(outside) = far(outside)+lp_lap3ddlp_direct_r64(nnz(outside),tx(:,outside),136,sx(:,:,patch), ...
-      snx(:,:,patch),sw(:,patch),sigma(:,patch));
-end
 local_start = [1 1+cumsum(cellfun(@numel,local))];
 local_targets = [local{:}];
 

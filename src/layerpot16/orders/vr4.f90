@@ -324,7 +324,7 @@ contains
   end function
 
   ! One batch of a level's rows, as lp16_paired_matrix in orders/vr16.f90, with order 16's kernels but for Helmholtz.
-  integer function lp4_paired_matrix(ikernel,zk,ref,r,nt,t,a,n,x,nx,w,factors,nc,K,half,rows)
+  integer function lp4_paired_matrix(ikernel,zk,ref,r,nt,t,a,n,x,nx,w,factors,nc,K,half,rows,ids,start,far,scattered)
     use quatapprox, only: qa_gemm
     use lp16_kernels_mod
     integer, intent(in) :: ikernel,r,nc
@@ -334,30 +334,37 @@ contains
     real(c_double), intent(in) :: t(3,nt),a(3,nt),x(3,n),nx(3,n),w(n)
     real(c_double), intent(inout) :: factors(lp4_helm3d_nfactors)
     real(c_double), intent(inout) :: K(nc*nt*n),half(nc*nt,ref%nv),rows(nc*nt,ref%nv)
-    real(c_double) :: sn(3,n),s(3,n),d(3,nt)         ! for the Helmholtz kernels: weighted normals, and positions from the first node
     integer :: j
-    integer(c_int64_t) :: m,ldp
+    integer(c_int64_t), intent(in) :: ids(nt),start(2)
+    real(c_double), intent(inout) :: far(*)
+    logical, intent(out) :: scattered
+    integer(c_int64_t) :: m,ldp,i,at,ld
+    scattered=.false.
     lp4_paired_matrix=1
     if(ref%nv/=10)return
     associate(pa=>ref%pair_a(:,r),pb=>ref%pair_b(:,r),neven=>ref%neven(r),nodd=>ref%nodd(r),pa0=>ref%pair_a(:,0),pb0=>ref%pair_b(:,0))
-    if(ikernel>=6.and.ikernel<=9)then                ! they take the longest distance from |d| and |s|
-      do j=1,int(n)
-        sn(:,j)=w(j)*nx(:,j); s(:,j)=x(:,j)-x(:,1)
-      end do
-      do j=1,int(nt)
-        d(:,j)=t(:,j)-x(:,1)
-      end do
-    end if
     select case(ikernel)
     case(1); lp4_paired_matrix=lp16_lap3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
     case(2); lp4_paired_matrix=lp16_lap3dslpn_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
     case(3); lp4_paired_matrix=lp16_lap3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
     case(4); lp4_paired_matrix=lp16_lap3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
     case(5); lp4_paired_matrix=lp16_lap3ddlpnn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
-    case(6); lp4_paired_matrix=lp4_helm3ddlp_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
-    case(7); lp4_paired_matrix=lp4_helm3dslp_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
-    case(8); lp4_paired_matrix=lp4_helm3dslpn_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
-    case(9); lp4_paired_matrix=lp4_helm3ddlpn_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
+    case(6:9)
+      block
+        real(c_double) :: sn(3,n),s(3,n),d(3,nt)         ! for the Helmholtz kernels: weighted normals, and positions from the first node
+        do j=1,int(n)
+          sn(:,j)=w(j)*nx(:,j); s(:,j)=x(:,j)-x(:,1)
+        end do
+        do j=1,int(nt)
+          d(:,j)=t(:,j)-x(:,1)
+        end do
+        select case(ikernel)
+        case(6); lp4_paired_matrix=lp4_helm3ddlp_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
+        case(7); lp4_paired_matrix=lp4_helm3dslp_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
+        case(8); lp4_paired_matrix=lp4_helm3dslpn_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
+        case(9); lp4_paired_matrix=lp4_helm3ddlpn_paired_matrix(nt,d,n,s,sn,w,zk,factors,pa,pb,neven,nodd,K)
+        end select
+      end block
     case(10); lp4_paired_matrix=lp16_sto3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
     case(11); lp4_paired_matrix=lp16_sto3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
     case(12); lp4_paired_matrix=lp16_sto3dslpn_paired_matrix_r64(nt,t,a,n,x,w,pa,pb,neven,nodd,K)
@@ -367,6 +374,24 @@ contains
     m=nc*nt; ldp=size(ref%p_even,1)
     call qa_gemm(m,int(ref%neven(0),c_int64_t),int(neven,c_int64_t),K,m,ref%p_even(:,:,r),ldp,half,m)
     call qa_gemm(m,int(ref%nodd(0),c_int64_t),int(nodd,c_int64_t),K(1+m*neven:),m,ref%p_odd(:,:,r),ldp,half(:,ref%neven(0)+1:),m)
+    ! Laplace DLP: reconstruct each pair directly in its target rows.
+    if(ikernel==1)then
+      ld=start(2)-start(1)
+      at=(ref%nv-1)*(start(1)-1)
+      do j=1,ref%nodd(0)
+        do i=1,nt
+          far(at+ids(i)+ld*(pa0(j)-1))=half(i,j)+half(i,ref%neven(0)+j)
+          far(at+ids(i)+ld*(pb0(j)-1))=half(i,j)-half(i,ref%neven(0)+j)
+        end do
+      end do
+      do j=ref%nodd(0)+1,ref%neven(0)
+        do i=1,nt
+          far(at+ids(i)+ld*(pa0(j)-1))=half(i,j)
+        end do
+      end do
+      scattered=.true.
+      return
+    end if
     do j=1,ref%neven(0)
       rows(:,pa0(j))=half(:,j)
       if(j>ref%nodd(0))cycle

@@ -15,6 +15,7 @@ inline Point difference(float3 t, float3 t_lo, float3 c, float3 c_lo)
     return d;
 }
 
+#if ORDER == 8
 // Whether a target is in the patch's ball, as FP64 has it: the caller's sum is
 // over the others.
 inline bool in_ball(device const Patch &p, float3 t, float3 t_lo)
@@ -29,6 +30,7 @@ inline bool in_ball(device const Patch &p, float3 t, float3 t_lo)
     return (s2 - p.ball_r2) + (((q.x - (s1 - b1)) + (q.y - b1)) + ((s1 - (s2 - b2)) + (q.z - b2)) +
                                (r.x + r.y + r.z) - p.ball_r2_lo) < 0;
 }
+#endif
 
 // m (x - c) in two floats.
 inline Point to_local(device const Patch &p, float3 t, float3 t_lo)
@@ -50,8 +52,8 @@ inline Point to_local(device const Patch &p, float3 t, float3 t_lo)
 // The nodes of edge e less the target, r = y - x, and r2 = R^2.
 inline void edge_nodes(device const Patch &p, int e, Point x, thread float3 *r, thread float *r2)
 {
-    for (int i = 0; i < 8; ++i) {
-        r[i] = (load(p.y[8 * e + i]) - x.hi) + (load(p.y_lo[8 * e + i]) - x.lo);
+    for (int i = 0; i < NG; ++i) {
+        r[i] = (load(p.y[NG * e + i]) - x.hi) + (load(p.y_lo[NG * e + i]) - x.lo);
         r2[i] = dot(r[i], r[i]);
     }
 }
@@ -69,13 +71,14 @@ inline float3 to_axes(device const Patch &p, float3 v)
     return float3(dot(load(p.m[0]), v), dot(load(p.m[1]), v), dot(load(p.m[2]), v)) / p.alpha;
 }
 
+#if ORDER == 8
 // The rule for a target, 0 to 5, or 6 for a close one, from the sum of its
 // distances to the ends of an edge by the edge, the least of the three. The
 // cuts are the ratios at the limits. A target over the triangle sees all of a
 // rule's nodes at its height and takes the cuts over. For the DLP one beside
 // it on the surface, continued by a quadratic, takes the cuts surface: there
 // r.n = O(r^2) weakens the kernel.
-inline int classify(device const Patch &p, constant Tables &t, float3 x)
+inline int classify(device const Patch &p, constant Tables &t, float3 x, float3 = 0)
 {
     const float3 r(distance(x, load(p.corner[0])), distance(x, load(p.corner[1])), distance(x, load(p.corner[2])));
     const float ratio = min3((r.x + r.y) * p.chord[0], (r.y + r.z) * p.chord[1], (r.z + r.x) * p.chord[2]);
@@ -135,13 +138,16 @@ inline void route(uint q, device const Patch *patches, device const packed_float
     }
 ROUTE(route_count, false)
 ROUTE(route_fill, true)
+#endif
 
 // ---- The finer nodes. ----
 
+#if ORDER == 8
+inline float area(device const Patch &p, int j) { return p.jacobian[j]; }
 // What the interpolation takes from a node: the position with a scalar density,
 // then the normal times the Jacobian and the imaginary part for a double
 // layer, then a vector density. A single layer's density has the Jacobian.
-inline void nodal(device const Patch &p, int j, device const float *s, thread float4 *v)
+inline void nodal(device const Patch &p, constant Tables &, int j, device const float *s, thread float4 *v)
 {
     const float jacobian = p.jacobian[j], scale = DOUBLE ? 1 : jacobian;
     const float3 n = jacobian * load(p.n[j]);
@@ -158,39 +164,50 @@ inline void weigh(thread float4 *v, float w)
     if (!DOUBLE && EQUATION != STOKES) v[0].w *= w;
     if (PARTS > 1) v[1 % PARTS] *= DOUBLE ? float4(w, w, w, 1) : w;
 }
+#endif
 
 #if SEPARATE
-// Step 1, for all patches: the nodes of the six rules with the density on them, at(PARTS,654,P).
-kernel void interpolate8(device const Patch *patches [[buffer(0)]], device const float *interp [[buffer(1)]],
+// Step 1. Interpolate only the occupied rules, keeping their offsets in at(PARTS,t.last[5],P).
+kernel void NAME(interpolate, ORDER)(device const Patch *patches [[buffer(0)]], device const float *interp [[buffer(1)]],
                          device const float *weight [[buffer(2)]], device const float *sigma [[buffer(3)]],
-                         device float4 *at [[buffer(4)]], threadgroup float4 *source [[threadgroup(0)]],
+                         device float4 *at [[buffer(4)]], device const uint *occupied [[buffer(5)]],
+                         constant Tables &t [[buffer(6)]],
+                         threadgroup float4 *source [[threadgroup(0)]],
                          uint patch [[threadgroup_position_in_grid]], uint id [[thread_position_in_threadgroup]],
                          uint threads [[threads_per_threadgroup]])
 {
-    for (int j = id; j < NV; j += threads) {
-        float4 v[PARTS];
-        nodal(patches[patch], j, sigma + IN * NV * patch, v);
-        for (int c = 0; c < PARTS; ++c) source[PARTS * j + c] = v[c];
+    const uint mask = occupied[patch];
+    if (!mask) return;
+    for (int j = id; j < NQ; j += threads) {
+        float4 v[FIELDS];
+        nodal(patches[patch], t, j, sigma + IN * NV * patch, v);
+        for (int c = 0; c < FIELDS; ++c) source[FIELDS * j + c] = v[c];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = id; i < NMID; i += threads) {
-        float4 v[PARTS];
-        for (int c = 0; c < PARTS; ++c) v[c] = i < NV ? source[PARTS * (i % NV) + c] : 0; // the patch's own nodes
-        if (i >= NV)
-            for (int j = 0; j < NV; ++j)
-                for (int c = 0; c < PARTS; ++c) v[c] += interp[NV * i + j] * source[PARTS * j + c];
-        weigh(v, weight[i]);
-        for (int c = 0; c < PARTS; ++c) at[PARTS * (NMID * patch + i) + c] = v[c];
+    for (int l = 0; l < 6; ++l) {
+        if (!(mask & (1u << l))) continue;
+        for (int i = t.first[l] + id; i < t.last[l]; i += threads) {
+            float4 v[FIELDS];
+            for (int c = 0; c < FIELDS; ++c) v[c] = i < OWN ? source[FIELDS * (i % NV) + c] : 0;
+            if (i >= OWN)
+                for (int j = 0; j < NQ; ++j)
+                    for (int c = 0; c < FIELDS; ++c) v[c] += interp[NQ * i + j] * source[FIELDS * j + c];
+            weigh(v, weight[i]);
+            for (int c = 0; c < PARTS; ++c) at[PARTS * (t.last[5] * patch + i) + c] = v[c];
+        }
     }
 }
 
 // Step 2, for all patches, a thread a target: its group. -3 to 2 are the six rules, the finest last, 3 is near and 4 on the patch.
-kernel void route8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+kernel void NAME(route, ORDER)(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
                    device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
                    device const int *self [[buffer(4)]], constant Tables &t [[buffer(5)]], device int *group [[buffer(6)]],
+                   device atomic_uint *occupied [[buffer(7)]], device const packed_float3 *normal [[buffer(8)]],
                    uint id [[thread_position_in_grid]])
 {
     device const Patch &p = patches[pairs[id].x];
-    group[id] = self[id] ? 4 : classify(p, t, to_local(p, x[id], x_lo[id]).hi) - 3;
+    const int rule = self[id] ? 7 : classify(p, t, to_local(p, x[id], x_lo[id]).hi, TRACTION ? to_axes(p, normal[id]) : 0);
+    group[id] = rule - 3;
+    if (rule < 6) atomic_fetch_or_explicit(occupied + pairs[id].x, 1u << rule, memory_order_relaxed);
 }
 #endif

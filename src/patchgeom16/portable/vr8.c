@@ -24,8 +24,9 @@ INLINE pair root(pair a)
 #endif
 }
 
-/* ---- Interpolation. ---- */
+/* ---- Interpolation, unless the platform has its own. ---- */
 
+#ifndef PG8_INTERPOLATE
 enum { VR = 36, VR_EVEN = 20, VR_ODD = 16 };
 
 /* R rows of a matrix p(ldp,n) times the F vectors of pairs f(F,n). */
@@ -92,22 +93,34 @@ INLINE void interpolate(int F, int R, int nrho, const int32_t *vr_a, const int32
  * normal, and a last zero if their number is odd. The reflection (u,v) -> (v,u)
  * pairs both node sets: p_even(ldp,20) and p_odd(ldp,16) act on the sums and
  * differences of the nodes vr_a and vr_b. ldp is a multiple of eight, with rows
- * repeated in p_even and zero in p_odd past their ends. The result sx(3,.),
+ * repeated in p_even and zero in p_odd past their ends. It returns 1 for more
+ * than three components. The result sx(3,.),
  * rho(nrho,.) and snx(3,.) has the first nodes of the neven pairs, then the
  * second ones of the nodd. */
-void pg8_interpolate_r64(int64_t nf, int64_t nrho, const int32_t *vr_a, const int32_t *vr_b, int64_t neven, int64_t nodd,
-                         const double *p_even, const double *p_odd, int64_t ldp, const double *src, const double *x0,
-                         double *sx, double *rho, double *snx)
+int pg8_interpolate_r64(int64_t nf, int64_t nrho, const int32_t *vr_a, const int32_t *vr_b, int64_t neven, int64_t nodd,
+                        const double *p_even, const double *p_odd, int64_t ldp, const double *src, const double *x0,
+                        double *sx, double *rho, double *snx)
 {
 #define FIELDS(NRHO, F, R, SNX) interpolate(F, R, NRHO, vr_a, vr_b, (int)neven, (int)nodd, p_even, p_odd, (int)ldp, src, x0, sx, rho, SNX)
     if (nf == 4) { if (nrho) FIELDS(1, 2, 8, 0); else FIELDS(0, 2, 8, 0); }
     else if (nf == 6) { if (nrho == 0) FIELDS(0, 3, 4, snx); else if (nrho == 2) FIELDS(2, 3, 4, 0); else FIELDS(3, 3, 4, 0); }
     else if (nf == 8) { if (nrho == 1) FIELDS(1, 4, 4, snx); else FIELDS(2, 4, 4, snx); }
-    else FIELDS(3, 5, 4, snx);
+    else if (nf == 10 && nrho == 3) FIELDS(3, 5, 4, snx);
+    else return 1;
 #undef FIELDS
+    return 0;
 }
+#endif
 
 /* ---- Routing. ---- */
+
+/* The groups of the targets, unless the platform has its own loop. Here orders/vr8_autogen.f90 does it, the generated code. */
+#ifndef PG8_CLASSIFY
+int pg8_classify_r64(void)
+{
+    return 1;
+}
+#endif
 
 /* Class of each target from the sums of its distances to the ends of an edge
  * by the chord, the least over the three edges: 1 at least cut[0], 2 at least
@@ -119,7 +132,7 @@ void pg8_interpolate_r64(int64_t nf, int64_t nrho, const int32_t *vr_a, const in
  * are the class sizes.
  * With surf, a target beside the triangle takes the cuts surf[0:1] if it is
  * on the surface, continued quadratically from the patch, see
- * pg8_surface_bend_r64. There the height over the vertex plane is the sum of the
+ * pg_surface_bend_r64. There the height over the vertex plane is the sum of the
  * products of two barycentric coordinates times bend[3:5], and bend[6]
  * (ratio-1)^2 is the tolerance: a target may be as close as (ratio-1)/2 chords.
  * bend[0:2] is the plane's unit normal.

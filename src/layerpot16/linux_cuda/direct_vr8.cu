@@ -1,30 +1,29 @@
-// Step 3 at order 8: the sums over the finer nodes. The formulas of the kernels are in layerpot_vr8.cuh.
+// Step 3 at orders 8 and 4: the sums over the finer nodes. The formulas of the kernels are in layerpot_vr8.cuh.
 #include "patchgeom16/linux_cuda/launch.cuh"
 
 namespace lp8 {
 namespace {
-using rrq8::Group;
-constexpr int levels=pg8::levels,nmid=RRQ8_MID_NODES,largest=231;   // rules, and nodes of all and of the largest
+constexpr int levels=pg8::levels;                      // the rules, at order 4 as many
 
 // A block takes one patch, rule by rule: the rule's nodes to shared memory, then the sum for each target of the rule.
 // x is step 1's and group step 2's. pot gets zeros for the near targets.
-template<int kernel> __global__ void direct_kernel(const long long *start,const double *tx,const double *tnx,const unsigned *group,
+template<int kernel,class Group> __global__ void direct_kernel(const long long *start,const double *tx,const double *tnx,const unsigned *group,
     const float *x,const Group *g,Complex<float> k,float *pot)
 {
     constexpr int size=rrq8::node_size(kernel),geo=rrq8::geometry(kernel),out=outputs(kernel)*parts(kernel);
-    __shared__ float nodes[largest][size];
+    __shared__ float nodes[Group::largest][size];
     __shared__ long long off[levels+1];
     const size_t p=blockIdx.x;
     const int me=threadIdx.x;
     const long long a=start[p],b=start[p+1];
-    const double *center=g->source[p].patch.frame.center;
+    const double *center=g->frame(p).center;
     if(me<=levels) off[me]=rrq8::first_of(group,a,b,me);
     __syncthreads();
-    int first=0;
     for(int l=0;l<levels;++l) {
-        const int ns=g->tables.mid_nodes[l];
+        int first;
+        const int ns=g->template rule<kernel>(l,first);
         if(off[l]<off[l+1]) {
-            for(int i=me;i<ns*size;i+=blockDim.x) nodes[0][i]=x[(p*nmid+first)*size+i];
+            for(int i=me;i<ns*size;i+=blockDim.x) nodes[0][i]=x[(p*Group::nmid+first)*size+i];
             __syncthreads();
             for(long long j=off[l]+me;j<off[l+1];j+=blockDim.x) {
                 const long long t=a+rrq8::place_of(group[j]);
@@ -40,7 +39,6 @@ template<int kernel> __global__ void direct_kernel(const long long *start,const 
             }
             __syncthreads();
         }
-        first+=ns;
     }
     for(long long j=off[levels]+me;j<b;j+=blockDim.x) {
         const long long t=a+rrq8::place_of(group[j]);
@@ -52,12 +50,16 @@ template<int kernel> __global__ void direct_kernel(const long long *start,const 
 
 // 0, -3 where there is no code yet, or -7. nx has the patches, tx, start and tnx are copy-in's.
 extern "C" int lp8_gpu_direct_r32(const int *ikernel,const double *zk,const void *tables,const int *nv,const int64_t *m,
-    const long long *start,const double *tx,const unsigned *group,const float *x,const rrq8::Group *nx,float *pot,const double *tnx)
+    const long long *start,const double *tx,const unsigned *group,const float *x,const void *nx,float *pot,const double *tnx)
 {
     if(*nv==RRQ16_NODES) return lp16_gpu_direct_r64(pot);
     const int patches=int(pg_gpu_size(start)/sizeof *start)-1;
-    if(!tables || *nv!=RRQ8_NODES || !rrq8::known(*ikernel) || patches<0) return -3;
+    if(!tables || (*nv!=RRQ8_NODES && *nv!=RRQ4_NODES) || !rrq8::known(*ikernel) || patches<0) return -3;
     if(!*m) return 0;
-    rrq8::with_kernel(*ikernel,[&](auto k) { lp8::direct_kernel<k><<<patches,rrq8::threads>>>(start,tx,tnx,group,x,nx,{float(zk[0]),float(zk[1])},pot); });
+    const auto run=[&](const auto *g) {
+        rrq8::with_kernel(*ikernel,[&](auto k) { lp8::direct_kernel<k><<<patches,rrq8::threads>>>(start,tx,tnx,group,x,g,{float(zk[0]),float(zk[1])},pot); });
+    };
+    if(*nv==RRQ8_NODES) run(static_cast<const rrq8::Group*>(nx));
+    else run(static_cast<const rrq4::Group*>(nx));
     return rrq8::started();
 }

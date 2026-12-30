@@ -1,5 +1,5 @@
 ! Stokes layer potentials by quadrature, unit viscosity: u(x_i) = sum_j K(x_i-y_j) w_j sigma_j for targets x_i away from the
-! nodes y_j, and the matrix K w itself for paired nodes. K is one of the four 3 by 3 kernels of function kernel below, for the
+! nodes y_j, and the matrix K w itself for paired nodes. K is one of the four 3 by 3 kernels of kernel_autogen below, for the
 ! velocity of the single and the double layer and their tractions along the target normals. The targets come with their nodes,
 ! or with a region 1:4 each, whose rule the density is first interpolated to (lp_regions.f90).
 ! Each routine first tries the platform's tuned kernel (orders/vr16.f90, vr8.f90 and vr4.f90). The plain sums are direct and
@@ -15,7 +15,7 @@ module lp_sto3d_mod
   use lp4_kernels_mod, only: lp4_sto3dslp_direct, lp4_sto3ddlp_direct, lp4_sto3dslpn_direct, lp4_sto3ddlpn_direct
   implicit none
   private
-  public :: kernel                                           ! for the sum of all operators in layerpot.f90
+  public :: kernel_autogen                                   ! for the sum of all operators in layerpot.f90
   public :: lp_sto3dslp_direct_r64, lp_sto3ddlp_direct_r64, lp_sto3dsdlp_direct_r64, lp_sto3dslpn_direct_r64
   public :: lp_sto3ddlpn_direct_r64, lp_sto3dsdlpn_direct_r64, lp_sto3dslp_paired_matrix_r64
   public :: lp_sto3ddlp_paired_matrix_r64, lp_sto3dslpn_paired_matrix_r64, lp_sto3ddlpn_paired_matrix_r64
@@ -31,38 +31,13 @@ module lp_sto3d_mod
   integer,parameter :: DLP=10, SLP=11, SLPn=12, DLPn=13
   real(r64),parameter :: pi=acos(-1._r64)
 contains
-
   ! K f for the force or density f at d=x-y, with the source normal n, the target normal a, R=|d| and u=d/R. K is 0 at d=0.
   !   SLP    (f + (f.u) u)/(8 pi R)
   !   DLP    3 (n.u) (f.u) u/(4 pi R^2)
   !   SLPn   -3 (a.u) (f.u) u/(4 pi R^2), the traction of the SLP
   !   DLPn   (2 (n.f) a + 3 (a.u) (n.u) f + 3 (b.f) u + 3 (a.u) (f.u) n)/(4 pi R^3), the traction of the DLP,
   !          with b = ((a.n) - 10 (a.u) (n.u)) u + (n.u) a
-  pure function kernel(layer,d,n,a,f) result(v)
-    integer,intent(in) :: layer
-    real(r64),intent(in) :: d(3),n(3),a(3),f(3)
-    real(r64) :: v(3),u(3),r,s,au,nu,fu,bf
-
-    v=0
-    r=sqrt(dot_product(d,d))
-    if(r<=1.e-150_r64)return
-    s=1/r
-    u=d*s
-    fu=dot_product(f,u)
-    select case(layer)
-    case(SLP)
-      v=(f+fu*u)*(s/(8*pi))
-    case(DLP)
-      v=(3*dot_product(n,u)*fu*s**2/(4*pi))*u
-    case(SLPn)
-      v=(-3*dot_product(a,u)*fu*s**2/(4*pi))*u
-    case(DLPn)
-      au=dot_product(a,u)
-      nu=dot_product(n,u)
-      bf=(dot_product(a,n)-10*au*nu)*fu+nu*dot_product(a,f)
-      v=(2*dot_product(n,f)*a+3*au*nu*f+3*bf*u+3*au*fu*n)*(s**3/(4*pi))
-    end select
-  end function
+  include 'sto3d_kernel_autogen.f90'
 
   ! pot(:,i) = sum_j K(x_i-y_j) w_j (sigma_j-sigma_x(:,i)).
   subroutine direct(layer,m,tx,n,sx,sw,sigma,pot,snx,tnx,sigma_x)
@@ -83,7 +58,7 @@ contains
       total=0
       do j=1,n
         if(present(snx))normal=snx(:,j)
-        total=total+sw(j)*kernel(layer,tx(:,i)-sx(:,j),normal,a,sigma(:,j)-shift)
+        total=total+sw(j)*kernel_autogen(layer,tx(:,i)-sx(:,j),normal,a,sigma(:,j)-shift)
       end do
       pot(:,i)=total
     end do
@@ -482,7 +457,7 @@ contains
       if(present(snx))normal=snx(:,l)
       if(present(tnx))a=tnx(:,i)
       do q=1,3
-        t(:,q)=sw(l)*kernel(layer,tx(:,i)-sx(:,l),normal,a,eye(:,q))
+        t(:,q)=sw(l)*kernel_autogen(layer,tx(:,i)-sx(:,l),normal,a,eye(:,q))
       end do
       if(nc==9)then
         v=reshape(t,[9])
@@ -524,7 +499,7 @@ contains
     call direct(SLPn,m,tx,n,sx,sw,sigma,usn,tnx=tnx)
   end subroutine
 
-  ! udn(:,i) = sum_j K sigma_j w_j with the DLPn of function kernel, the traction of the DLP along a_i
+  ! udn(:,i) = sum_j K sigma_j w_j with the DLPn of kernel_autogen, the traction of the DLP along a_i
   subroutine lp8_sto3ddlpn_direct_r64(m,tx,tnx,n,sx,snx,sw,sigma,udn)
     integer(int64),intent(in) :: m,n
     real(r64),intent(in) :: tx(3,m),tnx(3,m),sx(3,n),snx(3,n),sw(n),sigma(3,n)
@@ -609,7 +584,7 @@ contains
     call direct_at(SLPn,-3/(4*pi),m,ids,tx,origin,n,sx,f,u,tnx=tnx)
   end subroutine
 
-  ! u(:,i) = sum_j K f_j (4 pi/3) with the DLPn of function kernel, where n_j has the weight times 3/(4 pi).
+  ! u(:,i) = sum_j K f_j (4 pi/3) with the DLPn of kernel_autogen, where n_j has the weight times 3/(4 pi).
   subroutine lp4_sto3ddlpn_direct_r64(m,ids,tx,tnx,origin,n,sx,snx,f,u)
     integer(int64),intent(in) :: m,n,ids(m)
     real(r64),intent(in) :: tx(3,*),tnx(3,*),origin(3),sx(3,n),snx(3,n),f(3,n)

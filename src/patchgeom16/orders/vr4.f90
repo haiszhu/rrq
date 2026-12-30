@@ -1,11 +1,12 @@
-! Order 4: the cutoffs of its mid levels, and the loops in the platform's folder, vr4.c.
+! Order 4: its part of the two steps, and the loops in the platform's folder, vr4.c.
 module pg_vr4
-  use iso_c_binding, only: dp=>c_double, c_int32_t, c_int64_t, c_ptr, c_loc, c_null_ptr
+  use iso_c_binding, only: dp=>c_double, c_int, c_int32_t, c_int64_t, c_ptr
   use ieee_arithmetic, only: ieee_fma
   use pg_tables_mod
   implicit none
   public
 
+  ! For rrq4_mod and the GPUs, which have the six earlier levels.
   ! Where a level's rule is trusted: outside the Bernstein ellipses of the
   ! patch's edges, foci at the vertices, and medians, at parameter
   ! bernstein_rho(l,ikernel), outermost of six levels first (pg4_route_r64);
@@ -53,7 +54,7 @@ module pg_vr4
     ! dipole, or of lp4_lap3dslp_direct_r64, monopole. Given rho too, it has the density, sigma, on its own:
     ! x = x0+(x-x0) and nw = scale w N.
     ! ldp is a multiple of four, and the rows of po past nodd are zero.
-    ! info is nonzero for an |N| that is not positive or not finite.
+    ! info is 1 for an |N| that is not positive or not finite, and 2 where the platform has no loop of its own that takes rho.
     subroutine pg4_interpolate_r64(neven,nodd,ldp,pe,po,se,so, &
         pair_a,pair_b,w,scale,x,nw,q,dipole,monopole,info,x0,rho) bind(C)
       import c_int32_t,c_int64_t,dp
@@ -79,15 +80,21 @@ module pg_vr4
       type(*),intent(inout) :: rho(*)            ! real (nc,nodes) or complex (nodes)
       !GCC$ ATTRIBUTES NO_ARG_CHECK :: rho
     end subroutine
-    ! The groups of one source's targets: the first level 1..6 whose
+    ! The groups 1 to 3 as in pg4_classify_autogen, or 1 where the platform has no loop of its own.
+    integer(c_int) function pg4_classify_r64(uv,ikernel,m,edge_mid,sx,tx,v,group) bind(C)
+      import :: dp,c_int,c_int32_t
+      real(dp),intent(in) :: uv(2,10),edge_mid(3,10),sx(3,10),tx(3,*),v(3,3)
+      integer(c_int),value :: ikernel,m
+      integer(c_int32_t),intent(inout) :: group(*)
+    end function
+    ! For rrq4_mod only: the groups of one source's targets, the first level 1..6 whose
     ! Bernstein ellipses all exclude a target, 7 inside one of every
     ! level, 8 when self, integers or logicals (m), is not zero. For a
     ! chord pq the target's ratio is (|y-p|+|y-q|)/|p-q|; the smallest ratio
     ! of the edges and 1+(ratio-1)/2 of the medians has to pass
     ! (rho(l)+1/rho(l))/2, rho nonincreasing. points holds the vertices 1:3
     ! and the midpoints of edges 31, 12 and 23, from x0. counts and one-based
-    ! ids by group; group is scratch. At most 2**31-1 targets. Without counts, group(i) is that number
-    ! less 4 for target i, the group of pg_route_r64, and ids(m+3) is scratch.
+    ! ids by group; group is scratch. At most 2**31-1 targets.
     ! Given surface, real(dp) (3,4), rho_off holds for a target off the
     ! source's surface. With d=tx-x0, a and b the products of d with
     ! surface(:,1:2) and S=surface(:,4), it is off for |s|>w,
@@ -101,23 +108,29 @@ module pg_vr4
       real(dp),intent(in),optional :: tnx(3,m)
       type(c_ptr),value :: self,surface
       real(dp),value :: reach,tilt
-      integer(c_int32_t),intent(out) :: group(*)     ! (m+3,9), or (m) without counts
-      integer(c_int64_t),intent(out),optional :: counts(8)
-      integer(c_int64_t),intent(out) :: ids(*)       ! (m), or (m+3) without counts
+      integer(c_int32_t),intent(out) :: group(*)     ! (m+3,9)
+      integer(c_int64_t),intent(out) :: counts(8)
+      integer(c_int64_t),intent(out) :: ids(m)
     end subroutine
   end interface
 contains
-  ! Positions of degree 4 from the nodes and their tangents, normals and density from the nodes.
-  integer function pg4_interpolate(ikernel,ref,sx,rts,rps,normal,nin,sigma,n,x,nx,rho,info)
+  include 'vr4_autogen.f90'
+
+  ! x, w_i N and rho at the finer nodes of the levels with targets: L1 is VR5, L2 is VR9. The math is in python/pg_operators.py. The
+  ! positions have degree 4, from the nodes and their tangents. For the lists of the Laplace DLP, pack has the dipoles instead.
+  integer function pg4_interpolate(ikernel,ref,sx,rts,rps,normal,nin,sigma,n,x,nx,rho,info,orient,ptr,pack)
     integer, intent(in) :: ikernel,nin,n
     type(pg_tables), intent(in) :: ref
     real(dp), intent(in) :: sx(3,ref%nv),rts(3,ref%nv),rps(3,ref%nv),normal(3,ref%nv),sigma(nin,ref%nv)
     real(dp), intent(inout) :: x(3,n),nx(3,n),rho(nin,n)
     integer, intent(out) :: info
+    real(dp), optional, intent(in) :: orient
+    integer(c_int64_t), optional, intent(in) :: ptr(0:2)
+    real(dp), optional, intent(out) :: pack(8,0:*)
     ! 6 even and 4 odd nodes, and 3 and 2 bubbles, which move the positions only.
     real(dp) :: he(3,16),ho(3,14),even(10,3),odd(6,3),se(8,9),so(8,6),de(3,6),dod(3,4)
-    real(dp), parameter :: one(105)=1                             ! no rule has more nodes
-    real(dp) :: first(105)                                        ! the density's first component
+    real(dp), parameter :: one(45)=1                              ! no rule has more nodes
+    real(dp) :: first(45)                                         ! the density's first component
     integer :: j,k,c,a,b,l,r,m
     pg4_interpolate=1; info=0
     if(ref%nv/=10)return
@@ -170,13 +183,40 @@ contains
       so(1:3,j)=odd(j,:)
     end do
     end associate
+    if(present(pack))then
+      pack(1:3,0)=sx(:,1)
+      if(nin==0)then                                            ! unit density for matrix rows
+        se(7,1:4)=2; se(7,5:6)=1; so(7,1:4)=0
+      end if
+    end if
     do l=1,ref%nlevel(ikernel)
       a=ref%first(l,ikernel); m=ref%last(l,ikernel)-a
-      if(l>1)then; if(a==ref%first(l-1,ikernel))cycle; end if
       r=ref%rule(l,ikernel)
+      if(present(ptr))then
+        if(ptr(l)==ptr(l-1))cycle
+      end if
+      if(present(pack))then
+        if(nin>0)then
+          call pg4_interpolate_r64(int(ref%neven(r),c_int64_t),int(ref%nodd(r),c_int64_t),size(ref%p_even,1,c_int64_t), &
+               ref%p_even(:,:,r),ref%p_odd(:,:,r),se,so,ref%pair_a(:,r),ref%pair_b(:,r),ref%weight(ref%mid(r-1)+1:), &
+               orient/(16*atan(1._dp)),dipole=pack(:,a+1:a+m),info=info)
+        else
+          call pg4_interpolate_r64(int(ref%neven(r),c_int64_t),int(ref%nodd(r),c_int64_t),size(ref%p_even,1,c_int64_t), &
+               ref%p_even(:,:,r),ref%p_odd(:,:,r),se,so,ref%pair_a(:,r),ref%pair_b(:,r),ref%weight(ref%mid(r-1)+1:), &
+               orient,x=x(:,a+1:),nw=nx(:,a+1:),info=info)
+        end if
+        if(info/=0)return
+        cycle
+      end if
       call pg4_interpolate_r64(int(ref%neven(r),c_int64_t),int(ref%nodd(r),c_int64_t),size(ref%p_even,1,c_int64_t), &
            ref%p_even(:,:,r),ref%p_odd(:,:,r),se,so,ref%pair_a(:,r),ref%pair_b(:,r),ref%weight(ref%mid(r-1)+1:),1._dp, &
            x=x(:,a+1:),nw=nx(:,a+1:),info=info,x0=sx(:,1),rho=first)
+      if(info==2)then
+        info=0
+        call pg4_interpolate_autogen(size(ref%p,1),int(ref%mid(r-1)),m,nin,ref%p,ref%hermite,ref%weight,sx,rts,rps,sigma, &
+             x(1,a+1),nx(1,a+1),rho(1,a+1))
+        cycle
+      end if
       if(info/=0)return
       if(nin==1)rho(1,a+1:a+m)=first(:m)
       if(nin>1)call pg4_density_r64(int(nin,c_int64_t),int(ref%neven(r),c_int64_t),size(ref%p_even,1,c_int64_t), &
@@ -184,59 +224,19 @@ contains
     end do
   end function
 
-  ! A target takes the first level all of whose ellipses exclude it. For the DLPs and the Stokes SLPn it matters
-  ! whether the target is on the surface: that is measured from the patch's quadric about its first node, the centroid.
-  integer function pg4_classify(ikernel,ref,m,tx,hself,sx,rts,rps,group,tnx)
+  ! The group of each target, by its distance from the ellipsoids around the edges.
+  integer function pg4_classify(ikernel,ref,m,tx,hself,sx,v,group)
     integer, intent(in) :: ikernel
     type(pg_tables), intent(in) :: ref
     integer(c_int64_t), intent(in) :: m
-    real(dp), intent(in) :: tx(3,m),sx(3,ref%nv),rts(3,ref%nv),rps(3,ref%nv)
-    logical, intent(in), target :: hself(m)
+    real(dp), intent(in) :: tx(3,m),sx(3,ref%nv),v(3,3)
+    logical, intent(in) :: hself(m)
     integer, intent(inout) :: group(m)
-    real(dp), intent(in), optional :: tnx(3,m)
-    real(dp), parameter :: off_height=0.0003_dp,off_tilt=0.01_dp
-    real(dp), target :: surface(3,4)
-    real(dp) :: normal(3),det,d(10,3),z(10),a(10),b(10),points(3,6),rho(6)
-    integer(c_int64_t) :: scratch(m+3),j
-    logical :: thin
-    integer :: l
     pg4_classify=1
     if(ref%nv/=10)return
+    if(pg4_classify_r64(ref%uv,ikernel,int(m),ref%edge_mid,sx,tx,v,group)/=0) &
+      call pg4_classify_autogen(ref%uv,ikernel,int(m),ref%edge_mid,sx,tx,v,group)
+    where(hself)group=4
     pg4_classify=0
-    do l=1,10
-      d(l,:)=sx(:,l)-sx(:,1)
-    end do
-    thin=ikernel==1.or.ikernel==6.or.ikernel==10.or.ikernel==12
-    rho=bernstein_rho(:,ikernel)
-    det=1
-    if(thin)then
-      ! The reference coordinates a and b of the nodes on the tangents, and their heights z over them.
-      normal=cross(rts(:,1),rps(:,1))
-      det=sqrt(sum(normal**2))
-      surface(:,1)=cross(rps(:,1),normal)/det**2
-      surface(:,2)=cross(normal,rts(:,1))/det**2
-      surface(:,3)=normal/(off_height*det*sqrt(0.5_dp*det))
-      z=d(:,1)*surface(1,3)+d(:,2)*surface(2,3)+d(:,3)*surface(3,3)
-      do l=1,3
-        surface(l,4)=sum(ref%curvature(:,l)*z)
-      end do
-      ! Where the cubic terms, which the quadric leaves out, are too large, every target takes the wider ratios.
-      a=d(:,1)*surface(1,1)+d(:,2)*surface(2,1)+d(:,3)*surface(3,1)
-      b=d(:,1)*surface(1,2)+d(:,2)*surface(2,2)+d(:,3)*surface(3,2)
-      z=(z-a*(surface(1,4)*a+surface(2,4)*b)-surface(3,4)*b**2)**2
-      if(.not.ref%cubic*(sum(z(:5))+sum(z(6:)))<=2.25_dp)then
-        thin=.false.
-        rho=bernstein_rho_off(:,ikernel)
-      end if
-    end if
-    points=0
-    do j=1,10
-      do l=1,3
-        points(:,l)=points(:,l)+d(j,:)*ref%corners(l,j)
-        points(:,l+3)=points(:,l+3)+d(j,:)*ref%edge_mid(l,j)
-      end do
-    end do
-    call pg4_route_r64(m,tx,tnx,sx(:,1),c_loc(hself),points,rho,bernstein_rho_off(:,ikernel), &
-         merge(c_loc(surface),c_null_ptr,thin),1/(0.75_dp*det),merge(off_tilt,1._dp,ikernel==12),group,ids=scratch)
   end function
 end module

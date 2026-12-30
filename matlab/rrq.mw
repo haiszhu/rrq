@@ -3,13 +3,13 @@
 %   kernel, coef, zk   the layers that will use the plan, one entry each: S with D, or SLPn with DLPn, of one equation.
 %                      The plan's balls are large enough for all.
 %                      An apply takes one layer: call it for each, and add coef times the results. zk is for Helmholtz, else 0
-%   patches            sx, snx, sw, rts, rps, r_vert, sxbd, sxbd_deriv as for rrq16_apply_r64, the patch number last.
-%                      136 nodes per patch are order 16 and 36 are order 8, on any device. 10 are order 4, on the CPU.
-%                      16, 8 or 4 samples per edge, or none on the CPU and at order 8: leave out sxbd and sxbd_deriv
+%   patches            sx, snx, sw, rts, rps, r_vert, sxbd, sxbd_deriv as for rrq_apply_r64, the patch number last.
+%                      136 nodes per patch are order 16, 36 order 8 and 10 order 4, on any device.
+%                      16, 8 or 4 samples per edge, or none on the CPU and at orders 8 and 4: leave out sxbd and sxbd_deriv
 %   targets            tx(3,nt), patch(nt) with the patch each lies on or 0, and tnx(3,nt) for Stokes traction
 %   device             'cpu:1' runs serially, 'cpu:12' on 12 OpenMP threads, 'cuda:0' or 'metal:0' on GPU 0
-%   precision          'double', or 'single' for order 8 on a GPU, which has only this: on CUDA the sums in FP32, near and self
-%                      in FP64, on Metal all in FP32
+%   precision          'double', or 'single' for orders 8 and 4 on a GPU, which have only this: on CUDA the sums in FP32, near
+%                      and self in FP64, on Metal all in FP32
 % The far sum covers patch p's targets with sum((tx-ball(1:3,p)).^2,1) >= ball(4,p), except those on the patch.
 % Free the plan with rrq_destroy. At most 32 exist at once. info is as in src/rrq_device.f90, and message says why there
 % is no plan. If info is not asked for, a failure is an error.
@@ -44,7 +44,7 @@ end
 nodes = nv*npatches; corners = 3*npatches; edges = 3*ne*npatches; npatches1 = npatches+1; address = plan.address; tables = ref.address; zk = complex(zk);
 sigma = reshape(sigma,nin,nodes);
 if nargin < 26, tnx = zeros(3,nt); end
-# FORTRAN rrq_apply_mesh_r64_mex(int[1] ikernel, dcomplex[1] zk, int64_t[1] tables, int[1] nt, double[3,nt] tx, int[nt] self_patch, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] npair, int[npair] local_targets, int64_t[1] address, int[1] flow, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nodes] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nin, double[nin,nodes] sigma, int[1] nout, output double[nout,nt] pot, output int[1] info, double[3,nt] tnx);
+# FORTRAN rrq_apply_mesh_r64_wrap(int[1] ikernel, dcomplex[1] zk, int64_t[1] tables, int[1] nt, double[3,nt] tx, int[nt] self_patch, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] npair, int[npair] local_targets, int64_t[1] address, int[1] flow, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nodes] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nin, double[nin,nodes] sigma, int[1] nout, output double[nout,nt] pot, output int[1] info, double[3,nt] tnx);
 if nargout < 2 && info ~= 0, error('rrq:info','rrq_apply_mesh_r64_mex: info = %d',info); end
 end
 
@@ -55,7 +55,7 @@ end
 nodes = nv*npatches; corners = 3*npatches; edges = 3*ne*npatches; npatches1 = npatches+1; address = plan.address; tables = ref.address; zk = complex(zk);
 n = nout*nin*nv/(1+(ikernel >= 6 && ikernel <= 9))*npair;
 if nargin < 25, tnx = zeros(3,nt); end
-# FORTRAN rrq_matrix_mesh_r64_mex(int[1] ikernel, dcomplex[1] zk, int64_t[1] tables, int[1] nt, double[3,nt] tx, int[nt] self_patch, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] npair, int[npair] local_targets, int64_t[1] address, int[1] flow, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nodes] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nin, int[1] nout, output double[n] A, output int[1] info, double[3,nt] tnx);
+# FORTRAN rrq_matrix_mesh_r64_wrap(int[1] ikernel, dcomplex[1] zk, int64_t[1] tables, int[1] nt, double[3,nt] tx, int[nt] self_patch, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] npair, int[npair] local_targets, int64_t[1] address, int[1] flow, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[nodes] sw, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] ne, double[3,edges] sxbd, double[3,edges] sxbd_deriv, int[1] nin, int[1] nout, output double[n] A, output int[1] info, double[3,nt] tnx);
 if nargout < 2 && info ~= 0, error('rrq:info','rrq_matrix_mesh_r64_mex: info = %d',info); end
 end
 

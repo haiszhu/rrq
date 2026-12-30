@@ -1,5 +1,6 @@
 #pragma once
 #include "../include/patchgeom16_cuda.hpp"
+#include "../include/patchgeom16_cells.h"
 #include <cuda_runtime.h>
 #include <cub/device/device_scan.cuh>
 #include <algorithm>
@@ -103,13 +104,51 @@ __global__ void map_nodes(const Chart* charts,int rows,const double* uv,const do
     }
 }
 
+__device__ inline Vec point(const double* xyz,size_t i) {
+    xyz+=3*i;
+    return {xyz[0],xyz[1],xyz[2]};
+}
+
 template<class Nodes>
 __global__ void bounds(Layout layout,Nodes base,Nodes mid,
         const int* offsets,const int* types,Ball* balls,Candidate* candidates,int* bad,int first,int count,
-        const double* local_balls=nullptr) {
+        const double* local_balls=nullptr,const double* vertices=nullptr,int ikernel=0) {
     const int p=blockIdx.x, nb=layout.ball[4];
     const int local=p-first;
     const bool active=local>=0 && local<count;
+    if(active && vertices) {
+        const Vec a=point(vertices,3*p),b=point(vertices,3*p+1),d=point(vertices,3*p+2);
+        const double area=.5*sqrt(square(cross(diff(b,a),diff(d,a))));
+        const bool stokes3=ikernel>=10 && ikernel<=12;
+        if(threadIdx.x==0) {
+            const double factor=ikernel==1 ? 1.4:stokes3 ? 1.5:1.35;
+            const Vec c=scale(1./3,plus(plus(a,b),d)),z[3]={diff(a,c),diff(b,c),diff(d,c)};
+            double r2=area;
+            for(int k=0;k<3;++k) {
+                r2=fmax(r2,square(z[k]));
+                const Vec h=scale(5./12,z[k]);
+                const double inner=fmax(fmax(area/6,square(diff(z[k],h))),
+                    fmax(square(plus(h,scale(.5,z[(k+1)%3]))),square(plus(h,scale(.5,z[(k+2)%3])))));
+                balls[local*nb+k+1]={plus(c,h),factor*factor*inner};
+            }
+            balls[local*nb]={c,1.4*1.4*r2};
+            Vec n{};
+            for(int j=0;j<vr;++j) n=plus(n,base[p*vr+j].n);
+            if(!finite3(c)||!finite3(unit(n))||!isfinite(r2)) atomicExch(bad,1);
+            candidates[p]={{c,INFINITY},0,unit(n)};
+        }
+        if(layout.levels>2 && threadIdx.x<40) {
+            const int k=threadIdx.x;
+            const auto *t=pg16_cells[k];
+            const Vec u=scale(1./16,diff(b,a)),v=scale(1./16,diff(d,a));
+            const Vec h=scale(t[3] ? .5:1./3,plus(u,v));
+            const double r2=fmax(fmax(area/256,square(h)),fmax(square(diff(u,h)),square(diff(v,h))));
+            const double factor=(stokes3 && k<10 ? 1.35:1.4)*t[2];
+            const Vec c=plus(plus(plus(a,scale(t[0],u)),scale(t[1],v)),scale(t[2],h));
+            balls[local*nb+k+4]={c,factor*factor*r2};
+        }
+        return;
+    }
     if(active) mid+=size_t(local)*layout.node[4];
     base+=p*vr;
     for(int k=threadIdx.x;active && k<nb;k+=blockDim.x) {
@@ -166,11 +205,6 @@ __device__ inline int classify(Vec x,const Candidate& src,const Ball* balls,Layo
         if(k==layout.ball[l+1]) return l;
     }
     return 4;
-}
-
-__device__ inline Vec point(const double* xyz,size_t i) {
-    xyz+=3*i;
-    return {xyz[0],xyz[1],xyz[2]};
 }
 
 // A target group is only a spatial rejection aid. Membership never implies

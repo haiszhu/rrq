@@ -2,7 +2,8 @@
 program sto3d
   use iso_fortran_env, only: dp => real64, int64, output_unit
   use ieee_arithmetic, only: ieee_is_finite
-  use rrq16_mod, only: rrq16_reference, rrq16_workspace, rrq16_reference_r64, rrq16_apply_r64, rrq16_matrix_r64, &
+  use rrq_mod, only: rrq_tables, rrq_work, rrq_reference_r64, rrq_apply_r64, rrq_matrix_r64
+  use rrq16_mod, only: &
        RRQ16_STO3DDLP, RRQ16_STO3DSLP, RRQ16_STO3DSLPN, RRQ16_STO3DDLPN
   use patchgeom, only: pg_upsample_r64, pg_bounds_r64, pg_candidate_r64
   use lp_sto3d_mod, only: lp_sto3ddlp_direct_r64, lp_sto3dslp_direct_r64, &
@@ -14,8 +15,8 @@ program sto3d
     real(dp) :: vertex(3,3), edge(3,gl,3), tangent(3,gl,3)
   end type
   type(panel), allocatable :: src(:)
-  type(rrq16_reference) :: ref
-  type(rrq16_workspace) :: wa, wm
+  type(rrq_tables) :: ref
+  type(rrq_work) :: wa, wm
   character(32) :: op
   integer :: kernel, info, face, side, i, j, k, p, q, first, nrow
   integer(int64) :: m, start, finish, rate, shown, ta, tm
@@ -23,7 +24,7 @@ program sto3d
   integer, allocatable :: ids(:)
   logical :: inside(nt)
   logical, allocatable :: self(:)
-  real(dp) :: tx(3,nt), chart(3,3), timeinfo(10), tol, agreement, err(3)
+  real(dp) :: tx(3,nt), chart(3,3), tol, agreement, err(3)
   real(dp), allocatable :: txc(:,:), exact(:,:), pot(:,:), product(:,:), far(:,:), val(:,:), a(:,:)
   external :: dgemv
 
@@ -49,7 +50,7 @@ program sto3d
     error stop 'Expected sto3ddlp, sto3dslp, sto3dslpn or sto3ddlpn'
   end select
   print '(a,i0,a,i0,a)', trim(op)//'  VR16 GL16, ',np,' patches, ',nt,' targets'
-  call rrq16_reference_r64(ref,info)
+  call rrq_reference_r64(nv,ref,info)
   if (info/=0) error stop 'RRQ16 reference construction failed'
   allocate(src(np),exact(3,nt),pot(3,nt),product(3,nt),far(3,nt),val(3,nt),txc(3,nt))
   p=0
@@ -78,7 +79,6 @@ program sto3d
   pot=0
   product=0
   far=0
-  timeinfo=0
   ta=0
   tm=0
   call system_clock(shown,rate)
@@ -95,16 +95,16 @@ program sto3d
 
       ! Source and target positions are also the outward normals on the unit sphere.
       call system_clock(start)
-      call rrq16_apply_r64(kernel,m,txc(:,:m),self,s%x,s%x,s%sw,s%du,s%dv,3,3,ref,wa,timeinfo,info, &
-           sigma=s%sigma,pot=val(:,:m),tnx=txc(:,:m),r_vert=s%vertex,sxbd=s%edge,sxbd_deriv=s%tangent)
+      call rrq_apply_r64(kernel,(0._dp,0._dp),ref,m,txc(:,:m),self,nv,s%x,s%x,s%sw,s%du,s%dv, &
+           s%vertex,gl,s%edge,s%tangent,3,s%sigma,wa,3,val(:,:m),info,tnx=txc(:,:m))
       call system_clock(finish)
       if (info/=0) error stop 'RRQ16 apply failed'
       ta=ta+finish-start
       pot(:,ids)=pot(:,ids)+val(:,:m)
 
       call system_clock(start)
-      call rrq16_matrix_r64(kernel,m,txc(:,:m),self,s%x,s%x,s%sw,s%du,s%dv,3,3,ref,wm,timeinfo,info, &
-           A=a,tnx=txc(:,:m),r_vert=s%vertex,sxbd=s%edge,sxbd_deriv=s%tangent)
+      call rrq_matrix_r64(kernel,(0._dp,0._dp),ref,m,txc(:,:m),self,nv,s%x,s%x,s%sw,s%du,s%dv, &
+           s%vertex,gl,s%edge,s%tangent,3,wm,3,a,info,tnx=txc(:,:m))
       call system_clock(finish)
       if (info/=0) error stop 'RRQ16 matrix assembly failed'
       tm=tm+finish-start
@@ -154,7 +154,7 @@ contains
     a=v(:,2)-v(:,1)
     b=v(:,3)-v(:,1)
     do j=1,nv
-      y=v(:,1)+ref%uv(1,j)*a+ref%uv(2,j)*b
+      y=v(:,1)+ref%pg%uv(1,j)*a+ref%pg%uv(2,j)*b
       r=norm2(y)
       s%x(:,j)=y/r
       s%du(:,j)=(a-s%x(:,j)*dot_product(s%x(:,j),a))/r
@@ -166,7 +166,7 @@ contains
       prev=mod(e+1,3)+1
       dy=(v(:,e)-v(:,prev))/2
       do j=1,gl
-        y=v(:,prev)+(1+ref%tgl(j))*dy
+        y=v(:,prev)+(1+ref%linepot%tgl(j))*dy
         r=norm2(y)
         s%edge(:,j,e)=y/r
         s%tangent(:,j,e)=(dy-s%edge(:,j,e)*dot_product(s%edge(:,j,e),dy))/r
@@ -180,9 +180,9 @@ contains
     integer, parameter :: n1=171
     real(dp) :: x(3,n1), normal(3,n1), w(n1), c(3,1), rad(1), center(3), r2, d(3)
     integer :: j, status
-    call pg_upsample_r64(s%x,s%du,s%dv,ref%mid_p(:n1,:),ref%mid_w(:n1),x,normal,w,status)
+    call pg_upsample_r64(s%x,s%du,s%dv,ref%r16%mid_p(:n1,:),ref%r16%mid_w(:n1),x,normal,w,status)
     if (status/=0) error stop 'L1 geometry failed'
-    call pg_bounds_r64(x,w,[0,n1],[int(ref%types(1))],c,rad,status)
+    call pg_bounds_r64(x,w,[0,n1],[int(ref%r16%types(1))],c,rad,status)
     if (status/=0) error stop 'L1 bounds failed'
     call pg_candidate_r64(s%x,w,center,r2,status,c(:,1),rad(1))
     if (status/=0) error stop 'Candidate sphere failed'

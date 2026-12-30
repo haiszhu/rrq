@@ -21,15 +21,8 @@ DEVICE := $(if $(filter 1,$(CPU_ONLY)),cpu,$(GPU))
 MESH_LIB := $(OUT)/$(DEVICE)/librrq.a
 GATEWAY_FLAGS := -std=gnu17 -Wno-deprecated-non-prototype -O2 -fPIC -DMATLAB_MEX_FILE -DMWF77_UNDERSCORE1 -I"$(MATLAB)/extern/include"
 
-BRIDGES := $(addprefix $(MATLAB_DIR)/,rrq rrq_mod patchgeom layerpot) \
-    $(ROOT)/external/QuatApproximation/matlab/quatapprox \
-    $(addprefix $(ROOT)/external/LineQuaaadrature/matlab/,line3_weights asvestas_solid_angle)
-INTERFACES := $(addsuffix .mw,$(BRIDGES))
-WRAPPERS := $(addsuffix _mex.f90,$(BRIDGES))
-
-.PHONY: mex steps rrq_mex rrq16_mex rrq8_mex
-mex: rrq_mex rrq16_mex rrq8_mex
-steps: rrq_mex
+.PHONY: mex steps rrq_mex
+mex steps: rrq_mex
 
 # A single gateway keeps the plan, reference tables and Metal classes in one loaded image.
 rrq_mex: $(WRAPPERS) $(INTERFACES) $(MESH_LIB)
@@ -42,14 +35,3 @@ rrq_mex: $(WRAPPERS) $(INTERFACES) $(MESH_LIB)
 	@$(MEX_LINK) $(MESH)/gateway.o $(addprefix $(MESH)/,$(notdir $(WRAPPERS:.f90=.o))) $(MESH_LIB) \
 	    $(if $(filter $(GPU),$(DEVICE)),$(GPU_LIBS)) $(MEX_LIBS) -lgomp -o "$(MESH)/rrq_mex.$(MEX_EXT)"
 	@mv "$(MESH)/rrq_mex.$(MEX_EXT)" "$(MATLAB_DIR)/"
-
-rrq16_mex rrq8_mex: %_mex: %_mex.f90 %.mw $(CORE_LIB) $(OBJ)
-	@echo "Building $@ for $(MATLAB)"
-	@"$(MWRAP)" -c99complex -mex $@ -mb $*.mw
-	@"$(MWRAP)" -c99complex -mex $@ -c "$(OUT)/$@.c" $*.mw
-	@$(CC) $(GATEWAY_FLAGS) \
-	    -c "$(OUT)/$@.c" -o "$(OUT)/$@_gateway.o"
-	@$(FC) $(FFLAGS) -J$(OUT) -I$(OUT) -I$(REF_DIR) -c "$<" -o "$(OUT)/$@.o"
-	@$(MEX_LINK) "$(OUT)/$@_gateway.o" "$(OUT)/$@.o" $(CORE_LIB) $(REF_LIB) $(OBJ) \
-	    $(MEX_LIBS) -o "$(OUT)/$@.$(MEX_EXT)"
-	@mv "$(OUT)/$@.$(MEX_EXT)" "$(MATLAB_DIR)/"

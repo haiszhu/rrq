@@ -1,4 +1,4 @@
-module rrq_mex_state
+module rrq_wrap_state
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_loc, c_f_pointer, c_null_ptr
   use rrq, only: rrq_plan
@@ -10,7 +10,7 @@ end module
 
 subroutine rrq_create(nl,kernel,coef,zk,npatches,nv,ne,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,nt,nn,tx,tnx,patch, &
     nd,device,bits,nm,plan,ball,npair,info,message)
-  use rrq_mex_state
+  use rrq_wrap_state
   use rrq, only: create=>rrq_create, destroy=>rrq_destroy, rrq_patches, rrq_targets, rrq_layer
   implicit none
   integer, intent(in) :: nl,kernel(nl),npatches,nv,ne,nt,nn,patch(nt),nd,device(nd),bits,nm
@@ -41,9 +41,9 @@ subroutine rrq_create(nl,kernel,coef,zk,npatches,nv,ne,sx,snx,sw,rts,rps,r_vert,
   used(p)=.true.; plan=transfer(c_loc(plans(p)),plan); npair=plans(p)%npair; ball=plans(p)%ball
 end subroutine
 
-subroutine rrq_apply_mesh_r64_mex(ikernel,zk,ref,nt,tx,self_patch,npatches,local_start,npair,local_targets,plan,flow, &
+subroutine rrq_apply_mesh_r64_wrap(ikernel,zk,ref,nt,tx,self_patch,npatches,local_start,npair,local_targets,plan,flow, &
     nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma,nout,pot,info,tnx)
-  use rrq_mex_state
+  use rrq_wrap_state
   use rrq, only: rrq_apply_mesh_r64
   use rrq_device, only: rrq_gpu_tables
   implicit none
@@ -68,9 +68,9 @@ subroutine rrq_apply_mesh_r64_mex(ikernel,zk,ref,nt,tx,self_patch,npatches,local
       nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma,nout,pot,info,tnx)
 end subroutine
 
-subroutine rrq_matrix_mesh_r64_mex(ikernel,zk,ref,nt,tx,self_patch,npatches,local_start,npair,local_targets,plan,flow, &
+subroutine rrq_matrix_mesh_r64_wrap(ikernel,zk,ref,nt,tx,self_patch,npatches,local_start,npair,local_targets,plan,flow, &
     nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,nout,A,info,tnx)
-  use rrq_mex_state
+  use rrq_wrap_state
   use rrq, only: rrq_matrix_mesh_r64
   implicit none
   integer(int64), intent(in) :: ref,plan
@@ -91,7 +91,7 @@ subroutine rrq_matrix_mesh_r64_mex(ikernel,zk,ref,nt,tx,self_patch,npatches,loca
 end subroutine
 
 subroutine rrq_store_matrix_r64(plan,info)
-  use rrq_mex_state
+  use rrq_wrap_state
   use rrq, only: store=>rrq_store_matrix_r64
   implicit none
   integer(int64), intent(in) :: plan
@@ -101,7 +101,7 @@ subroutine rrq_store_matrix_r64(plan,info)
 end subroutine
 
 subroutine rrq_destroy(plan)
-  use rrq_mex_state
+  use rrq_wrap_state
   use rrq, only: destroy=>rrq_destroy
   implicit none
   integer(int64), intent(in) :: plan

@@ -54,8 +54,9 @@ kernel void close_rows(device const Patch *patches [[buffer(0)]], device const p
 
 #if SEPARATE
 // Step 8, a thread a target near a patch: from the patch's frame to the original axes, added to out. values(K,m) are the results
-// of a Laplace or Stokes density. For Helmholtz values(36,K,m) are those of the modes, back what density8 left.
-kernel void close8(device const Patch *patches [[buffer(0)]], device const int2 *pairs [[buffer(3)]],
+// of a Laplace or Stokes density. For Helmholtz values(36,K,m) are those of the modes, at order 4 values(10,K,m) of the nodes, and
+// back what step 4 left.
+kernel void NAME(close, ORDER)(device const Patch *patches [[buffer(0)]], device const int2 *pairs [[buffer(3)]],
                    device const int *group [[buffer(4)]], constant Tables &tables [[buffer(5)]],
                    device const float *values [[buffer(6)]], device const float *back [[buffer(7)]],
                    device float *out [[buffer(8)]], uint id [[thread_position_in_grid]])
@@ -66,11 +67,15 @@ kernel void close8(device const Patch *patches [[buffer(0)]], device const int2 
     float u[OUT];
 #if EQUATION == 1
     enum { STEP = LAYER == DLPN ? 8 : 2 };
-    float4 mode[K][NV / 4];
     float row[K * NV];
+#if ORDER == 8
+    float4 mode[K][NV / 4];
     for (int k = 0; k < K; ++k)
         for (int j = 0; j < NV / 4; ++j) mode[k][j] = load4(values + ulong(K * NV) * id + NV * k + 4 * j);
     close_matrix(p, tables, mode, (thread float *)row);
+#else
+    for (int j = 0; j < K * NV; ++j) row[j] = values[ulong(K * NV) * id + j];
+#endif
     device const float *smooth = back + ulong(OUT + STEP * NV) * id, *b = smooth + OUT;
     Sum sum = {0, 0};
     float last[OUT];

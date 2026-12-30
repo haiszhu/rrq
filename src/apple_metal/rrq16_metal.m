@@ -577,8 +577,7 @@ static int create_close(RRQ16MetalPlan *p, const rrq16_geometry *g)
     if (!g->sx || !g->snx || !g->sw || !g->vertices || !g->sxbd || !g->dsxbd || !g->wparam || !g->interp || !g->gl ||
         !g->wgl || !g->leg)
         return fail("missing close geometry");
-    // Given n samples an edge, make the 4n, 8n and 16n as rrq16_apply_r64
-    // does: keep the n, and interpolate positions less the first VR node.
+    // Keep the n input samples on each edge and interpolate the 4n, 8n and 16n rules.
     rrq16_geometry refined = *g;
     if (g->edge_nodes == g->order) {
         NSMutableData *all = [NSMutableData dataWithLength:18 * q * P * sizeof(double)];

@@ -1,7 +1,12 @@
 /* Order 4 with NEON, FP64. orders/vr4.f90 describes the arguments. */
-#include <arm_neon.h>
-#include <math.h>
-#include <stdint.h>
+#include "../orders/vr4_autogen.h"
+#include "classify.h"
+
+int pg4_classify_r64(const double *uv, int ikernel, int m, const double *edge_mid, const double *sx, const double *tx, const double *v,
+                     int32_t *group)
+{
+    return classify(4, LIMIT[ikernel - 1], 0, ON_SURFACE, UNEVEN, uv, m, edge_mid, sx, tx, v, group);
+}
 
 enum { NORMALS, CHARGES, DIPOLES, MONOPOLES, NODES };
 /* The VR4 nodes by even and odd parts, and the bubbles of the degree-4 positions. */
@@ -213,7 +218,7 @@ void quad_off(const double *S, double reach, double tilt, const quad_r64 *q, con
     }
 }
 
-enum { NLEVEL = 6, NGROUP = NLEVEL + 2, GROUP1 = -3 };
+enum { NLEVEL = 6, NGROUP = NLEVEL + 2 };
 /* The tests of a target off the surface: none, by height, or by height and normal. */
 enum { ANY, HEIGHT, TILT };
 
@@ -222,8 +227,6 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
            const double *points, const double *rho, const double *rho_off, const double *surface, double reach, double tilt,
            int32_t *group, int64_t *counts, int64_t *ids)
 {
-    /* Without counts, group(m) has each target's group, and ids is scratch. */
-    const int lists = counts != 0;
     /* Edges 12, 23, 31, then the medians from 1, 2 and 3. */
     static const int8_t from[6] = {0, 1, 2, 0, 1, 2}, to[6] = {1, 2, 0, 5, 3, 4};
     double on[NLEVEL], off_t[NLEVEL], c[6], p[6][3], ratio[6];
@@ -254,8 +257,7 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
     static const int32_t yes = 1;
     const int32x4_t bit = {0, 1, 2, 3};
     int64_t at[NGROUP] = {0}, left = m;
-    int32_t *list = lists ? group + NGROUP*stride : (int32_t *)ids;
-    const int32x4_t level1 = vdupq_n_s32(GROUP1);
+    int32_t *list = group + NGROUP*stride;
     if (test == ANY) {
         /* |y - p| + |y - q| is at least twice the distance from the chord's
          * midpoint, so every ratio passes level 1 beyond this sphere. */
@@ -280,8 +282,7 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
             const uint32x4_t out = vbicq_u32(vuzp1q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b)), vtstq_u32(sf, sf));
             const uint32_t of = vaddvq_u32(vandq_u32(out, one));
             const uint8x16_t id = vreinterpretq_u8_s32(vaddq_s32(vdupq_n_s32((int32_t)i), lane));
-            if (lists) vst1q_u8((uint8_t *)(group + at[0]), vqtbl1q_u8(id, vld1q_u8(pack[of])));
-            else vst1q_s32(group + i, level1);
+            vst1q_u8((uint8_t *)(group + at[0]), vqtbl1q_u8(id, vld1q_u8(pack[of])));
             vst1q_u8((uint8_t *)(list + left), vqtbl1q_u8(id, vld1q_u8(pack[15 - of])));
             at[0] += members[of];
             left += 4 - members[of];
@@ -365,17 +366,6 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
             g = vsubq_u32(g, vuzp1q_u32(vreinterpretq_u32_u64(in[0]), vreinterpretq_u32_u64(in[1])));
         }
         g = vbslq_u32(sf, vdupq_n_u32(NLEVEL + 1), g);
-        if (!lists) {
-            int32_t l[4], k4[4];
-            const int32x4_t to = vaddq_s32(vreinterpretq_s32_u32(g), level1);
-            if (test != ANY && n == 4) {
-                vst1q_s32(group + i, to);
-                continue;
-            }
-            vst1q_s32(l, id); vst1q_s32(k4, to);
-            for (int k = 0; k < n; ++k) group[l[k] - 1] = k4[k];
-            continue;
-        }
         uint32_t of = vaddvq_u32(vshlq_u32(vdupq_n_u32(1), vaddq_s32(vreinterpretq_s32_u32(vshlq_n_u32(g, 2)), bit)));
         if (n < 4) of &= 0x11111111u*((1u << n) - 1);
 #pragma clang loop unroll(full)
@@ -384,7 +374,6 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
             at[l] += members[of & 15];
         }
     }
-    if (!lists) return;
     for (int l = 0; l < NGROUP; ++l) {
         for (int64_t k = 0; k < at[l]; ++k) ids[k] = group[l*stride + k];
         ids += counts[l] = at[l];
@@ -402,8 +391,7 @@ void route(const int test, int64_t m, const double *tx, const double *tnx, const
  * and 23, all from the source point x0.
  * A target takes the first level l = 1..6 with t > (r + 1/r)/2 for
  * r = rho(l), nonincreasing, 7 when there is none and 8 when self. counts(8)
- * and ids(m), one-based; group(m+3,9) is scratch and m < 2^31. Without counts,
- * group(m) has the level less 4 of each target, and ids(m+3) is scratch.
+ * and ids(m), one-based; group(m+3,9) is scratch and m < 2^31.
  * Given surface, r = rho_off(l) for a target off the source's surface, that
  * is |s| > w, with d = x - x0, a = surface(:,1).d, b = surface(:,2).d and
  * s = surface(:,3).d - a (S1 a + S2 b) - S3 b^2, S = surface(:,4): the

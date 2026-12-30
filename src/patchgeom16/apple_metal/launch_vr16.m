@@ -1,27 +1,21 @@
 // The launch of steps 1 and 2 at order 16. The kernels are in vr16.metal.
 #import "launch.h"
 #include "pack.h"
+#include "../include/patchgeom16_cells.h"
 #include <string.h>
 
 extern const char pg16_metal_source[];
 
 struct rule {
-    int nodes[4], groups[4], first, last;
+    int nodes[4], groups[4], first, last, ikernel;
 };
 static struct rule rule_of(const rrq16_metal_tables *t, int ikernel)
 {
-    // All four levels, but two for the Helmholtz and the Stokes DLPn, as main's Metal plan takes them. CUDA has four for the first.
-    const int last = ikernel == 9 || ikernel == 13 ? 2 : 4;
-    struct rule r = {.first = 3 - last, .last = last};
+    const int last = ikernel == 1 || ikernel == 9 || ikernel == 13 ? 2 : 4;
+    struct rule r = {.first = 3 - last, .last = last, .ikernel = ikernel};
     memcpy(r.nodes, t->nodes, sizeof r.nodes);
     memcpy(r.groups, t->groups, sizeof r.groups);
     return r;
-}
-static id<MTLBuffer> copied(const void *from, size_t bytes)
-{
-    id<MTLBuffer> to = pg_gpu_new(bytes/4);
-    if (to) memcpy(to.contents, from, bytes);
-    return to;
 }
 static id<MTLBuffer> pairs(const double *from, size_t count)
 {
@@ -36,23 +30,24 @@ int pg16_gpu_interpolate_r64(const rrq16_metal_tables *t, int patches, const voi
 {
     if (!t) return -3;
     @autoreleasepool {
-        const struct rule rule = rule_of(t, 0);
         const size_t R = t->nodes[0] + t->nodes[1] + t->nodes[2] + t->nodes[3], P = patches;
         NSMutableDictionary<NSString *, id<MTLBuffer>> *a = pg_gpu_parts(patch), *b = pg_gpu_parts(x);
+        id<MTLBuffer> rows = a[@"mid rows"];
+        if (!rows) return -7;
+        const size_t total = ((int *)rows.contents)[4*P];
         id<MTLComputeCommandEncoder> pass = pg_gpu_start(pg16_metal_source, @"upsample16", 0);
         if (!pass) return -4;
         b[@"p"] = pairs(t->interp, NV16*R);
-        b[@"x"] = pg_gpu_new(6.*R*P);
-        b[@"n"] = pg_gpu_new(6.*R*P);
-        b[@"w"] = pg_gpu_new(2.*R*P);
+        b[@"x"] = pg_gpu_new(6.*total);
+        b[@"n"] = pg_gpu_new(6.*total);
+        b[@"w"] = pg_gpu_new(2.*total);
         b[@"sigma"] = ARRAY(sigma);
         BIND(pass, ARRAY(patch), a[@"du"], a[@"dv"], b[@"p"], pairs(t->weights, R), b[@"x"], b[@"n"], b[@"w"]);
-        [pass setBytes:&rule length:sizeof rule atIndex:8];
+        [pass setBytes:t->nodes length:sizeof t->nodes atIndex:8];
+        [pass setBuffer:rows offset:0 atIndex:9];
         [pass setThreadgroupMemoryLength:8*9*NV16 atIndex:0];
         [pass dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         pg_gpu_end(pass);
-        a[@"mid x"] = b[@"x"];
-        a[@"mid w"] = b[@"w"];
         [pg_gpu_parts(nx) addEntriesFromDictionary:a];
         return b[@"x"] && b[@"n"] && b[@"w"] ? 0 : -7;
     }
@@ -67,19 +62,24 @@ int pg16_gpu_route_r64(int ikernel, const rrq16_metal_tables *t, const void *sta
     if (!t) return -3;
     @autoreleasepool {
         const struct rule rule = rule_of(t, ikernel);
-        const size_t B = t->groups[0] + t->groups[1] + t->groups[2] + t->groups[3], P = ARRAY(patch).length/(24*NV16);
+        const size_t P = ARRAY(patch).length/(24*NV16);
         NSMutableDictionary<NSString *, id<MTLBuffer>> *a = pg_gpu_parts(patch), *b = pg_gpu_parts(group);
         id<MTLComputeCommandEncoder> pass = pg_gpu_start(pg16_metal_source, @"route16", 0);
         id<MTLBuffer> found = pg_gpu_new(5*P), at = pg_gpu_new(5*P);
         if (!pass || !found || !at) return -4;
         memset(found.contents, 0, 20*P);
-        BIND(pass, a[@"mid x"], a[@"mid w"], copied(t->offsets, 4*(B + 1)), copied(t->types, 4*B), ARRAY(start), ARRAY(tx),
-             ARRAY(hself), ARRAY(group), found);
-        [pass setBytes:&rule length:sizeof rule atIndex:9];
+        if (!a[@"vertices"]) return -7;
+        BIND(pass, a[@"vertices"], ARRAY(start), ARRAY(tx), ARRAY(hself), ARRAY(group), found);
+        [pass setBytes:&rule length:sizeof rule atIndex:6];
+        [pass setBytes:pg16_cells length:sizeof pg16_cells atIndex:7];
         [pass dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         pg_gpu_end(pass);
         if (pg_gpu_wait()) return -7;
         b[@"mid counts"] = pg_gpu_new(4*P);
+        // Match the occupied rows of lp16_metal_mid_create, in patch and level order.
+        a[@"mid rows"] = pg_gpu_new(4*P + 1);
+        int *rows = a[@"mid rows"].contents, total = 0;
+        if (!rows || P > (size_t)INT_MAX/(rule.nodes[0] + rule.nodes[1] + rule.nodes[2] + rule.nodes[3])) return -7;
         b[@"near counts"] = pg_gpu_new(P);
         b[@"offsets"] = pg_gpu_new(P + 1);
         const int *count = found.contents;
@@ -89,11 +89,14 @@ int pg16_gpu_route_r64(int ikernel, const rrq16_metal_tables *t, const void *sta
             for (int l = 0; l < 4; ++l) {
                 first[5*p + l] = m;
                 m += mid[4*p + l] = count[5*p + l];
+                rows[4*p + l] = mid[4*p + l] ? total : -1;
+                if (mid[4*p + l]) total += rule.nodes[l];
             }
             first[5*p + 4] = offsets[p] = n;
             n += near[p] = count[5*p + 4];
         }
         offsets[P] = n;
+        rows[4*P] = total;
         b[@"mid"] = pg_gpu_new(m);
         b[@"mid tx"] = pg_gpu_new(6.*m);
         b[@"near"] = pg_gpu_new(n);

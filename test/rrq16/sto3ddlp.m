@@ -10,8 +10,11 @@ assert(strcmp(mode,'apply') || strcmp(mode,'matrix'),'Expected apply or matrix.'
 ikernel = 10;
 npatch = 12*ngrid^2;
 ntarget = 136*npatch;
-[uv,weight,tgl,info] = rrq16_reference_r64();
-assert(info == 0,'RRQ16 reference failed.');
+ref = rrq_reference_r64_mex(136);
+uv = ref.uv;
+weight = ref.w;
+beta = (1:15)./sqrt(4*(1:15).^2-1);
+tgl = eig(diag(beta,1)+diag(beta,-1));
 
 chart = zeros(3,3,npatch);
 sx = zeros(3,136,npatch);
@@ -52,16 +55,18 @@ tx = reshape(sx,3,ntarget);
 sigma = reshape(sigma,3,136,npatch);
 
 pot = zeros(3,ntarget);
-local = cell(npatch,1);
+patches = struct('sx',sx,'snx',snx,'sw',sw,'rts',rts,'rps',rps,'r_vert',r_vert,'sxbd',sxbd,'sxbd_deriv',sxbd_deriv);
+targets = struct('tx',tx,'patch',repelem(1:npatch,136));
+[plan,ball] = rrq_create(ikernel,1,0,patches,targets,'cpu:1');
+rrq_destroy(plan);
+local = cell(1,npatch);
 seconds = 0;
 product = 0;
 shown = tic;
 for patch = 1:npatch
-  [c,r2,info] = rrq16_candidate_r64(sx(:,:,patch),rts(:,:,patch),rps(:,:,patch));
-  assert(info == 0,'Invalid bounds on patch %d.',patch);
   lo = 136*(patch-1)+1;
   hi = 136*patch;
-  inside = sum((tx-c).^2,1) < r2;
+  inside = sum((tx-ball(1:3,patch)).^2,1) < ball(4,patch);
   inside(lo:hi) = true;
   ids = find(inside);
   local{patch} = ids;
@@ -71,12 +76,12 @@ for patch = 1:npatch
 
   tick = tic;
   if strcmp(mode,'apply')
-    [ud,info] = rrq16_apply_r64(ikernel,txc,self,sx(:,:,patch),snx(:,:,patch),sw(:,patch), ...
-        rts(:,:,patch),rps(:,:,patch),density,r_vert(:,:,patch),sxbd(:,:,:,patch),sxbd_deriv(:,:,:,patch));
+    [ud,info] = rrq_apply_r64(ikernel,0,ref,numel(ids),txc,self,136,sx(:,:,patch),snx(:,:,patch),sw(:,patch), ...
+        rts(:,:,patch),rps(:,:,patch),r_vert(:,:,patch),16,sxbd(:,:,:,patch),sxbd_deriv(:,:,:,patch),3,density,3);
     seconds = seconds+toc(tick);
   else
-    [A,info] = rrq16_matrix_r64(ikernel,txc,self,sx(:,:,patch),snx(:,:,patch),sw(:,patch), ...
-        rts(:,:,patch),rps(:,:,patch),r_vert(:,:,patch),sxbd(:,:,:,patch),sxbd_deriv(:,:,:,patch));
+    [A,info] = rrq_matrix_r64(ikernel,0,ref,numel(ids),txc,self,136,sx(:,:,patch),snx(:,:,patch),sw(:,patch), ...
+        rts(:,:,patch),rps(:,:,patch),r_vert(:,:,patch),16,sxbd(:,:,:,patch),sxbd_deriv(:,:,:,patch),3,3);
     seconds = seconds+toc(tick);
     tick = tic;
     ud = reshape(A*density(:),3,[]);

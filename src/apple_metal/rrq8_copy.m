@@ -1,4 +1,4 @@
-// Order 8 on Metal: the host rounds each patch in its own frame, and copies a group's inputs to the GPU and the result back.
+// Orders 8 and 4 on Metal: the host rounds each patch in its own frame, and copies a group's inputs to the GPU and the result back.
 #import <Metal/Metal.h>
 #import "rrq8_metal.h"
 #include <math.h>
@@ -22,18 +22,17 @@ bool rrq8_metal_finite(const double *x, size_t n)
     return zero == 0;
 }
 
-// A patch in its frame: the axis e1 from the vertices' mean to the first
-// vertex, e3 their plane's normal, the origin below the patch's lowest node and
-// the unit of length sqrt(2 area)/1.25. False if it is degenerate or not finite.
-bool rrq8_metal_pack(const rrq8_metal_sources *a, const rrq8_metal_tables *t, int q, struct patch *p, bool *bent)
+// The frame of a patch with nv nodes: the axis e1 from the vertices' mean to the first
+// vertex, e3 their plane's normal, the origin c below the patch's lowest node and
+// the unit of length 1/alpha = sqrt(2 area)/1.25. It is what a patch of either order starts with on the GPU, 26 floats:
+// m, m_lo, c, c_lo, alpha and orientation. False if the patch is degenerate or not finite.
+static bool pack_frame(int nv, const double *sx, const double *snx, const double *sw, const double *vertex, struct patch_frame *out,
+                       double c[3], double e[3][3], double mean[3], double *area, double *alpha)
 {
-    const double *sx = a->sx + 3*NV*(size_t)q, *snx = a->snx + 3*NV*(size_t)q, *sw = a->sw + NV*(size_t)q;
-    const double *vertex = a->vertices + 9*(size_t)q;
-    if (!rrq8_metal_finite(sx, 3*NV) || !rrq8_metal_finite(snx, 3*NV) || !rrq8_metal_finite(sw, NV) || !rrq8_metal_finite(vertex, 9) ||
-        !rrq8_metal_finite(a->sxbd + 3*NE*(size_t)q, 3*NE) || !rrq8_metal_finite(a->dsxbd + 3*NE*(size_t)q, 3*NE) ||
-        (a->ball && !rrq8_metal_finite(a->ball + 4*(size_t)q, 4)))
+    if (!rrq8_metal_finite(sx, 3*nv) || !rrq8_metal_finite(snx, 3*nv) || !rrq8_metal_finite(sw, nv) || !rrq8_metal_finite(vertex, 9))
         return false;
-    double c[3], u[3], v[3], e[3][3], area = 0, normal[3] = {0}, mean[3] = {0}, lowest = 0;
+    double u[3], v[3], normal[3] = {0}, lowest = 0;
+    *area = mean[0] = mean[1] = mean[2] = 0;
     for (int k = 0; k < 3; ++k) {
         c[k] = (vertex[k] + vertex[3 + k] + vertex[6 + k])/3;
         u[k] = vertex[3 + k] - vertex[k];
@@ -44,24 +43,39 @@ bool rrq8_metal_pack(const rrq8_metal_sources *a, const rrq8_metal_tables *t, in
     const double plane = sqrt(dot(e[2], e[2])), first = sqrt(dot(e[0], e[0]));
     for (int k = 0; k < 3; ++k) { e[2][k] /= plane; e[0][k] /= first; }
     cross(e[2], e[0], e[1]);
-    for (int j = 0; j < NV; ++j) {
-        area += sw[j];
+    for (int j = 0; j < nv; ++j) {
+        *area += sw[j];
         double h = 0;
         for (int k = 0; k < 3; ++k) {
             normal[k] += snx[3*j + k];
-            mean[k] += sx[3*j + k]/NV;
+            mean[k] += sx[3*j + k]/nv;
             h += e[2][k]*(sx[3*j + k] - c[k]);
         }
         if (h < lowest) lowest = h;
     }
-    if (!(plane > 0) || !(area > 0)) return false;
-    const double alpha = 1.25/sqrt(2*area);
+    if (!(plane > 0) || !(*area > 0)) return false;
+    *alpha = 1.25/sqrt(2 * *area);
     for (int k = 0; k < 3; ++k) c[k] += 1.25*lowest*e[2][k];
-    p->alpha = (float)alpha;
-    p->orientation = dot(e[2], normal) < 0 ? -1 : 1;
     for (int k = 0; k < 3; ++k) {
-        split(c[k], &p->c[k], &p->c_lo[k]);
-        for (int i = 0; i < 3; ++i) split(alpha*e[i][k], &p->m[i][k], &p->m_lo[i][k]);
+        split(c[k], &out->c[k], &out->c_lo[k]);
+        for (int i = 0; i < 3; ++i) split(*alpha*e[i][k], &out->m[i][k], &out->m_lo[i][k]);
+    }
+    out->alpha = (float)*alpha;
+    out->orientation = dot(e[2], normal) < 0 ? -1 : 1;
+    return true;
+}
+
+// A patch of order 8. False if it is degenerate or not finite.
+bool rrq8_metal_pack(const rrq8_metal_sources *a, const rrq8_metal_tables *t, int q, struct patch *p, bool *bent)
+{
+    const double *sx = a->sx + 3*NV*(size_t)q, *snx = a->snx + 3*NV*(size_t)q, *sw = a->sw + NV*(size_t)q;
+    const double *vertex = a->vertices + 9*(size_t)q;
+    double c[3], e[3][3], area, mean[3], alpha;
+    if (!pack_frame(NV, sx, snx, sw, vertex, &p->frame, c, e, mean, &area, &alpha) ||
+        !rrq8_metal_finite(a->sxbd + 3*NE*(size_t)q, 3*NE) || !rrq8_metal_finite(a->dsxbd + 3*NE*(size_t)q, 3*NE) ||
+        (a->ball && !rrq8_metal_finite(a->ball + 4*(size_t)q, 4)))
+        return false;
+    for (int k = 0; k < 3; ++k) {
         split(a->ball ? a->ball[4*(size_t)q + k] : mean[k], &p->ball[k], &p->ball_lo[k]);
     }
     split(a->ball ? a->ball[4*(size_t)q + 3] : 2.5*2.5*area, &p->ball_r2, &p->ball_r2_lo);
@@ -153,6 +167,50 @@ bool rrq8_metal_pack(const rrq8_metal_sources *a, const rrq8_metal_tables *t, in
     return isfinite(p->bend[3]) && isfinite(p->ball_r2);
 }
 
+// A patch of order 4: the caller's arrays in the patch's frame, and the edges as rrq_edge_r64 has them, with their eight nodes
+// for the weights and the powers of t through those. A target is close to these, so they are made in FP64.
+static bool pack4(const rrq8_metal_sources *a, const rrq8_metal_tables *t, size_t q, struct patch4 *p)
+{
+    const double *nodes[4] = {a->sx + 3*NV4*q, a->rts + 3*NV4*q, a->rps + 3*NV4*q, a->snx + 3*NV4*q};
+    const double *edges[2] = {a->sxbd + 3*NE4*q, a->dsxbd + 3*NE4*q};
+    double c[3], e[3][3], area, mean[3], alpha;
+    if (!pack_frame(NV4, nodes[0], nodes[3], a->sw + NV4*q, a->vertices + 9*q, &p->frame, c, e, mean, &area, &alpha) ||
+        !rrq8_metal_finite(nodes[1], 3*NV4) || !rrq8_metal_finite(nodes[2], 3*NV4) || !rrq8_metal_finite(edges[0], 3*NE4) ||
+        !rrq8_metal_finite(edges[1], 3*NE4)) return false;
+    // alpha R (y - c), or without c
+    static const double zero[3];
+#define LOCAL(i, y, c) (alpha*(e[i][0]*((y)[0] - (c)[0]) + e[i][1]*((y)[1] - (c)[1]) + e[i][2]*((y)[2] - (c)[2])))
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < NV4; ++j) {
+            p->x[j][i] = (float)LOCAL(i, nodes[0] + 3*j, c);
+            p->rts[j][i] = (float)LOCAL(i, nodes[1] + 3*j, zero);
+            p->rps[j][i] = (float)LOCAL(i, nodes[2] + 3*j, zero);
+            p->n[j][i] = (float)(LOCAL(i, nodes[3] + 3*j, zero)/alpha);
+        }
+        for (int k = 0; k < 3; ++k) {
+            double y[8] = {0}, legendre[8] = {0}, s[8];
+            split(LOCAL(i, a->vertices + 9*q + 3*k, c), &p->corner[k][i], &p->corner_lo[k][i]);
+            for (int j = 0; j < 4; ++j) {
+                const double v = LOCAL(i, edges[0] + 3*(4*k + j), c), slope = LOCAL(i, edges[1] + 3*(4*k + j), zero);
+                p->four[4*k + j][i] = (float)v;
+                p->slope[4*k + j][i] = (float)slope;
+                for (int n = 0; n < 8; ++n) y[n] += t->hermite8[n + 8*j]*v + t->hermite8[n + 8*(4 + j)]*slope;
+            }
+            for (int n = 0; n < 8; ++n) for (int j = 0; j < 8; ++j) legendre[n] += t->leg[n + 8*j]*y[j];
+            pg8_metal_powers(legendre, s);
+            for (int n = 0; n < 8; ++n) {
+                double slope = 0;
+                for (int m = 7; m > 0; --m) slope = slope*t->gl[n] + m*s[m];
+                split(s[n], &p->edge[k][n][i], &p->edge_lo[k][n][i]);
+                split(y[n], &p->y[8*k + n][i], &p->y_lo[8*k + n][i]);
+                p->dy[8*k + n][i] = (float)slope;
+            }
+        }
+    }
+#undef LOCAL
+    return true;
+}
+
 // ---- Copy in and copy out, for the steps one by one. ----
 
 int rrq16_metal_copy_out_r64(const void *u, int64_t m, const int *ids, int nout, int nt, double *pot);
@@ -161,8 +219,8 @@ int rrq8_metal_copy_in_r32(const rrq8_metal_sources *a, const rrq8_metal_tables 
                            const double *tx, const double *tnx, const int *self, const int *hself, int nin,
                            const double *sigma, int64_t address[7])
 {
-    const size_t P = a->patches, M = m;
-    const double bytes[7] = {8.*M, 24.*M, 12.*M, 4.*M, 4.*M, (double)sizeof(struct patch)*P, 4.*nin*NV*P};
+    const size_t P = a->patches, M = m, nv = a->rts ? NV4 : NV, size = a->rts ? sizeof(struct patch4) : sizeof(struct patch);
+    const double bytes[7] = {8.*M, 24.*M, 12.*M, 4.*M, 4.*M, (double)size*P, 4.*nin*nv*P};
     // Reading contents keeps an array until the pool ends, and Fortran and MEX callers have no pool.
     @autoreleasepool {
         void *at[7];
@@ -172,8 +230,9 @@ int rrq8_metal_copy_in_r32(const rrq8_metal_sources *a, const rrq8_metal_tables 
             at[i] = ARRAY(address[i]).contents;
         }
         for (size_t q = 0; q < P; ++q) {
-            bool bent;
-            if (!rrq8_metal_pack(a, t, (int)q, (struct patch *)at[5] + q, &bent) || bent) {
+            bool bent = false;
+            if (!(a->rts ? pack4(a, t, q, (struct patch4 *)at[5] + q) : rrq8_metal_pack(a, t, (int)q, (struct patch *)at[5] + q, &bent)) ||
+                bent) {
                 pg_gpu_free();
                 return bent ? -100 : -1;
             }
@@ -188,7 +247,7 @@ int rrq8_metal_copy_in_r32(const rrq8_metal_sources *a, const rrq8_metal_tables 
         }
         memcpy(at[3], self, 4*M);
         memcpy(at[4], hself, 4*M);
-        for (size_t i = 0; i < (size_t)nin*NV*P; ++i) ((float *)at[6])[i] = (float)sigma[i];
+        for (size_t i = 0; i < nin*nv*P; ++i) ((float *)at[6])[i] = (float)sigma[i];
         return 0;
     }
 }

@@ -33,7 +33,7 @@ static inline void interpolate_rows(int64_t m,int64_t i,int c,int cols,int width
 }
 
 /* geo(ldg,9) = p(ldp,nv) src(nv,9), the first m rows. */
-void pg16_interpolate_r64(int m,int nv,const double *p,int ldp,const double *src,double *geo,int ldg)
+void pg16_upsample_r64(int m,int nv,const double *p,int ldp,const double *src,double *geo,int ldg)
 {
     int64_t i=0;
     for(;i+3<m;i+=4){
@@ -103,9 +103,85 @@ static int classify(int n,const double *tx,int self0,int nself,const double *c,
     }
     return 0;
 }
-void pg16_classify_r64(int n,const double *tx,int self0,int nself,const double *c,
+void pg16_route_grouped_r64(int n,const double *tx,int self0,int nself,const double *c,
                        double r2,const int *limits,const double *centers,const double *radii2,
                        int *counts,int *ids,int *info,int width,const double *balls)
 {
     *info=classify(n,tx,self0,nself,c,r2,limits,centers,radii2,counts,ids,width,balls);
+}
+
+/* c(ldc,cols) = a(lda,k) b, 12 rows at a time and 3 or 4 columns. b(j,q) is b[j*down+q*across]. m is a multiple of 12. */
+static inline __attribute__((always_inline))
+void block(int cols,int k,const double *a,int lda,const double *b,int down,int across,double *c,int ldc)
+{
+    vec s[4][3]={0};
+    for(int j=0;j<k;j++,a+=lda,b+=down){
+        const vec a0=_mm256_loadu_pd(a),a1=_mm256_loadu_pd(a+4),a2=_mm256_loadu_pd(a+8);
+        #pragma GCC unroll 4
+        for(int q=0;q<cols;q++){
+            const vec t=_mm256_broadcast_sd(b+q*across);
+            s[q][0]=_mm256_fmadd_pd(a0,t,s[q][0]);
+            s[q][1]=_mm256_fmadd_pd(a1,t,s[q][1]);
+            s[q][2]=_mm256_fmadd_pd(a2,t,s[q][2]);
+        }
+    }
+    #pragma GCC unroll 4
+    for(int q=0;q<cols;q++)
+        for(int i=0;i<3;i++)_mm256_storeu_pd(c+q*ldc+4*i,s[q][i]);
+}
+
+static void product(int m,int cols,int k,const double *a,int lda,const double *b,int down,int across,double *c,int ldc)
+{
+    for(int i=0;i<m;i+=12)
+        for(int q=0,w;q<cols;q+=w){
+            w=(cols-q)%3?4:3;
+            if(w==4)block(4,k,a+i,lda,b+q*across,down,across,c+i+(int64_t)q*ldc,ldc);
+            else block(3,k,a+i,lda,b+q*across,down,across,c+i+(int64_t)q*ldc,ldc);
+        }
+}
+
+/* L1 has 210 nodes and computes 216: in p the rows of L2-2 follow. L2-2 comes from L2-1 by one 24 x 16 matrix in both directions of
+ * a rectangle, which is exact for these polynomials. */
+int pg16_interpolate_r64(const int *made,int nin,const double *p,int ldp,const int *row,const double *half,
+                                const double *weight,const double *sx,const double *normal,const double *sigma,
+                                const int *first,double *x,double *nx,double *rho)
+{
+    enum { NV=136,G=16,H=24 };
+    static const int size[3]={210,3*G*G,3*H*H},room[3]={216,3*G*G,3*H*H};
+    const int nf=6+nin;
+    double src[NV*9],coarse[3*G*G*9],fine[3*H*H*9],rows[H*G*3*9];
+    for(int i=0;i<NV;i++){
+        for(int c=0;c<3;c++){
+            src[i+NV*c]=sx[3*i+c]-sx[c];
+            src[i+NV*(3+c)]=normal[3*i+c];
+        }
+        for(int k=0;k<nin;k++)src[i+NV*(6+k)]=sigma[nin*i+k];
+    }
+    for(int l=0;l<3;l++){
+        const int n=size[l],ld=room[l];
+        double *restrict f=l==1?coarse:fine;
+        if(l<2 && (made[l] || (l==1 && made[2])))product(ld,nf,NV,p+row[l],ldp,src,1,NV,f,ld);
+        if(!made[l])continue;
+        if(l==2){
+            product(H,G*3*nf,G,half,H,coarse,1,G,rows,H);
+            for(int i=0;i<3*nf;i++)product(H,H,G,rows+H*G*i,H,half,H,1,f+H*H*i,H);
+        }
+        const double *restrict w=weight+row[l];
+        double *restrict y=x+3*first[l],*restrict a=nx+3*first[l],*restrict r=rho+nin*first[l];
+        for(int i=0;i<n;i++)for(int c=0;c<3;c++){
+            y[3*i+c]=sx[c]+f[i+c*ld];
+            a[3*i+c]=w[i]*f[i+(3+c)*ld];
+        }
+        for(int i=0;i<n;i++)for(int k=0;k<nin;k++)r[nin*i+k]=f[i+(6+k)*ld];
+    }
+    return 0;
+}
+
+#include "../orders/vr16_autogen.h"
+#include "classify.h"
+
+int pg16_classify_r64(const double *uv, int ikernel, int m, const double *edge_mid, const double *sx, const double *tx,
+                             const double *v, int32_t *group)
+{
+    return classify_levels(16, LIMIT[ikernel - 1], BALLS[ikernel - 1], ON_SURFACE, UNEVEN, uv, m, edge_mid, sx, tx, v, group);
 }

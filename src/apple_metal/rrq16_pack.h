@@ -23,8 +23,7 @@ static inline void centroid(const double *sx, double *center)
     for (size_t i = 0; i < 408; ++i) center[i % 3] += sx[i] / 136;
 }
 
-// The n samples of an edge and the 4n, 8n and 16n made from them, q in all, as rrq16_apply_r64 does: positions less x0, the first
-// node of the patch.
+// Interpolate positions relative to x0, the first VR node of the patch. Tangents need no shift.
 static inline void refine_edge(const double *s, const double *ds, const double *x0, const double *refine, size_t n, size_t q,
                                double *x, double *dx)
 {

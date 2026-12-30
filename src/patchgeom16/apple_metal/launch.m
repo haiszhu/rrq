@@ -1,11 +1,11 @@
-// The host's side of the Metal kernels: one queue and the device arrays for all libraries, the tables of order 8, and the launch
-// of steps 1 and 2. The kernels are in vr8.metal.
+// The host's side of the Metal kernels: one queue and the device arrays for all libraries, the tables of orders 8 and 4, and the
+// launch of steps 1 and 2. The kernels are in vr8.metal.
 #import "launch.h"
 #import <objc/runtime.h>
 #include <math.h>
 #include <string.h>
 
-extern const char pg8_metal_source[];
+extern const char pg8_metal_source[], pg4_metal_source[];
 
 // ---- The queue and the arrays. ----
 
@@ -124,7 +124,7 @@ void pg_gpu_end(id<MTLComputeCommandEncoder> pass)
     [queued().lastObject commit];
 }
 
-// ---- The tables of order 8. ----
+// ---- The tables of orders 8 and 4. ----
 
 // The Bernstein ellipse of the singularity swap. The plain rule has an error of
 // about rho^-16 for 1/R outside it, and the moments lose digits inside.
@@ -194,11 +194,58 @@ static void pack_waves(const double *zk, double reach, struct tables *t)
 void pg8_metal_tables(const rrq8_metal_tables *a, int layer, double margin, const double *zk, double reach, struct tables *t)
 {
     const int row = layer < RRQ8_STO_DLP ? layer%4 : layer - 4;
+    static const int nodes[RULES + 1] = {0, 36, 81, 147, 252, 423, NMID};
+    for (int q = 0; q < RULES; ++q) {
+        const int k = RULES*layer + q;
+        t->first[q] = a->first ? a->first[k] : nodes[q];
+        t->last[q] = a->first ? a->last[k] : nodes[q + 1];
+        if (!a->first) continue;
+        t->cut[q] = (float)(0.5*(a->rho_off[k] + 1/a->rho_off[k]));
+        t->surface[q] = (float)(0.5*(a->rho[k] + 1/a->rho[k]));
+    }
+    if (layer/4 == HELMHOLTZ) pack_waves(zk, reach, t);
     for (int i = 0; i < 8; ++i) {
         split(a->gl[i], &t->t[i], &t->t_lo[i]);
         t->w[i] = (float)a->wgl[i];
         t->lambda[i] = (float)(sqrt((1 - a->gl[i]*a->gl[i])*a->wgl[i])*(i & 1 ? -1 : 1));
         for (int k = 0; k < 8; ++k) t->leg[i][k] = (float)a->leg[k + 8*i];
+    }
+    if (a->first) {
+        for (int i = 0; i < NPANEL4 + 8; ++i) {
+            const double s = i < NPANEL4 ? a->panel[i] : a->gl[i - NPANEL4];
+            for (int j = 0; j < 4; ++j) {
+                double l = 1;
+                for (int k = 0; k < 4; ++k) if (k != j) l *= (s - a->gl4[k])/(a->gl4[j] - a->gl4[k]);
+                t->cubic[i][j] = (float)l;
+            }
+            if (i >= NPANEL4) continue;
+            t->panel[i][0] = (float)s;
+            t->panel[i][1] = (float)a->wparam[i];
+        }
+        for (int r = 0; r < 64*4; ++r) {
+            t->harmonic[r/4][r%4] = (float)a->harmonic_value[r];
+            t->place[r/4][r%4] = a->harmonic_index[r] - 1;
+        }
+        for (int j = 0; j < 3*NV4; ++j) {
+            for (int k = 0; k < NQ4; ++k) t->hermite[k][j] = (float)a->hermite[k + NQ4*j];
+            t->curvature[j/NV4][j%NV4] = (float)a->curvature[j];
+        }
+        for (int j = 0; j < 6*NV4; ++j) t->foci[j%6][j/6] = (float)a->foci[j];
+        t->misfit = (float)*a->cubic;
+        for (int j = 0; j < NV4; ++j)
+            for (int m = 0; m < NE4; ++m) {
+                t->edge[m][j] = (float)a->edge_interp[m + NE4*j];
+                if (m >= NV4) continue;
+                t->du[m][j] = (float)a->koorn_du[m + NV4*j];
+                t->dv[m][j] = (float)a->koorn_dv[m + NV4*j];
+            }
+        for (int j = 0; j < 4; ++j) { // the cubic that is 1 at node j
+            double s[4] = {1, 0, 0, 0};
+            for (int k = 0; k < 4; ++k)
+                for (int n = 3; n >= 0 && k != j; --n) s[n] = ((n ? s[n - 1] : 0) - a->gl4[k]*s[n])/(a->gl4[j] - a->gl4[k]);
+            for (int n = 0; n < 4; ++n) t->power[n][j] = (float)s[n];
+        }
+        return;
     }
     for (int q = 0; q < RULES; ++q) {
 #define FAR(v) (float)(1 + margin*((v) - 1))
@@ -222,29 +269,42 @@ void pg8_metal_tables(const rrq8_metal_tables *a, int layer, double margin, cons
         pg8_metal_powers(a->leg + 8*j, s);
         for (int n = 0; n < 8; ++n) t->power[n][j] = (float)s[n];
     }
-    if (layer/4 == HELMHOLTZ) pack_waves(zk, reach, t);
 }
 
-// ---- Steps 1 and 2 at order 8, order 16's are in launch_vr16.m. 0, -3 where there is no code yet, or -4 without a GPU. ----
+// ---- Steps 1 and 2 at orders 8 and 4, order 16's are in launch_vr16.m. 0, -3 where there is no code yet, or -4 without a GPU.
 
-// Step 1. patch and sigma are those of copy-in. x(PARTS,654,P) has the finer nodes in each patch's frame, with their normals,
-// weights and densities, see nodal in vr8.metal, and nx the patches, for their frames.
+// Step 1. patch and sigma are those of copy-in. x(PARTS,n,P), n = 654 at order 8, has the finer nodes in each patch's frame, with
+// their normals, weights and densities, see nodal in vr8.metal, and nx the patches, for their frames.
 int pg8_gpu_interpolate_r32(const int *ikernel, const rrq8_metal_tables *tables, const int *nv, const int *patches,
                             const void *patch, const int *nin, const void *sigma, void *x, void *nx)
 {
     const int layer = pg8_metal_layer(*ikernel), equation = layer/4;
     if (*nv == NV16) return pg16_gpu_interpolate_r64((const void *)tables, *patches, patch, sigma, x, nx);
-    if (!tables || *nv != NV || layer < 0 || *nin != (equation == LAPLACE ? 1 : equation + 1)) return -3;
+    NSString *kernel = *nv == NV4 ? @"interpolate4" : @"interpolate8";
+    if (!tables || layer < 0 || *nin != (equation == LAPLACE ? 1 : equation + 1)) return -3;
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> pass = pg_gpu_start(pg8_metal_source, @"interpolate8", layer);
-        if (!pass) return -4;
-        id<MTLBuffer> interp = [pass.device newBufferWithLength:4*NV*NMID options:MTLResourceStorageModeShared],
-                      weight = [pass.device newBufferWithLength:4*NMID options:MTLResourceStorageModeShared];
-        for (int i = 0; i < NMID; ++i) {
-            ((float *)weight.contents)[i] = (float)tables->mid_weights[i];
-            for (int j = 0; j < NV; ++j) ((float *)interp.contents)[NV*i + j] = (float)tables->mid_interp[i + NMID*j];
+        id<MTLBuffer> occupied = pg_gpu_parts(patch)[@"occupied"];
+        if (!occupied) { // standalone interpolation without routing
+            occupied = pg_gpu_new(*patches);
+            if (!occupied) return -4;
+            memset(occupied.contents, 0xff, occupied.length);
         }
-        BIND(pass, ARRAY(patch), interp, weight, ARRAY(sigma), ARRAY(x));
+        id<MTLComputeCommandEncoder> pass = pg_gpu_start(*nv == NV4 ? pg4_metal_source : pg8_metal_source, kernel, layer);
+        if (!pass) return -4;
+        static const double none[2];
+        id<MTLBuffer> t = pg_gpu_new(sizeof(struct tables)/4);
+        const struct tables *s = t.contents;
+        pg8_metal_tables(tables, layer, 1, none, 1, t.contents);
+        const int columns = *nv == NV4 ? NQ4 : NV, rows = *nv == NV4 ? tables->rows : NMID;
+        id<MTLBuffer> interp = pg_gpu_new((double)columns*s->last[RULES - 1]), weight = pg_gpu_new(s->last[RULES - 1]);
+        for (int l = 0; l < RULES; ++l)
+            for (int i = s->first[l]; i < s->last[l]; ++i) {
+                const int row = i + (tables->shift ? tables->shift[RULES*layer + l] : 0);
+                ((float *)weight.contents)[i] = (float)tables->mid_weights[row];
+                for (int j = 0; j < columns; ++j)
+                    ((float *)interp.contents)[columns*i + j] = (float)tables->mid_interp[row + rows*j];
+            }
+        BIND(pass, ARRAY(patch), interp, weight, ARRAY(sigma), ARRAY(x), occupied, t);
         [pass setThreadgroupMemoryLength:16*3*NV atIndex:0];
         [pass dispatchThreadgroups:MTLSizeMake(*patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         pg_gpu_end(pass);
@@ -259,7 +319,7 @@ int pg8_gpu_targets(const char *source, NSString *kernel, int ikernel, const rrq
 {
     const int layer = pg8_metal_layer(ikernel);
     static const double none[2];
-    if (!tables || nv != NV || layer < 0) return -3;
+    if (!tables || layer < 0) return -3;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> pass = pg_gpu_start(source, kernel, layer);
         if (!pass) return -4;
@@ -274,11 +334,18 @@ int pg8_gpu_targets(const char *source, NSString *kernel, int ikernel, const rrq
     return 0;
 }
 
-// Step 2. start has the patch of each target, and tx its position in two floats.
+// Step 2. start has the patch of each target, tx its position in two floats, and tnx its normal for the Stokes tractions.
 int pg8_gpu_route_r32(const int *ikernel, const rrq8_metal_tables *tables, const double *margin, const int *nv, const int64_t *m,
-                      const void *start, const void *tx, const void *hself, const void *patch, void *group)
+                      const void *start, const void *tx, const void *hself, const void *patch, void *group, const void *tnx)
 {
     if (*nv == NV16) return pg16_gpu_route_r64(*ikernel, (const void *)tables, start, tx, hself, patch, group);
-    return pg8_gpu_targets(pg8_metal_source, @"route8", *ikernel, tables, *nv, *margin, NULL, 1, *m, patch, tx, start, hself,
-                           1, (const void *[]){group});
+    @autoreleasepool {
+        id<MTLBuffer> occupied = pg_gpu_new(ARRAY(patch).length / (*nv == NV4 ? sizeof(struct patch4) : sizeof(struct patch)));
+        if (!occupied) return -4;
+        memset(occupied.contents, 0, occupied.length);
+        pg_gpu_parts(patch)[@"occupied"] = occupied;
+        return pg8_gpu_targets(*nv == NV4 ? pg4_metal_source : pg8_metal_source, *nv == NV4 ? @"route4" : @"route8", *ikernel,
+                               tables, *nv, *margin, NULL, 1, *m, patch, tx, start, hself,
+                               3, (const void *[]){group, (__bridge const void *)occupied, tnx});
+    }
 }

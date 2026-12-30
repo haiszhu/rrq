@@ -1,10 +1,12 @@
-// Order 8 on the device: a group of patches, as rrq copies them in once, and the order of a patch's targets. All steps share these.
+// Orders 8 and 4 on the device: a group of patches, as rrq copies them in once, and the order of a patch's targets. All steps share these.
 #pragma once
 #include "launch.h"
 #include "vr8_routes.cuh"
 #include "rootfinder8.cuh"
 #include "asvestas_solid_angle8.cuh"
 #include "layerpot_vr8.cuh"
+#include "vr4.cuh"
+#include "line3_weights4.cuh"
 #include <cstddef>
 #include <type_traits>
 
@@ -12,14 +14,24 @@ namespace rrq8 {
 template<class T> struct Patch { pg8::Frame<T> frame; rf8::Edge<T> edge[3]; sa8::Axes<T> axes; };
 
 // The patches with the tables that their steps need. jn is the Jacobian times the normal at the nodes.
-struct Source { Patch<double> patch; double jn[RRQ8_NODES][3]; };
+struct Source { Patch<double> patch; double jn[RRQ8_NODES][3]; unsigned occupied; };
 struct Group {
+    using real=double;                                 // of steps 5 to 8
+    static constexpr int nv=RRQ8_NODES,ne=24,nmid=RRQ8_MID_NODES,largest=231;   // nodes, edge nodes, finer nodes, and the largest rule
     rrq8_cuda_tables tables;
     double fit[121+2*36*36+2*36*55];                   // qa8::Tables<double>
     float interp[RRQ8_NODES][RRQ8_MID_NODES],weight[RRQ8_MID_NODES];
     Source source[1];                                  // as many as there are patches
+    __device__ const pg8::Frame<double>& frame(size_t p) const { return source[p].patch.frame; }
+    // The nodes of rule l start at first
+    template<int> __device__ int rule(int l,int& first) const
+    {
+        first=0;
+        for(int k=0;k<l;++k) first+=tables.mid_nodes[k];
+        return tables.mid_nodes[l];
+    }
 };
-constexpr size_t group_bytes(int patches) { return offsetof(Group,source)+patches*sizeof(Source); }
+template<class G> constexpr size_t group_bytes(int patches) { return offsetof(G,source)+patches*sizeof(G::source[0]); }
 
 // The finer nodes of step 1 have these numbers, in FP32: the position from the patch's center, for a double layer the normal
 // times the Jacobian, and the density times the weight, for a single layer also times the Jacobian.
@@ -64,7 +76,7 @@ inline pg8::Cuts cuts_of(const rrq8_cuda_tables& t,int kernel)
     return cuts;
 }
 // The local coordinates of a target
-template<class T> __device__ inline void to_local(const pg8::Frame<T>& f,const double *target,T *x)
+template<class F,class T> __device__ inline void to_local(const F& f,const double *target,T *x)
 {
     const double d[3]={target[0]-f.origin[0],target[1]-f.origin[1],target[2]-f.origin[2]};
     for(int k=0;k<3;++k) x[k]=T(f.scale*pg8::dot(f.rotation[k],d));
@@ -72,4 +84,34 @@ template<class T> __device__ inline void to_local(const pg8::Frame<T>& f,const d
 
 constexpr int threads=128;                             // of a block, which has one patch
 inline int started() { return cudaGetLastError()==cudaSuccess ? 0:-7; }
+}
+
+// Order 4. The kernels have their own rules, and one with the nodes of the rule before shares them. real is the precision of steps 5 to
+// 8. The fits are in FP64.
+namespace rrq4 {
+using real=float;
+__host__ __device__ constexpr int layer(int kernel) { return kernel==1 ? 0:kernel==2 ? 2:kernel==3 ? 1:kernel==4 ? 3:kernel-2; }
+
+struct Tables {
+    float interp[RRQ4_RULES][pg4::nq],weight[RRQ4_RULES];
+    int first[12][pg4::levels],last[12][pg4::levels],shift[12][pg4::levels];
+    float cut[12][pg4::levels],surface[12][pg4::levels];
+    double hermite[pg4::nq][30],hermite8[8][8],legendre[8][8],edge_p[12][10],edge_dp[12][10],foci[6][10],corners[3][10],curvature[3][10];
+    double misfit,vr_w[10],du[10][10],dv[10][10],harmonic_value[64][4];
+    int harmonic_index[64][4];                         // from 0
+    line4::Tables<real> line;
+};
+struct Source { pg4::Frame<real> frame; unsigned occupied; };
+struct Group {
+    using real=rrq4::real;
+    static constexpr int nv=RRQ4_NODES,ne=12,nmid=RRQ4_MID_NODES,largest=105;
+    Tables tables;
+    Source source[1];
+    __device__ const pg4::Frame<real>& frame(size_t p) const { return source[p].frame; }
+    template<int kernel> __device__ int rule(int l,int& first) const
+    {
+        first=tables.first[layer(kernel)][l];
+        return tables.last[layer(kernel)][l]-first;
+    }
+};
 }

@@ -31,17 +31,17 @@ stokes: $(STOKES)
 $(STOKES): $(OUT)/sto3d
 	@cd "$(OUT)" && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 ./sto3d $@
 
-$(OUT)/$(BIN): $(ROOT)/test/rrq16/lap3ddlp.f90 $(CORE_LIB) $(OBJ)
+$(OUT)/$(BIN): $(ROOT)/test/rrq16/lap3ddlp.f90 $(OUT)/cpu/librrq.a
 	@echo "Building $(BIN) with $(FC) (GL$(GL))"
-	@$(FC) $(FFLAGS) $(DEFS) -DRRQ_EDGE_ORDER=$(GL) -I$(OUT) -I$(REF_DIR) "$<" \
-	    $(CORE_LIB) $(REF_LIB) $(OBJ) \
+	@$(FC) $(FFLAGS) $(MESH_FLAGS) -I$(OUT)/cpu -DRRQ_EDGE_ORDER=$(GL) -I$(OUT) -I$(REF_DIR) "$<" \
+	    $(OUT)/cpu/librrq.a \
 	    $(BLAS_LIBS) -o "$@"
 
-$(OUT)/helm3d $(OUT)/sto3d: $(OUT)/%: $(ROOT)/test/rrq16/%.f90 $(CORE_LIB) $(OBJ)
+$(OUT)/helm3d $(OUT)/sto3d: $(OUT)/%: $(ROOT)/test/rrq16/%.f90 $(OUT)/cpu/librrq.a
 	@echo "Building $(@F) with $(FC) (GL16)"
-	@$(FC) $(FFLAGS) $(DEFS) -I$(OUT) -I$(REF_DIR) "$<" \
-	    $(CORE_LIB) $(REF_LIB) $(OBJ) \
+	@$(FC) $(FFLAGS) $(MESH_FLAGS) -I$(OUT)/cpu -I$(OUT) -I$(REF_DIR) "$<" \
+	    $(OUT)/cpu/librrq.a \
 	    $(BLAS_LIBS) -o "$@"
 
 mex:
-	$(MAKE) -C "$(ROOT)/matlab" rrq16_mex
+	$(MAKE) -C "$(ROOT)/matlab" rrq_mex

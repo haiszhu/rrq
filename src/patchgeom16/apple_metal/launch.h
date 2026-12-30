@@ -24,15 +24,37 @@ typedef struct rrq8_metal_tables {
     const double *koorn_v, *koorn_u;     /* (36,36) Koornwinder polynomials at the VR8 nodes, one a column, and the inverse */
     const double *koorn_du, *koorn_dv;   /* (36,36) derivatives in the reference triangle, from and at the VR8 nodes */
     const double *edge_interp;           /* (24,36) from the VR8 nodes to the GL8 nodes of the edges, in sxbd's order */
+    /* Order 4 has mid_interp(R,15), from the 10 nodes and 5 bubbles, mid_weights(R), koorn_du and koorn_dv (10,10), edge_interp
+       (12,10) to its four nodes an edge, and these, from rrq4_gpu_reference_r64
+       in rrq4_tables.f90. By layer, (6,12): a level's finer nodes, first to last-1, which are rows first+shift to last-1+shift
+       of the R, and the rho of its ellipses, off the surface and on it. */
+    const int *first, *last, *shift;
+    const double *rho_off, *rho;
+    const double *hermite, *foci;        /* (15,30) the nodes and bubbles from x-x_1, rts and rps at the nodes, (6,10) from x */
+    const double *curvature, *cubic;     /* (10,3) and (1), of the quadric, as rrq4_mod.f90 has them */
+    const double *gl4, *hermite8;        /* its edges have four nodes, (4), and the eight of gl from the four and their
+                                            slopes, (8,8) */
+    const double *panel, *wparam;        /* (80) and (80), nodes and weights of the levels 0 to 3 of an edge */
+    const double *weights;               /* (10) of the patch's own nodes, before the Jacobian */
+    const double *harmonic_value;        /* (4,64) twice, qa4_lap3d_mod's: a fit's fields from its coefficients */
+    const int *harmonic_index;
+    int rows;                            /* R */
 } rrq8_metal_tables;
 
 enum { NV = 36, NMID = 654, RULES = 6, NE = 24, BLOCK = 36, TERMS = 10 };
 enum { LAPLACE, HELMHOLTZ, STOKES };
+enum { NV4 = 10, NQ4 = 15, NE4 = 12, NPANEL4 = 80 }; // of order 4
+
+// Both Metal patch layouts start with this frame.
+struct patch_frame {
+    float m[3][3], m_lo[3][3], c[3], c_lo[3];
+    float alpha, orientation;
+};
+_Static_assert(sizeof(struct patch_frame) == 26*sizeof(float), "frame in vr8_head.metal and vr4.metal");
 
 // The structures of vr8_head.metal.
 struct patch {
-    float m[3][3], m_lo[3][3], c[3], c_lo[3];
-    float alpha, orientation;
+    struct patch_frame frame;
     float ball[3], ball_lo[3], ball_r2, ball_r2_lo;
     float corner[3][3], corner_lo[3][3], chord[3], inward[3][2];
     float bend[4];
@@ -41,6 +63,7 @@ struct patch {
     float edge[3][8][3], edge_lo[3][8][3];
 };
 struct tables {
+    int first[RULES], last[RULES];
     float t[8], t_lo[8], w[8], lambda[8], leg[8][8];
     float cut[RULES], over[RULES], surface[RULES];
     float ellipse[2];
@@ -49,6 +72,10 @@ struct tables {
     float power[8][8];
     float wave[2], wave2, series[5][TERMS][2];
     int terms;
+    float panel[NPANEL4][2], cubic[NPANEL4 + 8][4];
+    float harmonic[64][4];
+    int place[64][4];
+    float hermite[NQ4][3*NV4], foci[6][NV4], curvature[3][NV4], misfit;
 };
 struct call {
     int targets, blocks;
@@ -57,6 +84,17 @@ struct call {
 };
 
 _Static_assert(sizeof(struct patch) == 4*677, "rrq_mod.f90 and the .mw files have this size too");
+
+// Order 4: the structure of vr4.metal. It begins as patch does.
+struct patch4 {
+    struct patch_frame frame;
+    float x[NV4][3], rts[NV4][3], rps[NV4][3], n[NV4][3];
+    float four[NE4][3], slope[NE4][3];
+    float y[NE][3], y_lo[NE][3], dy[NE][3];
+    float edge[3][8][3], edge_lo[3][8][3];
+    float corner[3][3], corner_lo[3][3];
+};
+_Static_assert(sizeof(struct patch4) <= sizeof(struct patch), "the .mw files reserve that");
 
 static inline void split(double v, float *hi, float *lo)
 {

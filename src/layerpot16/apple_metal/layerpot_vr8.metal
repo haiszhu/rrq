@@ -1,4 +1,4 @@
-// Order 8 on Metal: the sums over the finer nodes, step 3. patchgeom16's vr8.metal has the nodes, and rrq8_mid.metal does
+// Orders 8 and 4 on Metal: the sums over the finer nodes, step 3. patchgeom16's vr8.metal has the nodes, and rrq8_mid.metal does
 // both in one kernel.
 
 // ---- Waves. ----
@@ -163,7 +163,7 @@ inline float2 split_node(device const Patch &p, constant Tables &t, Wave v, int 
                          thread float2 &c, thread Sum &smooth)
 {
     const Phase f = phase(t, v.k, v.scale * dot(d, d));
-    const float w = PI4 * weight * p.jacobian[j];
+    const float w = PI4 * weight * area(p, j);
     const float2 a = cmul(LAYER == SLP ? f.c : f.f, s), b = w * cmul(LAYER == SLP ? f.s : f.g, s);
     if (LAYER == DLP || LAYER == SLP) {
         const float2 r = (LAYER == DLP ? dot(d, load(p.n[j])) : 1) * b;
@@ -183,9 +183,9 @@ inline float2 split_node(device const Patch &p, constant Tables &t, Wave v, int 
 }
 
 #if SEPARATE
-// Step 4, for all patches, a thread a target near a patch: back(OUT + 2*36, m), or 8*36 for the DLPn. First the smooth rest,
+// Step 4, for all patches, a thread a target near a patch: back(OUT + 2*NV, m), or 8*NV for the DLPn. First the smooth rest,
 // in global axes. Then for each node what the row takes and, for the DLPn, the gradient that D takes, in global axes too.
-kernel void density8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+kernel void NAME(density, ORDER)(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
                      device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
                      device const int *group [[buffer(4)]], constant Tables &tables [[buffer(5)]],
                      device const float2 *sigma [[buffer(6)]], device const float *weight [[buffer(7)]],
@@ -219,10 +219,9 @@ kernel void density8(device const Patch *patches [[buffer(0)]], device const pac
 #endif
 
 #if SEPARATE
-constant int FIRST[7] = {0, 36, 81, 147, 252, 423, 654}; // the first node of each rule
 
 // Step 3, a thread a target: the sum over the nodes of its group's rule, or 0 where it is near or on the patch.
-kernel void direct8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+kernel void NAME(direct, ORDER)(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
                     device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
                     device const int *group [[buffer(4)]], constant Tables &tables [[buffer(5)]],
                     device const float4 *at [[buffer(6)]], device const packed_float3 *normal [[buffer(7)]],
@@ -234,7 +233,8 @@ kernel void direct8(device const Patch *patches [[buffer(0)]], device const pack
         return;
     }
     device const Patch &p = patches[patch];
-    direct_sum(p, at + PARTS * (NMID * patch + FIRST[rule]), FIRST[rule + 1] - FIRST[rule], to_local(p, x[id], x_lo[id]).hi,
+    const int first = tables.first[rule], n = tables.last[5];
+    direct_sum(p, at + PARTS * (n * patch + first), tables.last[rule] - first, to_local(p, x[id], x_lo[id]).hi,
                TRACTION ? to_axes(p, normal[id]) : 0, float2(tables.wave[0], tables.wave[1]) / p.alpha, out + OUT * id);
 }
 #endif

@@ -7,12 +7,28 @@ void dgemm_(const char *, const char *, const int *, const int *, const int *, c
             const double *, const int *, const double *, double *, const int *);
 
 /* geo(ldg,9) = p(ldp,nv) src(nv,9), the first m rows. */
-void pg16_interpolate_r64(int m, int nv, const double *p, int ldp, const double *src, double *geo, int ldg)
+void pg16_upsample_r64(int m, int nv, const double *p, int ldp, const double *src, double *geo, int ldg)
 {
     const int nine = 9;
     const double one = 1, zero = 0;
     dgemm_("N", "N", &m, &nine, &nv, &one, p, &ldp, src, &nv, &zero, geo, &ldg);
 }
+
+/* The interpolation to the levels and the groups of the targets, unless the platform has its own. Here orders/vr16_autogen.f90 does them,
+ * the generated code. */
+#ifndef PG16_INTERPOLATE
+int pg16_interpolate_r64(void)
+{
+    return 1;
+}
+#endif
+
+#ifndef PG16_CLASSIFY
+int pg16_classify_r64(void)
+{
+    return 1;
+}
+#endif
 
 static inline double distance2(const double *a, const double *b)
 {
@@ -22,7 +38,7 @@ static inline double distance2(const double *a, const double *b)
 
 /* Counts first, then the zero-based ids in input order within each group: levels 1 to 4, near and self. The caller has
  * checked the ranges. With balls around each width targets, a group outside the candidate ball c, r2 is skipped. */
-void pg16_classify_r64(int n, const double *tx, int self0, int nself, const double *c, double r2, const int *offsets,
+void pg16_route_grouped_r64(int n, const double *tx, int self0, int nself, const double *c, double r2, const int *offsets,
                        const double *centers, const double *radii2, int *counts, int *ids, int *info, int width,
                        const double *balls)
 {

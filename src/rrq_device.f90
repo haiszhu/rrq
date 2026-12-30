@@ -9,9 +9,12 @@ module rrq_device
   use lp8_kernels_mod, only: lp8_gpu_helm3d_density_r32
   use rrq8_tables_mod, only: rrq8_reference_tables, rrq8_metal_reference_r64
 #elif defined(RRQ_CUDA)
-  use rrq8_cuda, only: cuda8_tables=>rrq8_tables, rrq8_sources, rrq8_cuda_tables_r64, rrq8_cuda_reserve_r32, &
+  use rrq8_cuda, only: cuda8_tables=>rrq8_tables, rrq4_tables, rrq8_sources, rrq8_cuda_tables_r64, rrq8_cuda_reserve_r32, &
       rrq8_cuda_copy_in_r32, rrq8_cuda_copy_out_r32, rrq8_gpu_density_r32, rrq8_gpu_close_r32
   use rrq16_cuda, only: rrq16_cuda_vr_sources, rrq16_cuda_reserve_r64, rrq16_cuda_copy_in_r64
+#endif
+#if defined(RRQ_ORDER4) && (defined(RRQ_METAL) || defined(RRQ_CUDA))
+  use rrq4_tables_mod, only: rrq4_reference_tables, rrq4_gpu_reference_r64
 #endif
   implicit none
   private
@@ -73,6 +76,8 @@ module rrq_device
       rrq_row( 36,'metal', 32, 'xxxx- xxxx xxxx'), &
 #ifdef RRQ_ORDER4
       rrq_row( 10,'cpu  ', 64, 'xxxxx xxxx xxxx'), &
+      rrq_row( 10,'metal', 32, 'xxxx- xxxx xxxx'), &
+      rrq_row( 10,'cuda ', 32, 'xxxx- xxxx xxxx'), &
 #endif
       rrq_row( 36,'cuda ', 32, 'xxxx- xxxx xxxx')]
 
@@ -83,8 +88,13 @@ module rrq_device
   type(rrq8_reference_tables), public, protected, save, target :: ref8
   type(rrq8_metal_tables), public, protected, save, target :: tables8
   type(rrq16_metal_tables), save, target :: tables16
+  type(rrq8_metal_tables), save, target :: tables4
 #elif defined(RRQ_CUDA)
   type(cuda8_tables), save, target :: tables8
+  type(rrq4_tables), save, target :: tables4
+#endif
+#if defined(RRQ_ORDER4) && (defined(RRQ_METAL) || defined(RRQ_CUDA))
+  type(rrq4_reference_tables), save, target :: ref4
 #endif
 
 contains
@@ -141,7 +151,7 @@ contains
     if(.not.ready)call rrq16_reference_r64(ref16,info)
     ready=info==0
     if(.not.ready.or.allocated(gpu_mid%nodes))return
-    n=size(ref16%mid)-1
+    n=size(ref16%levels)-1
     gpu_mid%nodes=int(ref16%mid(1:n)-ref16%mid(0:n-1)); gpu_mid%groups=int(ref16%levels(1:n)-ref16%levels(0:n-1))
     gpu_mid%offsets=int(ref16%offsets); gpu_mid%types=int(ref16%types)
     allocate(gpu_mid%interp(0))
@@ -167,6 +177,14 @@ contains
       tables=c_loc(tables16); n=sum(gpu_mid%nodes)
       nfit=[1,1,1,1,0, 1,1,1,1, 1,1,1,1]
     end if
+#ifdef RRQ_ORDER4
+    if(nv==10)then
+      if(.not.c_associated(tables4%rho))call rrq4_gpu_reference_r64(ref4,tables4,info)
+      if(c_associated(tables4%rho))tables=c_loc(tables4)
+      n=maxval(ref4%last)
+      nfit=[160,480,25,123,0, 250,250,1110,1480, 828,444,828,828]
+    end if
+#endif
     if(nv/=36)return
     if(.not.c_associated(tables8%gl))call rrq8_metal_reference_r64(ref8,tables8)
     tables=c_loc(tables8); n=size(ref8%mid_weights)
@@ -174,6 +192,14 @@ contains
 #elif defined(RRQ_CUDA)
     real(r64) :: uv(2,36),w(36)
     integer :: info
+#ifdef RRQ_ORDER4
+    if(nv==10)then
+      if(.not.c_associated(tables4%rho))call rrq4_gpu_reference_r64(ref4,tables4,info)
+      tables4%edge_dp=c_loc(ref4%cpu%edge_dp); tables4%corners=c_loc(ref4%cpu%corners)
+      if(c_associated(tables4%rho))tables=c_loc(tables4)
+      n=maxval(ref4%last)
+    end if
+#endif
     if(nv/=36)return
     if(tables8%mid_nodes(1)/=36)call rrq8_cuda_tables_r64(tables8,uv,w,info)
     tables=c_loc(tables8); n=size(tables8%mid_w)
@@ -207,6 +233,8 @@ contains
     type(rrq16_cuda_vr_sources) :: a16
     type(c_ptr) :: p(7)
     integer(int64) :: address(7)
+    type(c_ptr) :: tables
+    integer :: n(13),nfit(13)
 #endif
     info=merge(0,-3,device==0)
     htx=>tx; htnx=>tnx
@@ -215,9 +243,24 @@ contains
     call rrq_gpu_tables(nv,tables,n,nfit)
     if(nv==136)info=rrq16_metal_copy_in_r64(tables16,npatches,ne,sx,snx,sw,rts,rps,r_vert,sxbd,sxbd_deriv,local_start,m,tx,tnx, &
         self,hself,nin,sigma,address)
+    a%patches=npatches; a%sx=c_loc(sx); a%snx=c_loc(snx); a%sw=c_loc(sw); a%vertices=c_loc(r_vert)
+#ifdef RRQ_ORDER4
+    if(nv==10.and.c_associated(tables4%rho).and.any(ne==[0,4]))then
+      a%rts=c_loc(rts); a%rps=c_loc(rps); a%sxbd=c_loc(sxbd); a%dsxbd=c_loc(sxbd_deriv)
+      if(ne==0)then
+        allocate(edge(3,4,3,npatches),deriv(3,4,3,npatches)); a%sxbd=c_loc(edge); a%dsxbd=c_loc(deriv)
+        do i=1,npatches
+          associate(first=>spread(sx(:,1,i),2,12))
+            edge(:,:,:,i)=reshape(matmul(sx(:,:,i)-first(:,:10),transpose(ref4%cpu%edge_p))+first,[3,4,3])
+            deriv(:,:,:,i)=reshape(matmul(sx(:,:,i)-first(:,:10),transpose(ref4%cpu%edge_dp)),[3,4,3])
+          end associate
+        end do
+      end if
+      info=rrq8_metal_copy_in_r32(a,tables4,local_start,m,tx,tnx,self,hself,nin,sigma,address)
+    end if
+#endif
     if(nv==36.and.any(ne==[0,8]))then
-      a%patches=npatches; a%sx=c_loc(sx); a%snx=c_loc(snx); a%sw=c_loc(sw)
-      a%vertices=c_loc(r_vert); a%sxbd=c_loc(sxbd); a%dsxbd=c_loc(sxbd_deriv)
+      a%sxbd=c_loc(sxbd); a%dsxbd=c_loc(sxbd_deriv)
       if(ne==0)then
         allocate(edge(3,8,3,npatches),deriv(3,8,3,npatches)); a%sxbd=c_loc(edge); a%dsxbd=c_loc(deriv)
         !$omp parallel do private(e)
@@ -242,10 +285,11 @@ contains
     call c_f_pointer(p(7),sigma,[nin,nv,npatches])
 #elif defined(RRQ_CUDA)
     if(device==0)return
-    if(nv==36.and.any(ne==[0,8]))then
+    if((nv==36.and.any(ne==[0,8])).or.(nv==10.and.any(ne==[0,4])))then
+      call rrq_gpu_tables(nv,tables,n,nfit)
       a%patches=npatches; a%sx=c_loc(sx); a%snx=c_loc(snx); a%du=c_loc(rts); a%dv=c_loc(rps); a%vertices=c_loc(r_vert)
       if(ne>0)then; a%edge=c_loc(sxbd); a%deriv=c_loc(sxbd_deriv); end if
-      info=rrq8_cuda_copy_in_r32(tables8,a,local_start,m,tx,tnx,self,hself,nin,sigma,address)
+      info=rrq8_cuda_copy_in_r32(tables,nv,a,local_start,m,tx,tnx,self,hself,nin,sigma,address)
     else if(nv==136.and.any(ne==[size(ref16%tgl),size(ref16%refine,1)]).and.size(gpu_mid%nodes)==size(a16%base%mid_nodes))then
       associate(s=>a16%base,mid=>gpu_mid)
       s%patches=npatches; s%order=size(ref16%tgl); s%mid_nodes=mid%nodes; s%mid_groups=mid%groups
@@ -313,6 +357,7 @@ contains
     bytes=[48._r64*n*npatches,2708._r64*npatches,4._r64*m,4._r64*nout*m,merge(0._r64,4._r64*nin*nv*npatches,rrq_helm(ikernel)), &
         4._r64*nback*m,4._r64*nfit*npatches,12._r64*m,4._r64*m,4._r64*nc*m,36._r64*m,96._r64*m, &
         merge(288._r64*m,0._r64,ikernel==4.or.ikernel==9)]
+    if(nv==10)bytes(13)=merge(144._r64*m,0._r64,any(ikernel==[4,9,10,12,13]))
     if(nv==136)bytes=[0._r64,0._r64,4._r64*m,8._r64*nout*m,8._r64*nin*nv*npatches,(0._r64,i=6,13)]
     do i=1,size(p)
       call pg_gpu_reserve(bytes(i),p(i))
@@ -320,8 +365,8 @@ contains
     info=merge(0,-4,all([(c_associated(p(i)),i=1,size(p))]))
 #elif defined(RRQ_CUDA)
     if(nv==136)info=rrq16_cuda_reserve_r64(ikernel,npatches,m,address)
-    if(nv==36)info=rrq8_cuda_reserve_r32(ikernel,npatches,m,address(:10))
-    if(nv==36)address(11:)=address(8)
+    if(nv/=136)info=rrq8_cuda_reserve_r32(ikernel,nv,npatches,m,address(:10))
+    if(nv/=136)address(11:)=address(8)
     if(info==0)p=transfer(address,p)
 #endif
   end subroutine
@@ -338,7 +383,7 @@ contains
     if(rrq_helm(ikernel).and.nv==136)then
       info=rrq16_metal_density_r64(zk,sigma,back)
     else if(rrq_helm(ikernel))then
-      info=lp8_gpu_helm3d_density_r32(ikernel,zk,c_loc(tables8),nv,m,local_start,tx,group,sx,sigma,back)
+      info=lp8_gpu_helm3d_density_r32(ikernel,zk,merge(c_loc(tables4),c_loc(tables8),nv==10),nv,m,local_start,tx,group,sx,sigma,back)
     else
       info=pg_gpu_copy(sigma,f)
     end if
@@ -356,6 +401,7 @@ contains
 #ifdef RRQ_METAL
     if(nv==136)info=rrq16_metal_close_r64(ikernel,tables16,npatches,group,frame,uc,back,pot)
     if(nv==36)info=rrq8_metal_close_r32(ikernel,c_loc(tables8),nv,m,local_start,group,frame,uc,back,pot)
+    if(nv==10)info=rrq8_metal_close_r32(ikernel,c_loc(tables4),nv,m,local_start,group,frame,uc,back,pot)
 #elif defined(RRQ_CUDA)
     info=rrq8_gpu_close_r32(ikernel,nv,npatches,m,local_start,group,frame,uc,back,pot)
 #endif

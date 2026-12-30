@@ -127,10 +127,11 @@ int rrq16_cuda_copy_in_r64(const rrq16_cuda_vr_sources *a,const int64_t *start,c
     std::fill_n(address,7,reinterpret_cast<int64_t>(&g));
     if(s.order!=ng || (nr!=ng && nr!=q)) return -2;
     if(!m) return 0;
-    g.levels=g.kernel==RRQ8_STO_DLPN ? 2:4;            // its sums lose digits at the two finer rules: those targets are close
+    // The two finer rules lose digits for Stokes DLPn.
+    g.levels=g.kernel==RRQ8_LAP_DLP || g.kernel==RRQ8_STO_DLPN ? 2:4;
     g.samples_nr=int(nr); g.polynomials=polynomials; g.coefficients=coefficients;
-    int B=0;
-    for(int l=0;l<4;++l) { g.nodes[l]=s.mid_nodes[l]; g.groups[l]=s.mid_groups[l]; g.R+=g.nodes[l]; B+=g.groups[l]; }
+    const int tables=g.kernel==RRQ8_LAP_DLP ? 2:4;
+    for(int l=0;l<tables;++l) { g.nodes[l]=s.mid_nodes[l]; g.groups[l]=s.mid_groups[l]; g.R+=g.nodes[l]; }
     if(P*g.R>INT_MAX) return -7;
     std::vector<int> first(start,start+P+1);
     for(int& i:first) --i;
@@ -138,7 +139,7 @@ int rrq16_cuda_copy_in_r64(const rrq16_cuda_vr_sources *a,const int64_t *start,c
        (*nin==3 && !upload(g.tnx,tnx,3*m)) || !upload(g.sigma,sigma,P*vr*size_t(*nin)) ||
        !upload(g.sx,s.sx,3*vr*P) || !upload(g.snx,s.snx,3*vr*P) || !upload(g.sw,s.sw,vr*P) || !upload(g.vertices,s.vertices,9*P) ||
        !upload(g.du,a->du,3*vr*P) || !upload(g.dv,a->dv,3*vr*P) || !upload(g.samples,s.sxbd,9*nr*P) || !upload(g.tangents,s.dsxbd,9*nr*P) ||
-       !upload(g.group_start,s.mid_offsets,B+1) || !upload(g.group_type,s.mid_types,B) || !upload(g.interp,s.mid_interp,size_t(vr)*g.R) ||
+       !upload(g.interp,s.mid_interp,size_t(vr)*g.R) ||
        !upload(g.weight,a->mid_weights,g.R) || !upload(g.gl,s.gl,ng) || !upload(g.wgl,s.wgl,ng) || !upload(g.leg,s.leg,ng*ng) ||
        !upload(g.hi,s.hi,ng*ng) || !upload(g.lo,s.lo,ng*ng) || !upload(g.wparam,s.wparam,q) || !upload(g.refine,s.interp,q*ng) ||
        !reserve(g.summary,2)) return -7;

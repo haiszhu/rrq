@@ -1,6 +1,6 @@
 ! Helmholtz layer potentials by quadrature: u(x_i) = sum_j K(x_i-y_j) w_j sigma_j for targets x_i away from the nodes y_j, and
 ! the matrix K w itself for paired nodes, with a complex density and a real or complex wavenumber k. K is one of the four
-! kernels of function kernel below. The targets come with their nodes, or with a region 1:4 each, whose rule the density is
+! kernels of kernel_autogen below. The targets come with their nodes, or with a region 1:4 each, whose rule the density is
 ! first interpolated to (lp_regions.f90).
 ! Each routine first tries the platform's tuned kernel (orders/vr16.f90, vr8.f90 and vr4.f90). The plain sums are direct and
 ! paired_matrix, one code for the three orders.
@@ -18,7 +18,7 @@ module lp_helm3d_mod
        lp4_helm3ddlp_paired_matrix, lp4_helm3dslpn_paired_matrix, lp4_helm3ddlpn_paired_matrix, lp4_helm3d_nfactors
   implicit none
   private
-  public :: kernel                                           ! for the sum of all operators in layerpot.f90
+  public :: kernel_autogen                                   ! for the sum of all operators in layerpot.f90
   public :: lp_helm3dslp_direct_r64, lp_helm3ddlp_direct_r64, lp_helm3dsdlp_direct_r64, lp_helm3dslpn_direct_r64
   public :: lp_helm3ddlpn_direct_r64, lp_helm3dsdlpn_direct_r64, lp_helm3dslp_paired_matrix_r64
   public :: lp_helm3dslpn_paired_matrix_r64, lp_helm3ddlp_paired_matrix_r64, lp_helm3ddlpn_paired_matrix_r64
@@ -39,7 +39,6 @@ module lp_helm3d_mod
   integer,parameter :: DLP=6, SLP=7, SLPn=8, DLPn=9
   real(r64),parameter :: pi=acos(-1._r64)
 contains
-
   ! The kernels at d=x-y for a source of weight q with normal n, R=|d|, u=d/R and z=kR. All are zero at d=0.
   !   SLP    e/(4 pi R),                       e = q e^(iz)
   !   DLP    a (n.u)/(4 pi R^2),               a = (1-iz) e
@@ -48,38 +47,7 @@ contains
   ! For |z| < 1 the parts sin(z)-z cos(z) of a and z^2 sin(z)-3 (sin(z)-z cos(z)) of b cancel, and their series replace them.
   ! The weight goes in first, R divides one power at a time, and the decay comes last, so that a product in the range of the
   ! numbers stays in it on the way.
-  pure function kernel(layer,zk,d,n,q) result(k)
-    integer,intent(in) :: layer
-    complex(r64),intent(in) :: zk,q
-    real(r64),intent(in) :: d(3),n(3)
-    complex(r64) :: k(3),e,z,a,b,c,f,sinc,g3,h5
-    real(r64) :: u(3),r
-
-    k=0
-    r=sqrt(dot_product(d,d))
-    if(r<=1.e-150_r64)return
-    u=d/r
-    z=zk*r
-    e=exp(-aimag(z))*(q/(4*pi)/r*cmplx(cos(real(z)),sin(real(z)),r64))
-    if(abs(z)<1)then
-      call split_factors(z,1._r64,c,f,sinc,g3,h5)
-      a=q/(4*pi)/r*(f+(0,1)*g3)
-      b=q/(4*pi)/r*(3*f-z*z*c-(0,1)*h5)
-    else
-      a=(1-(0,1)*z)*e
-      b=3*a-z*z*e
-    end if
-    select case(layer)
-    case(SLP)
-      k(1)=e
-    case(DLP)
-      k(1)=a*dot_product(n,u)/r
-    case(SLPn)
-      k=-a*u/r
-    case(DLPn)
-      k=(a*n-b*dot_product(n,u)*u)/r/r
-    end select
-  end function
+  include 'helm3d_kernel_autogen.f90'
 
   ! The smooth factors of the kernels at distance r, with x=kr, also for the splitting in helm3d_close.f90:
   !   c = cos x,  f = cos x + x sin x,  sinc = sin(x)/r,  g3 = (sin x - x cos x)/r^3,  h5 = (k^2 sinc - 3 g3)/r^2.
@@ -137,8 +105,8 @@ contains
       do j=1,n
         if(present(snx))normal=snx(:,j)
         d=tx(:,i)-sx(:,j)
-        k=kernel(layer,zk,d,normal,sw(j)*sigma(j))
-        if(present(sigma_x))k=k-kernel(layer,(0._r64,0._r64),d,normal,sw(j)*sigma_x(i))
+        k=kernel_autogen(layer,zk,d,normal,sw(j)*sigma(j))
+        if(present(sigma_x))k=k-kernel_autogen(layer,(0._r64,0._r64),d,normal,sw(j)*sigma_x(i))
         pot(:,i)=pot(:,i)+k(:nc)
       end do
     end do
@@ -551,7 +519,7 @@ contains
       real(r64) :: normal(3)
       normal=0
       if(present(snx))normal=snx(:,l)
-      v=kernel(layer,zk,tx(:,i)-sx(:,l),normal,cmplx(sw(l),kind=r64))
+      v=kernel_autogen(layer,zk,tx(:,i)-sx(:,l),normal,cmplx(sw(l),kind=r64))
     end function
     subroutine store(v,parts)
       complex(r64),intent(in) :: v(3)
@@ -729,7 +697,7 @@ contains
     do l=1,36
       if(present(vr_snx))normal=vr_snx(:,l)
       do i=1,m
-        v=kernel(layer,zk,tx(:,i)-vr_sx(:,l),normal,cmplx(vr_sw(l),kind=r64))
+        v=kernel_autogen(layer,zk,tx(:,i)-vr_sx(:,l),normal,cmplx(vr_sw(l),kind=r64))
         vr_K(:,i,l)=aimag(v(:nc))
       end do
     end do

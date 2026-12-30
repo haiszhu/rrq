@@ -1,18 +1,21 @@
 module rrq_mod
   use iso_fortran_env, only: r64=>real64, int64
   use, intrinsic :: iso_c_binding, only: c_ptr, c_f_pointer
-  use patchgeom, only: pg_tables, pg_interpolate_r64, pg_route_r64
+  use patchgeom, only: pg_tables, pg_cuts, pg_interpolate_r64, pg_route_r64
   use layerpot, only: lp_work, lp_direct_r64, lp_paired_matrix_r64
   use quatapprox, only: qa_tables, qa_build_fit_r64, qa_build_fit_map_r64, qa_translate_edge_integrand_r64, qa_edge_translate_r64
   use linepot_line_weights_mod, only: linepot_tables, linepot_build_ssq_weights_r64, &
       linepot_line3weights_uniform_refinement_r64
   use solidangle, only: solidangle_tables, solidangle_evaluate_solid_angle_integral_fast_r64
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use lp_helm3d_close_mod, only: lp_helm3d_density_r64, lp_helm3dsdlp_closepanel_r64, lp_helm3dslpn_split_r64, &
+      lp_helm3ddlpn_split_r64, lp8_helm3ddlp_split_r64, lp8_helm3dslp_split_r64, lp8_helm3dslpn_split_r64, lp8_helm3ddlpn_split_r64, &
+      lp4_helm3ddlp_split_r64, lp4_helm3dslp_split_r64, lp4_helm3dslpn_split_r64, lp4_helm3ddlpn_split_r64
   use rrq_device, only: rrq_helm, rrq_gpu_tables, rrq_gpu_reserve, rrq_gpu_density_r64, rrq_gpu_close_r64
   use rrq16_mod, only: rrq16_reference, rrq16_reference_r64, nearest_cut
   use rrq8_mod, only: rrq8_reference, rrq8_reference_r64
 #ifdef RRQ_ORDER4
-  use rrq4_mod, only: rrq4_reference, rrq4_reference_r64, mid_rule
+  use rrq4_mod, only: rrq4_reference, rrq4_reference_r64
 #endif
   implicit none
   private
@@ -23,7 +26,9 @@ module rrq_mod
     type(qa_tables) :: qa
     type(linepot_tables) :: linepot
     type(solidangle_tables) :: solidangle
+    integer :: nmoment(13)=0
     integer :: nback(13)=0
+    logical :: inplace(13)=.false.
     logical :: mean(13)=.false.
     real(r64), pointer, contiguous :: corners(:,:)=>null(),vr_w(:)=>null()
     real(r64), pointer, contiguous :: transfer(:,:,:)=>null(),cycle_jac(:,:,:)=>null(),child_jac(:,:,:)=>null()
@@ -55,10 +60,16 @@ module rrq_mod
     integer(int64), pointer, contiguous :: rfc(:,:)=>null()
     complex(r64), pointer, contiguous :: troot(:,:)=>null(),correction(:,:,:)=>null()
     real(r64), pointer, contiguous :: weff1(:,:,:)=>null(),weff3(:,:,:)=>null(),weff5(:,:,:)=>null()
+    real(r64), pointer, contiguous :: moments(:,:,:)=>null()
     real(r64), pointer, contiguous :: omega(:)=>null()
     real(r64), pointer, contiguous :: uc(:,:,:)=>null(),u(:,:)=>null()
     real(r64), pointer, contiguous :: far(:,:)=>null(),near(:,:)=>null(),A(:,:)=>null()
-    integer(int64) :: most(12)=0
+    integer(int64), allocatable :: mid_ptr(:,:),mid_ids(:)
+    real(r64), allocatable :: mid_pack(:,:,:)
+    integer(int64), allocatable :: nclose(:),near_ids(:)
+    complex(r64), allocatable :: tswap(:,:)
+    real(r64), allocatable :: wswap(:,:,:)
+    integer(int64) :: most(15)=0
     type(lp_work) :: lp
   end type
 contains
@@ -73,11 +84,11 @@ contains
     select case(nv)
     case(136)
       allocate(ref%r16); call rrq16_reference_r64(ref%r16,info)
-      pg%nlevel=2; pg%nlevel(10:12)=3
-      pg%rule=spread([1,2,3,0,0,0],2,13)
+      pg%nlevel=3; pg%nlist=6
+      pg%rule=spread([5,2,6,0,0,0],2,13)
       pg%mid=>ref%r16%mid; pg%neven=>ref%r16%neven; pg%nodd=>ref%r16%nodd; pg%pair_a=>ref%r16%pair_a; pg%pair_b=>ref%r16%pair_b
       pg%p_even=>ref%r16%mid_p_even; pg%p_odd=>ref%r16%mid_p_odd; pg%weight=>ref%r16%mid_w
-      pg%levels=>ref%r16%levels; pg%offsets=>ref%r16%offsets; pg%types=>ref%r16%types
+      pg%p=>ref%r16%mid_p; pg%half=>ref%r16%half; pg%uv=>ref%r16%uv; pg%edge_mid=>ref%r16%edge_mid
       ref%transfer=>ref%r16%transfer; ref%cycle_vr=>ref%r16%cycle_vr; ref%cycle_jac=>ref%r16%cycle_jac
       ref%child_jac=>ref%r16%child_jac
       ref%corners=>ref%r16%corners; ref%vr_w=>ref%r16%vr_w; ref%koorn_u=>ref%r16%koorn_u; ref%koorn_v=>ref%r16%koorn_v
@@ -102,8 +113,8 @@ contains
       pg%rule=spread([1,2,0,0,0,0],2,13)
       pg%mid=>ref%r8%mid; pg%neven=>ref%r8%neven; pg%nodd=>ref%r8%nodd; pg%pair_a=>ref%r8%pair_a; pg%pair_b=>ref%r8%pair_b
       pg%p_even=>ref%r8%mid_p_even; pg%p_odd=>ref%r8%mid_p_odd; pg%weight=>ref%r8%mid_w
-      pg%q_even=>ref%r8%mid_q_even; pg%q_odd=>ref%r8%mid_q_odd
-      pg%margin=ref%r8%margin; pg%cut=ref%r8%cut; pg%over=ref%r8%over; pg%surf=ref%r8%surf; pg%on_surface=ref%r8%on_surface
+      pg%p=>ref%r8%mid_p; pg%q_even=>ref%r8%mid_q_even; pg%q_odd=>ref%r8%mid_q_odd
+      pg%margin=ref%r8%margin; pg%uv=>ref%r8%uv; pg%edge_mid=>ref%r8%edge_mid
       ref%transfer=>ref%r8%transfer; ref%cycle_vr=>ref%r8%cycle_vr; ref%cycle_jac=>ref%r8%cycle_jac
       ref%child_jac=>ref%r8%child_jac
       ref%corners=>ref%r8%corners; ref%vr_w=>ref%r8%vr_w; ref%koorn_u=>ref%r8%koorn_u; ref%koorn_v=>ref%r8%koorn_v
@@ -124,25 +135,27 @@ contains
 #ifdef RRQ_ORDER4
     case(10)
       allocate(ref%r4); call rrq4_reference_r64(ref%r4,info)
-      pg%nlevel=6
-      pg%rule=mid_rule
+      pg%nlevel=2
+      pg%rule=spread([1,4,0,0,0,0],2,13)
       pg%mid=>ref%r4%mid; pg%neven=>ref%r4%neven; pg%nodd=>ref%r4%nodd; pg%pair_a=>ref%r4%pair_a; pg%pair_b=>ref%r4%pair_b
       pg%p_even=>ref%r4%mid_p_even; pg%p_odd=>ref%r4%mid_p_odd; pg%weight=>ref%r4%mid_w
-      pg%hermite_even=>ref%r4%mid_hermite_even; pg%hermite_odd=>ref%r4%mid_hermite_odd
-      pg%corners=>ref%r4%corners; pg%edge_mid=>ref%r4%edge_mid; pg%curvature=>ref%r4%curvature; pg%cubic=ref%r4%cubic
+      pg%p=>ref%r4%mid_p; pg%hermite=>ref%r4%mid_hermite; pg%hermite_even=>ref%r4%mid_hermite_even; pg%hermite_odd=>ref%r4%mid_hermite_odd
+      pg%uv=>ref%r4%uv; pg%edge_mid=>ref%r4%edge_mid
       ref%transfer=>ref%r4%transfer; ref%cycle_vr=>ref%r4%cycle_vr; ref%cycle_jac=>ref%r4%cycle_jac
       ref%child_jac=>ref%r4%child_jac; ref%edge_mid=>ref%r4%edge_mid
       ref%corners=>ref%r4%corners; ref%vr_w=>ref%r4%vr_w; ref%koorn_u=>ref%r4%koorn_u; ref%koorn_v=>ref%r4%koorn_v
       ref%edge_p=>ref%r4%edge_p; ref%edge_dp=>ref%r4%edge_dp; ref%dgl=>ref%r4%dgl; ref%refine=>ref%r4%refine
       ref%mean(3:)=.true.
+      ref%inplace(1)=.true.
+      ref%nmoment=[4,4,4,10,16, 4,4,4,10, 10,4,10,20]
       associate(l=>ref%linepot)
-      l%nroot=size(ref%r4%tgl); l%swap=l%nroot; l%level=l%swap+size(ref%r4%tgl5); l%nr=l%level
-      l%ng=size(ref%r4%powers,2); l%nq=ref%r4%nq
-      l%tgl=>ref%r4%tgl5; l%wgl=>ref%r4%wgl5; l%legmat=>ref%r4%legmat; l%wparam=>ref%r4%wparam
-      l%transform_hi=>ref%r4%transform_hi5; l%transform_lo=>ref%r4%transform_lo5
+      l%nroot=size(ref%r4%tgl); l%swap=l%nroot; l%level=l%swap+size(ref%r4%tgl8); l%nr=l%level
+      l%ng=size(ref%r4%tgl8); l%nq=ref%r4%nq
+      l%tgl=>ref%r4%tgl8; l%wgl=>ref%r4%wgl8; l%legmat=>ref%r4%legmat8; l%wparam=>ref%r4%wparam
+      l%transform_hi=>ref%r4%transform_hi8; l%transform_lo=>ref%r4%transform_lo8
       l%power=[1,1,1,3,5, 1,1,1,3, 3,1,3,5]
       end associate
-      ref%solidangle%legmat=>ref%r4%legmat5; ref%solidangle%uniform=>ref%r4%uniform
+      ref%solidangle%uniform=>ref%r4%uniform
       ref%qa%edge_p=>ref%r4%edge_p; ref%qa%du=>ref%r4%du; ref%qa%dv=>ref%r4%dv
       one=4*nv; two=4*nv; slpn=one; sto=12*25+12*12+5*12; map=12
 #endif
@@ -151,16 +164,24 @@ contains
     do k=1,13
       do l=1,pg%nlevel(k)
         r=pg%rule(l,k)
-        if(l>1)then
-          if(r==pg%rule(l-1,k))then
-            pg%first(l,k)=pg%first(l-1,k); pg%last(l,k)=pg%last(l-1,k)
-            cycle
-          end if
-        end if
         pg%first(l,k)=pg%n(k)
         pg%n(k)=pg%n(k)+int(pg%mid(r)-pg%mid(r-1))
         pg%last(l,k)=pg%n(k)
       end do
+    end do
+    pg%nlist=max(pg%nlist,pg%nlevel)
+    pg%nptr=pg%nlist+3
+    do k=1,13
+      do l=1,pg%nlevel(k)
+        pg%part(:,1,l,k)=[l,pg%first(l,k),pg%last(l,k)]
+      end do
+      if(pg%nlist(k)==pg%nlevel(k))cycle
+      pg%part(:,1,6,k)=pg%part(:,1,3,k)
+      associate(a=>pg%first(2,k),b=>pg%first(3,k),na=>(pg%last(2,k)-pg%first(2,k))/3,nb=>(pg%last(3,k)-pg%first(3,k))/3)
+      do l=1,3
+        pg%part(:,:,2+l,k)=reshape([3,b+nb*(l-1),b+nb*l, 2,a,a+na*(l-1), 2,a+na*l,a+3*na],[3,3])
+      end do
+      end associate
     end do
     pg%ngpu=pg%n
     call rrq_gpu_tables(nv,pg%gpu,pg%ngpu,ref%qa%ngpu)
@@ -168,8 +189,7 @@ contains
     end associate
     ref%linepot%nv=nv; ref%linepot%ncorr=2
     associate(l=>ref%linepot,a=>ref%solidangle)
-    a%nv=nv; a%nr=l%nr; a%ng=l%ng; a%swap=l%swap; a%nq=l%nq; a%tgl=>l%tgl; a%wgl=>l%wgl; a%wparam=>l%wparam
-    if(nv/=10)a%legmat=>l%legmat
+    a%nv=nv; a%nr=l%nr; a%ng=l%ng; a%swap=l%swap; a%nq=l%nq; a%tgl=>l%tgl; a%wgl=>l%wgl; a%wparam=>l%wparam; a%legmat=>l%legmat
     a%transform_hi=>l%transform_hi; a%transform_lo=>l%transform_lo
     end associate
     associate(qa=>ref%qa)
@@ -201,7 +221,7 @@ contains
     real(r64), intent(in), target :: sigma(nin,nv)
     type(rrq_work), intent(inout) :: work
     integer, intent(in) :: nout
-    real(r64), intent(out) :: pot(nout,m)
+    real(r64), intent(out), target :: pot(nout,m)
     integer, intent(out) :: info
     real(r64), intent(in), optional :: tnx(3,m)
     integer(int64), pointer, contiguous :: start(:)
@@ -210,40 +230,41 @@ contains
     real(r64), pointer, contiguous :: hx(:,:,:),hnx(:,:,:),hw(:,:),hts(:,:,:),hps(:,:,:),hvert(:,:,:)
     real(r64), pointer, contiguous :: hxbd(:,:,:,:),hxbd_deriv(:,:,:,:),hsigma(:,:,:)
     real(r64), pointer, contiguous :: u(:,:)
+    integer(int64), target :: one(2)
+    integer, target :: list(m)
     integer(int64) :: hm
     integer :: h,hne,i,n,nc,nd,nf,nh,nr
 
-    call rrq_har_r64(ref,1,[1_int64,m+1],m,[(i,i=1,int(m))],self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma,work, &
+    one=[1_int64,m+1]; list=[(i,i=1,int(m))]
+    call rrq_har_r64(ref,1,one,m,list,self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma,work, &
         nh,start,hm,hids,pself,hself,hx,hnx,hw,hts,hps,hvert,hne,hxbd,hxbd_deriv,hsigma,info)
     if(info/=0)return
     call rrq_reserve_r64(ikernel,ref,0,1,m,nin,nout,0,work,info)
     if(info/=0)return
     n=ref%pg%n(ikernel); nr=ref%linepot%nr; nd=ref%qa%nd(ikernel); nc=ref%qa%nc(ikernel)
 
-    do i=1,nout
-      pot(i,:)=0
-    end do
-    u(1:nout,1:m)=>work%u
+    u=>pot
     associate(x=>work%x,nx=>work%nx,w=>work%w,rho=>work%rho,group=>work%group,f=>work%f,back=>work%back, &
         frame=>work%frame,qhat=>work%qhat,edge=>work%edge,deriv=>work%deriv,fit=>work%fit,rfc=>work%rfc,troot=>work%troot, &
-        weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction,omega=>work%omega,uc=>work%uc)
+        weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction, &
+        nmoment=>ref%nmoment(ikernel),moments=>work%moments,omega=>work%omega,uc=>work%uc)
     do h=1,nh
+      if(h==2)u(1:nout,1:m)=>work%u
+      call pg_route_r64(ikernel,ref%pg,0,1,one,m,tx,self,hself(start(h):start(h+1)-1), &
+          nv,hx(:,:,h),hts(:,:,h),hps(:,:,h),hvert(:,:,h),0,x,w,group,info,tnx, &
+          work%mid_ptr,work%mid_ids)
+      if(info/=0)return
       call pg_interpolate_r64(ikernel,ref%pg,0,1,nv,hx(:,:,h),hnx(:,:,h),hts(:,:,h),hps(:,:,h),nin,hsigma(:,:,h), &
-          n,x,nx,w,rho,info)
+          n,x,nx,w,rho,info,work%mid_ptr,work%mid_pack)
       if(info/=0)return
 
-      call pg_route_r64(ikernel,ref%pg,0,1,[1_int64,m+1],m,tx,self,hself(start(h):start(h+1)-1), &
-          nv,hx(:,:,h),hts(:,:,h),hps(:,:,h),hvert(:,:,h),n,x,w,group,info,tnx)
+      call lp_direct_r64(ikernel,zk,ref%pg,0,1,one,m,tx,group,n,x,nx,w,nin,rho,work%lp,nout,u,info,tnx, &
+          work%mid_ptr,work%mid_ids,work%mid_pack)
       if(info/=0)return
-
-      call lp_direct_r64(ikernel,zk,ref%pg,0,1,[1_int64,m+1],m,tx,group,n,x,nx,w,nin,rho,work%lp,nout,u,info,tnx)
-      if(info/=0)return
-      do i=1,nout
-        pot(i,:)=pot(i,:)+u(i,:)
-      end do
+      if(h>1)pot=pot+u
 
       nf=ref%qa%nf(ikernel)
-      call rrq_density_r64(ikernel,zk,ref,0,1,[1_int64,m+1],m,tx,group,nv,hx(:,:,h),hnx(:,:,h),hw(:,h),nin,hsigma(:,:,h), &
+      call rrq_density_r64(ikernel,zk,ref,0,1,one,m,tx,group,nv,hx(:,:,h),hnx(:,:,h),hw(:,h),nin,hsigma(:,:,h), &
           work%lp,nd,nf,f,back,info)
       if(info/=0)return
       call rrq_frame_r64(ikernel,ref,0,1,nv,hx(:,:,h),hnx(:,:,h),hw(:,h),hvert(:,:,h),frame,qhat,info)
@@ -254,22 +275,25 @@ contains
           nr,edge,deriv,nd,nf,f,fit,info)
       if(info/=0)return
 
-      call linepot_build_ssq_weights_r64(ikernel,ref%linepot,0,1,[1_int64,m+1],m,tx,group,nr,edge, &
-          rfc,troot,weff1,weff3,weff5,correction,info)
+      call linepot_build_ssq_weights_r64(ikernel,ref%linepot,0,1,one,m,tx,group,nr,edge, &
+          rfc,troot,weff1,weff3,weff5,correction,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
-      call linepot_line3weights_uniform_refinement_r64(ikernel,ref%linepot,0,1,[1_int64,m+1],m,tx,group,nr,edge,rfc, &
+      call linepot_line3weights_uniform_refinement_r64(ikernel,ref%linepot,0,1,one,m,tx,group,nr,edge,rfc, &
           weff1,weff3,weff5,info)
       if(info/=0)return
 
-      call solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref%solidangle,0,1,[1_int64,m+1],m,tx,self, &
-          hself(start(h):start(h+1)-1),group,qhat,nr,edge,deriv,hvert(:,:,h:h),rfc,troot,weff1,weff3,weff5,omega,info)
+      call solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref%solidangle,0,1,one,m,tx,self, &
+          hself(start(h):start(h+1)-1),group,qhat,nr,edge,deriv,hvert(:,:,h:h),rfc,troot,weff1,weff3,weff5,nmoment,moments,omega,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
 
-      call qa_translate_edge_integrand_r64(ikernel,ref%qa,0,1,[1_int64,m+1],m,tx,group,frame,qhat,nr,edge,deriv,nd,nf,fit, &
-          rfc,troot,weff1,weff3,weff5,correction,omega,nc,uc,info,tnx)
+      call qa_translate_edge_integrand_r64(ikernel,ref%qa,0,1,one,m,tx,group,frame,qhat,nr,edge,deriv,nd,nf,fit, &
+          rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,uc,info,tnx, &
+          nclose=work%nclose,near_ids=work%near_ids,tswap=work%tswap,wswap=work%wswap)
       if(info/=0)return
 
-      call rrq_close_r64(ikernel,ref,0,1,[1_int64,m+1],m,group,frame,qhat,nc,nf,uc,back,nout,pot,info)
+      call rrq_close_r64(ikernel,ref,0,1,one,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info,work%nclose,work%near_ids)
       if(info/=0)return
     end do
     end associate
@@ -289,7 +313,7 @@ contains
     integer, intent(in) :: nin
     type(rrq_work), intent(inout) :: work
     integer, intent(in) :: nout
-    real(r64), intent(out) :: A(nout*m,nin*nv/merge(2,1,rrq_helm(ikernel)))
+    real(r64), target, intent(inout) :: A(nout*m,nin*nv/merge(2,1,rrq_helm(ikernel)))
     integer, intent(out) :: info
     real(r64), intent(in), optional :: tnx(3,m)
     integer(int64), pointer, contiguous :: start(:)
@@ -298,31 +322,45 @@ contains
     real(r64), pointer, contiguous :: hx(:,:,:),hnx(:,:,:),hw(:,:),hts(:,:,:),hps(:,:,:),hvert(:,:,:)
     real(r64), pointer, contiguous :: hxbd(:,:,:,:),hxbd_deriv(:,:,:,:),hP(:,:,:)
     real(r64), target :: eye(nv,nv)
+    real(r64), pointer, contiguous :: rows(:,:)
+    logical :: inplace
     real(r64) :: none(0,nv),rho(0,nv)
+    integer(int64), target :: one(2)
+    integer, target :: list(m)
     integer(int64) :: hm
     integer :: h,hne,i,n,nc,nh,nr
 
     eye=0; do i=1,nv; eye(i,i)=1; end do
-    call rrq_har_r64(ref,1,[1_int64,m+1],m,[(i,i=1,int(m))],self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nv,eye,work, &
+    one=[1_int64,m+1]; list=[(i,i=1,int(m))]
+    call rrq_har_r64(ref,1,one,m,list,self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nv,eye,work, &
         nh,start,hm,hids,pself,hself,hx,hnx,hw,hts,hps,hvert,hne,hxbd,hxbd_deriv,hP,info)
     if(info/=0)return
     call rrq_reserve_r64(ikernel,ref,0,1,m,nin,nout,nout*size(A,2),work,info)
     if(info/=0)return
     n=ref%pg%n(ikernel); nr=ref%linepot%nr; nc=ref%qa%nc(ikernel)
 
-    A=0
-    associate(x=>work%x,nx=>work%nx,w=>work%w,group=>work%group,far=>work%far, &
+    inplace=nh==1.and.ref%inplace(ikernel)
+    if(inplace)then
+      rows=>A
+    else
+      rows=>work%far
+      A=0
+    end if
+    associate(x=>work%x,nx=>work%nx,w=>work%w,group=>work%group, &
         frame=>work%frame,qhat=>work%qhat,edge=>work%edge,deriv=>work%deriv,fit=>work%fit,rfc=>work%rfc,troot=>work%troot, &
-        weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction,omega=>work%omega,near=>work%near)
+        weff1=>work%weff1,weff3=>work%weff3,weff5=>work%weff5,correction=>work%correction, &
+        nmoment=>ref%nmoment(ikernel),moments=>work%moments,omega=>work%omega,near=>work%near)
     do h=1,nh
-      call pg_interpolate_r64(ikernel,ref%pg,0,1,nv,hx(:,:,h),hnx(:,:,h),hts(:,:,h),hps(:,:,h),0,none,n,x,nx,w,rho,info)
+      call pg_route_r64(ikernel,ref%pg,0,1,one,m,tx,self,hself(start(h):start(h+1)-1), &
+          nv,hx(:,:,h),hts(:,:,h),hps(:,:,h),hvert(:,:,h),0,x,w,group,info,tnx, &
+          work%mid_ptr,work%mid_ids)
+      if(info/=0)return
+      call pg_interpolate_r64(ikernel,ref%pg,0,1,nv,hx(:,:,h),hnx(:,:,h),hts(:,:,h),hps(:,:,h),0,none,n,x,nx,w,rho,info, &
+          work%mid_ptr,work%mid_pack)
       if(info/=0)return
 
-      call pg_route_r64(ikernel,ref%pg,0,1,[1_int64,m+1],m,tx,self,hself(start(h):start(h+1)-1), &
-          nv,hx(:,:,h),hts(:,:,h),hps(:,:,h),hvert(:,:,h),n,x,w,group,info,tnx)
-      if(info/=0)return
-
-      call lp_paired_matrix_r64(ikernel,zk,ref%pg,0,1,[1_int64,m+1],m,tx,group,n,x,nx,w,nin,work%lp,nout,far,info,tnx)
+      call lp_paired_matrix_r64(ikernel,zk,ref%pg,0,1,one,m,tx,group,n,x,nx,w,nin,work%lp,nout,rows,info,tnx, &
+          work%mid_ptr,work%mid_ids,work%mid_pack)
       if(info/=0)return
 
       call rrq_frame_r64(ikernel,ref,0,1,nv,hx(:,:,h),hnx(:,:,h),hw(:,h),hvert(:,:,h),frame,qhat,info)
@@ -333,23 +371,26 @@ contains
           nr,edge,deriv,nin,fit,info)
       if(info/=0)return
 
-      call linepot_build_ssq_weights_r64(ikernel,ref%linepot,0,1,[1_int64,m+1],m,tx,group,nr,edge, &
-          rfc,troot,weff1,weff3,weff5,correction,info)
+      call linepot_build_ssq_weights_r64(ikernel,ref%linepot,0,1,one,m,tx,group,nr,edge, &
+          rfc,troot,weff1,weff3,weff5,correction,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
-      call linepot_line3weights_uniform_refinement_r64(ikernel,ref%linepot,0,1,[1_int64,m+1],m,tx,group,nr,edge,rfc, &
+      call linepot_line3weights_uniform_refinement_r64(ikernel,ref%linepot,0,1,one,m,tx,group,nr,edge,rfc, &
           weff1,weff3,weff5,info)
       if(info/=0)return
 
-      call solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref%solidangle,0,1,[1_int64,m+1],m,tx,self, &
-          hself(start(h):start(h+1)-1),group,qhat,nr,edge,deriv,hvert(:,:,h:h),rfc,troot,weff1,weff3,weff5,omega,info)
+      call solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref%solidangle,0,1,one,m,tx,self, &
+          hself(start(h):start(h+1)-1),group,qhat,nr,edge,deriv,hvert(:,:,h:h),rfc,troot,weff1,weff3,weff5,nmoment,moments,omega,info, &
+          work%tswap,work%wswap)
       if(info/=0)return
 
-      call qa_edge_translate_r64(ikernel,ref%qa,0,1,[1_int64,m+1],m,tx,group,frame,qhat,nr,edge,deriv,nin,fit, &
-          rfc,troot,weff1,weff3,weff5,correction,omega,nc,near,info,tnx)
+      call qa_edge_translate_r64(ikernel,ref%qa,0,1,one,m,tx,group,frame,qhat,nr,edge,deriv,nin,fit, &
+          rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,near,info,tnx,work%nclose,work%near_ids, &
+          work%tswap,work%wswap)
       if(info/=0)return
 
-      call rrq_close_matrix_r64(ikernel,zk,ref,0,1,[1_int64,m+1],m,tx,group,frame,qhat,nv,hx(:,:,h),hnx(:,:,h),hw(:,h),hP(:,:,h), &
-          nin,work%lp,far,nc,near,nout,A,info)
+      call rrq_close_matrix_r64(ikernel,zk,ref,0,1,one,m,tx,group,frame,qhat,nv,hx(:,:,h),hnx(:,:,h),hw(:,h),hP(:,:,h), &
+          nin,work%lp,work%far,nc,near,nout,A,info,work%nclose,work%near_ids,inplace)
       if(info/=0)return
     end do
     end associate
@@ -359,8 +400,9 @@ contains
       nh,start,hm,hids,pself,hself,hx,hnx,hw,hts,hps,hvert,hne,hxbd,hxbd_deriv,hsigma,info)
     type(rrq_tables), intent(in) :: ref
     integer, intent(in) :: npatches
-    integer(int64), intent(in) :: local_start(npatches+1),m
-    integer, intent(in) :: ids(m)
+    integer(int64), intent(in), target :: local_start(npatches+1)
+    integer(int64), intent(in) :: m
+    integer, intent(in), target :: ids(m)
     logical, intent(in), target :: self(m)
     integer, intent(in) :: nv
     real(r64), intent(in), target :: sx(3,nv,npatches),snx(3,nv,npatches),sw(nv,npatches)
@@ -379,7 +421,7 @@ contains
     integer, intent(out) :: hne
     real(r64), pointer, contiguous, intent(out) :: hxbd(:,:,:,:),hxbd_deriv(:,:,:,:),hsigma(:,:,:)
     integer, intent(out) :: info
-    integer, parameter :: maxpanel=8
+    integer, parameter :: maxpanel=16
     real(r64), parameter :: har_angle=40._r64,har_eta=0.20_r64,har_normal_gap=2*sin(har_angle*acos(-1._r64)/360)
     real(r64) :: geo(9+nin,nv,maxpanel)
     real(r64), allocatable :: pieces(:,:,:),more(:,:,:)
@@ -398,8 +440,8 @@ contains
         do b=1,min(npanel(p),2)
           q=merge(i,npanel(p),b==1)
           at=0
-          do j=1,nv
-            do k=1,3
+          do k=1,3
+            do j=1,nv
               at(:,k)=at(:,k)+ref%corners(k,j)*geo(:9,j,q)
             end do
           end do
@@ -445,15 +487,12 @@ contains
 
         halves: block
         real(r64) :: samples(9+nin,nv),t(3,nv)
-        e=longest(i); samples=geo(:,ref%cycle_vr(:,e),i); first=1
-        if(nv==136)then
-          tri=leaf_uv(:,ref%r16%cycle_vertex(:,e),i)
-          first=2*nearest_cut(ref%r16,tri)-1
-        end if
+        e=longest(i); samples=geo(:,ref%cycle_vr(:,e),i); tri=leaf_uv(:,cshift([1,2,3],e-1),i)
+        first=2*nearest_cut(nv,ref%pg%uv,tri)-1
         npanel(p)=npanel(p)+1
         do b=first,first+1
           q=merge(i,npanel(p),b==first)
-          if(nv==136)leaf_uv(:,:,q)=spread(tri(:,1),2,3)+matmul(tri(:,2:3)-spread(tri(:,1),2,2),ref%r16%child_uv(:,:,b))
+          leaf_uv(:,:,q)=tri; leaf_uv(:,merge(3,1,b==first),q)=(1-pg_cuts((b+1)/2))*tri(:,3)+pg_cuts((b+1)/2)*tri(:,1)
           geo(:,:,q)=matmul(samples,transpose(ref%transfer(:,:,b)))
           jac=matmul(ref%cycle_jac(:,:,e),ref%child_jac(:,:,b))
           t=geo(4:6,:,q)
@@ -474,16 +513,16 @@ contains
 
     nh=sum(npanel); hne=ne
     hm=sum(npanel*(local_start(2:)-local_start(:npatches)))
+    if(cuts==0)then
+      start=>local_start; hids=>ids; pself=>self; hself=>self
+      hx=>sx; hnx=>snx; hw=>sw; hts=>rts; hps=>rps; hvert=>r_vert; hxbd=>sxbd; hxbd_deriv=>sxbd_deriv; hsigma=>sigma
+      return
+    end if
     if(associated(work%start))then
       if(size(work%start)<=nh.or.size(work%ids,kind=int64)<hm)deallocate(work%start,work%ids)
     end if
     if(.not.associated(work%start))allocate(work%start(nh+1),work%ids(hm))
     start=>work%start(:nh+1); hids=>work%ids(:hm)
-    if(cuts==0)then
-      start=local_start; hids=ids; pself=>self; hself=>self
-      hx=>sx; hnx=>snx; hw=>sw; hts=>rts; hps=>rps; hvert=>r_vert; hxbd=>sxbd; hxbd_deriv=>sxbd_deriv; hsigma=>sigma
-      return
-    end if
     if(associated(work%hx))deallocate(work%self,work%hx,work%hnx,work%hw,work%hts,work%hps,work%hvert,work%hxbd,work%hxbd_deriv, &
         work%hsigma)
     allocate(work%self(hm,2),work%hx(3,nv,nh),work%hnx(3,nv,nh),work%hw(nv,nh),work%hts(3,nv,nh),work%hps(3,nv,nh), &
@@ -545,17 +584,22 @@ contains
     integer, intent(in) :: nin,nout,na
     type(rrq_work), intent(inout) :: work
     integer, intent(out) :: info
-    integer(int64) :: need(12)
+    integer(int64) :: need(15)
     type(c_ptr) :: p(13)
     info=0
     associate(qa=>ref%qa,k=>ikernel,most=>work%most)
     need=[int(npatches,int64),m,int(ref%pg%n(k),int64),int(nin,int64),int(nout,int64), &
         int(qa%nd(k),int64)*qa%nv*qa%nf(k),int(ref%nback(k),int64),int(merge(qa%nmap(k),qa%nfit(k),na>0),int64), &
-        int(qa%nc(k),int64)*qa%nf(k),int(na,int64),merge(int(qa%nc(k),int64)*qa%nd(k)*qa%nv,0_int64,na>0),int(qa%ng,int64)]
+        int(qa%nc(k),int64)*qa%nf(k),int(na,int64),merge(int(qa%nc(k),int64)*qa%nd(k)*qa%nv,0_int64,na>0), &
+        int(qa%ng,int64),int(ref%nmoment(k),int64),int(ref%pg%nptr(k),int64),0_int64]
+    if(qa%nv==10.and.k==1)need(15)=1+merge(ref%pg%n(k),0,na==0)
     if(all(need<=most).and.associated(work%x))return
     if(associated(work%x).and.all(most>=0))deallocate(work%x,work%nx,work%w,work%rho,work%group,work%frame,work%qhat, &
         work%edge,work%deriv,work%f,work%back,work%fit,work%rfc,work%troot,work%correction,work%weff1,work%weff3,work%weff5, &
-        work%omega,work%uc,work%u,work%far,work%near,work%A)
+        work%moments,work%omega,work%uc,work%u,work%far,work%near,work%A)
+    if(allocated(work%nclose))deallocate(work%nclose,work%near_ids)
+    if(allocated(work%tswap))deallocate(work%tswap,work%wswap)
+    if(allocated(work%mid_ptr))deallocate(work%mid_ptr,work%mid_ids,work%mid_pack)
     if(device/=0)then
       most=-1; nullify(work%x); info=-3
       if(na==0)call rrq_gpu_reserve(k,qa%nv,npatches,m,nin,nout,ref%pg%ngpu(k),ref%nback(k),int(need(9)),qa%ngpu(k),p,info)
@@ -573,24 +617,30 @@ contains
       call c_f_pointer(p(8),work%correction,[int(qa%ncorr,int64),3_int64,m])
       call c_f_pointer(p(12),work%weff1,[ng,3_int64,m]); call c_f_pointer(p(13),work%weff3,[ng,3_int64,m])
       call c_f_pointer(p(8),work%weff5,[ng,3_int64,m])
+      call c_f_pointer(p(9),work%moments,[0_int64,3_int64,m])
       call c_f_pointer(p(9),work%omega,[m]); call c_f_pointer(p(10),work%uc,[need(9),1_int64,m])
       end associate
       return
     end if
     most=max(most,need)
     associate(np=>most(1),mt=>most(2),n=>most(3),nr=>int(qa%nr,int64),ng=>most(12))
+    if(qa%nv==10)allocate(work%tswap(3,mt),work%wswap(ng,3,mt),stat=info)
+    if(info/=0)return
+    if(most(14)>0)then
+      allocate(work%mid_ptr(0:most(14)-1,np),work%mid_ids(mt),work%mid_pack(8,0:most(15)-1,np),stat=info)
+      if(info/=0)return
+    end if
     allocate(work%x(3,n,np),work%nx(3,n,np),work%w(n,np),work%rho(most(4),n,np),work%group(mt),work%frame(13,np),work%qhat(3,np), &
-        work%edge(3,nr,3,np),work%deriv(3,nr,3,np),work%f(most(6),1,1,np),work%back(most(7),mt),work%fit(most(8),np), &
+        work%nclose(np),work%near_ids(mt),work%edge(3,nr,3,np),work%deriv(3,nr,3,np),work%f(most(6),1,1,np),work%back(most(7),mt),work%fit(most(8),np), &
         work%rfc(3,mt),work%troot(3,mt),work%correction(qa%ncorr,3,mt),work%weff1(ng,3,mt),work%weff3(ng,3,mt),work%weff5(ng,3,mt), &
         work%omega(mt),work%uc(most(9),1,mt),work%u(most(5),mt),work%far(most(10),mt),work%near(most(11),mt),work%A(most(10),mt), &
-        stat=info)
+        work%moments(most(13),3,mt),stat=info)
     end associate
     end associate
   end subroutine
 
   subroutine rrq_density_r64(ikernel,zk,ref,device,npatches,local_start,m,tx,group,nv,sx,snx,sw,nin,sigma,work,nd,nf,f,back, &
       info)
-    use lp_helm3d_close_mod, only: lp_helm3d_density_r64
     integer, intent(in) :: ikernel
     complex(r64), intent(in) :: zk
     type(rrq_tables), intent(in) :: ref
@@ -630,10 +680,7 @@ contains
     real(r64) :: c(3),u(3),v(3),e1(3),e2(3),e3(3),lowest,mean,height
     integer :: i,p
     info=0
-    if(device/=0)then
-      if(nv==10)info=-3
-      return
-    end if
+    if(device/=0)return
     do p=1,npatches
       qhat(:,p)=sum(snx(:,:,p),dim=2)
       qhat(:,p)=qhat(:,p)/norm2(qhat(:,p))
@@ -678,10 +725,7 @@ contains
     real(r64), allocatable :: levels(:,:)
     integer :: e,g,i,k,n,first,last,p
     info=0
-    if(device/=0)then
-      if(nv==10)info=-3
-      return
-    end if
+    if(device/=0)return
     associate(l=>ref%linepot)
     g=l%nroot
     if(ne/=0.and.ne/=g.and.ne/=nr)info=-2
@@ -711,11 +755,11 @@ contains
         edge(:,:g,e,p)=base(:,first:last); deriv(:,:g,e,p)=tangent(:,first:last)
 #ifdef RRQ_ORDER4
         if(l%swap>0)then
-          do i=1,l%level-g
+          do i=1,8
             u=0; v=0
-            do k=1,g
-              u=u+ref%r4%hermite5(i,k)*base(:,first+k-1)+ref%r4%hermite5(i,g+k)*tangent(:,first+k-1)
-              v=v+ref%r4%dhermite5(i,k)*base(:,first+k-1)+ref%r4%dhermite5(i,g+k)*tangent(:,first+k-1)
+            do k=1,4
+              u=u+ref%r4%hermite8(i,k)*base(:,first+k-1)+ref%r4%hermite8(i,4+k)*tangent(:,first+k-1)
+              v=v+ref%r4%dhermite8(i,k)*base(:,first+k-1)+ref%r4%dhermite8(i,4+k)*tangent(:,first+k-1)
             end do
             edge(:,g+i,e,p)=u; deriv(:,g+i,e,p)=v
           end do
@@ -734,7 +778,8 @@ contains
     end associate
   end subroutine
 
-  subroutine rrq_close_r64(ikernel,ref,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info)
+  subroutine rrq_close_r64(ikernel,ref,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info, &
+      nclose,near_ids)
     integer, intent(in) :: ikernel
     type(rrq_tables), intent(in) :: ref
     integer, intent(in) :: device,npatches
@@ -745,7 +790,8 @@ contains
     real(r64), intent(in) :: uc(nc,nf,m),back(ref%nback(ikernel),m)
     integer, intent(in) :: nout
     real(r64), intent(inout) :: pot(nout,m)
-    integer, intent(out) :: info
+    integer, intent(inout) :: info
+    integer(int64), optional, intent(in) :: nclose(npatches),near_ids(m)
     integer, parameter :: hrow(6)=[1,1,1,2,2,3],hcol(6)=[1,2,3,2,3,3]
     integer, parameter :: scale(13)=[0,0,-1,1,2, 0,-1,0,1, 0,-1,0,1]
     real(r64) :: rot(3,3),h(3,3),z(3,2),dz(3,2),factor
@@ -759,10 +805,16 @@ contains
     do p=1,npatches
       rot(:,1)=frame(1:3,p); rot(:,2)=frame(4:6,p); rot(:,3)=frame(7:9,p)
       factor=frame(13,p)**scale(ikernel)
-      k=local_start(p)-1
-      do j=local_start(p),local_start(p+1)-1
-        if(group(j)<3)cycle
-        k=k+1
+      j=local_start(p)-1
+      do k=local_start(p),local_start(p+1)-1
+        if(present(near_ids))then
+          if(k==local_start(p)+nclose(p))exit
+          j=near_ids(k)
+        else
+          i=findloc(group(j+1:local_start(p+1)-1)>=3,.true.,dim=1)
+          if(i==0)exit
+          j=j+i
+        end if
         if(rrq_helm(ikernel))then
           z=0; dz=0; b=nout
           if(nc==4)then
@@ -806,10 +858,7 @@ contains
   end subroutine
 
   subroutine rrq_close_matrix_r64(ikernel,zk,ref,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P,nin, &
-      work,far,nc,near,nout,A,info)
-    use lp_helm3d_close_mod, only: lp_helm3dsdlp_closepanel_r64, lp_helm3dslpn_split_r64, lp_helm3ddlpn_split_r64, &
-        lp8_helm3ddlp_split_r64, lp8_helm3dslp_split_r64, lp8_helm3dslpn_split_r64, lp8_helm3ddlpn_split_r64, &
-        lp4_helm3ddlp_split_r64, lp4_helm3dslp_split_r64, lp4_helm3dslpn_split_r64, lp4_helm3ddlpn_split_r64
+      work,far,nc,near,nout,A,info,nclose,near_ids,inplace)
     integer, intent(in) :: ikernel
     complex(r64), intent(in) :: zk
     type(rrq_tables), intent(in) :: ref
@@ -828,21 +877,40 @@ contains
     real(r64), intent(in) :: near(nc,ref%qa%nd(ikernel),nv,m)
     integer, intent(in) :: nout
     real(r64), intent(inout) :: A(nout*nin*nv/merge(2,1,rrq_helm(ikernel))*m)
-    integer, intent(out) :: info
+    integer, intent(inout) :: info
+    integer(int64), optional, intent(in) :: nclose(npatches),near_ids(m)
+    logical, optional, intent(in) :: inplace
     integer, parameter :: batch=128
     integer, parameter :: hrow(6)=[1,1,1,2,2,3],hcol(6)=[1,2,3,2,3,3]
     integer, parameter :: scale(13)=[0,0,-1,1,2, 0,-1,0,1, 0,-1,0,1]
     real(r64), allocatable :: rows(:),turned(:),lap(:)
     complex(r64), allocatable :: z(:)
-    real(r64) :: rot(3,3),turn(6,6),factor,weight(nv),b(3,3),v(4),txc(3,batch)
+    real(r64) :: rot(3,3),turn(6,6),factor,b(3,3),v(4),txc(3,batch)
     integer(int64) :: at,first,i,j,k,ld,mt,row
     integer :: c,d,l,nd,nt,q,s,ids(batch)
-    logical :: cut
+    logical :: cut,started
     real(r64), parameter :: eye(3,3)=reshape([1,0,0, 0,1,0, 0,0,1],[3,3])
     external :: dgemm
     info=-3
     if(device/=0)return
     info=0
+    started=.false.
+    if(present(inplace))started=inplace
+    if(started)then
+      info=-1
+      if(.not.ref%inplace(ikernel).or..not.present(nclose).or..not.present(near_ids))return
+      info=0
+      do q=1,npatches
+        first=local_start(q); mt=local_start(q+1)-first
+        do l=1,nv
+          at=(nv-1)*(first-1)+mt*(l-1)
+          do k=first,first+nclose(q)-1
+            A(at+near_ids(k))=near(1,1,l,k)
+          end do
+        end do
+      end do
+      return
+    end if
     nd=ref%qa%nd(ikernel); s=nout*nd*nv
     allocate(rows(s*batch),turned(s*batch))
     if(rrq_helm(ikernel))allocate(lap(nc*nv*batch),z(nout/2*nv*batch))
@@ -851,14 +919,10 @@ contains
       if(mt==0)cycle
       k=first-1
       cut=sum(abs(P(:,:,q)))/=nv.or.any([(P(l,l,q)/=1,l=1,nv)])
-      weight=1
-      if(nv==36.and.any(ikernel==[2,3,7,8,11,12]))weight=sw(:,q)/ref%vr_w
       if(cut)then
-        call dgemm('N','T',int(ld),nv,nv,1._r64,far(at+1),int(ld),spread(weight,1,nv)*P(:,:,q),nv,1._r64,A(at+1),int(ld))
+        call dgemm('N','T',int(ld),nv,nv,1._r64,far(at+1),int(ld),P(1,1,q),nv,1._r64,A(at+1),int(ld))
       else
-        do l=1,nv
-          A(at+ld*(l-1)+1:at+ld*l)=A(at+ld*(l-1)+1:at+ld*l)+weight(l)*far(at+ld*(l-1)+1:at+ld*l)
-        end do
+        A(at+1:at+ld*nv)=A(at+1:at+ld*nv)+far(at+1:at+ld*nv)
       end if
 
       rot(:,1)=frame(1:3,q); rot(:,2)=frame(4:6,q); rot(:,3)=frame(7:9,q)
@@ -882,6 +946,16 @@ contains
           j=j+1
         end do
         if(nt==0)exit
+        if(nv==10.and.ikernel==1.and..not.cut)then
+          do l=1,nv
+            do i=1,nt
+              row=at+mt*(l-1)+ids(i)
+              A(row)=A(row)+near(1,1,l,k+i)
+            end do
+          end do
+          k=k+nt
+          cycle
+        end if
         if(rrq_helm(ikernel))then
           do l=1,nv
             do i=1,nt

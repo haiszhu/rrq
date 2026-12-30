@@ -1,7 +1,8 @@
 
 #include "laplace_backend.h"
-#include "compensated_sum.h"
 #include "geometry.h"
+
+typedef __m256d vec;
 
 // Two four-target vectors reuse each source. Repeat a valid coordinate in
 // unused lanes and write only the requested components of real targets.
@@ -9,7 +10,6 @@ static inline __attribute__((always_inline))
 int derivatives(size_t m, const double *tx, size_t n, const double *sx, const double *sn,
                 const double *q, const double *sigma, double *single, double *dual, double *hessian)
 {
-    typedef __m256d vec;
     const double factor = 3.0 / (4.0 * M_PI);
     for (size_t t = 0; t < m; t += 8) {
         vec target[2][3];
@@ -78,113 +78,79 @@ int derivatives(size_t m, const double *tx, size_t n, const double *sx, const do
     return 1;
 }
 
-// Direct differences handle centered-distance retries and four-target tails.
-static inline int evaluate(size_t m, const double *tx, size_t n, const double *sx, const double *sn,
-                           const double *q, double *single, double *double_layer)
+// r2^(-power/2) for power 1 or 3: the RSQRTPS estimate v, with e = 1 - r2 v^2 at most 7.4e-4, times the
+// series of (1-e)^(-power/2). Its term in e^5 is spread over those in e and e^3, which leaves 4e-17.
+static inline vec inverse_power(vec r2, int power)
 {
-    const __m256d one = _mm256_set1_pd(1.0);
-    for (size_t t = 0; t < m; t += 4) {
-        __m256d target[3];
-        for (int a = 0; a < 3; ++a) {
-            const double *r = tx + 3*t+a;
-            target[a] = _mm256_setr_pd(r[0], r[3], r[6], r[9]);
-        }
-        compensated_sum s = {0}, d = {0};
-        for (size_t j = 0; j < n; ++j) {
-            __m256d x = target[0]-sx[3*j], y = target[1]-sx[3*j+1], z = target[2]-sx[3*j+2];
-            __m256d rr = _mm256_fmadd_pd(z,z,_mm256_fmadd_pd(y,y,x*x));
-            if (_mm256_movemask_pd(_mm256_cmp_pd(rr, _mm256_set1_pd(0x1p-100), _CMP_LT_OQ))) return 0;
-            __m256d inv = one / _mm256_sqrt_pd(rr), w = q[j]*inv;
-            if (single) compensated_add(&s, w);
-            if (double_layer) {
-                __m256d dot = _mm256_fmadd_pd(z*inv, _mm256_set1_pd(sn[3*j+2]),
-                              _mm256_fmadd_pd(y*inv, _mm256_set1_pd(sn[3*j+1]), (x*inv)*sn[3*j]));
-                compensated_add(&d, (w*inv)*dot);
-            }
-        }
-        if (single) _mm256_storeu_pd(single+t, s.sum);
-        if (double_layer) _mm256_storeu_pd(double_layer+t, d.sum);
-    }
-    return 1;
+    const double E2 = 7.4e-4*7.4e-4, c5 = power == 3 ? 2.70703125 : 0.24609375;
+    const vec one = _mm256_set1_pd(1.0);
+    vec v = _mm256_cvtps_pd(_mm_rsqrt_ps(_mm256_cvtpd_ps(r2))), v2 = v*v, e = _mm256_fnmadd_pd(r2, v2, one);
+    vec s = _mm256_set1_pd(power == 3 ? 2.4609375 : 0.2734375);
+    s = _mm256_fmadd_pd(s, e, _mm256_set1_pd((power == 3 ? 2.1875 : 0.3125) + 1.25*c5*E2));
+    s = _mm256_fmadd_pd(s, e, _mm256_set1_pd(power == 3 ? 1.875 : 0.375));
+    s = _mm256_fmadd_pd(s, e, _mm256_set1_pd((power == 3 ? 1.5 : 0.5) - 0.3125*c5*E2*E2));
+    s = _mm256_fmadd_pd(s, e, one);
+    return power == 3 ? v*(v2*s) : v*s;
 }
 
-// Two AVX2 vectors share each packed source. As in the NEON tile, center
-// the geometry on the patch and fold the density into the source normal.
-static int value8(size_t m, const double *tx, size_t n, const double *sx, const double *sn,
-                  const double *q, double *single, double *double_layer)
+// Two AVX2 vectors of targets share each source, with the density folded into its normal. The last
+// targets repeat one in the unused lanes. A distance below the range of the estimate gives a sum that
+// is not finite, and then the result is 0.
+static inline __attribute__((always_inline))
+int potentials(size_t m, const double *tx, size_t n, const double *sx, const double *sn,
+               const double *q, double *single, double *double_layer)
 {
-    enum { block = 384 };  // 24 KiB of packed sources.
+    enum { block = 512 };  // 32 KiB of packed sources.
     _Alignas(64) double g[block][8];
-    double origin[3] = {0};
-    for (size_t j = 0; j < n; ++j)
-        for (int k = 0; k < 3; ++k) origin[k] += sx[3*j+k];
-    for (int k = 0; k < 3; ++k) origin[k] /= n;
-
+    int bad = 0;
     for (size_t lo = 0; lo < n; lo += block) {
         size_t count = n-lo < block ? n-lo : block;
         for (size_t j = 0; j < count; ++j) {
-            size_t k = 3*(lo+j);
-            double x = sx[k]-origin[0], y = sx[k+1]-origin[1], z = sx[k+2]-origin[2];
-            double *f = g[j];
-            f[0] = -2*x; f[1] = -2*y; f[2] = -2*z; f[3] = x*x + y*y + z*z;
-            if (double_layer) {
-                for (int a = 0; a < 3; ++a) f[4+a] = q[lo+j]*sn[k+a];
-                f[7] = -(x*f[4] + y*f[5] + z*f[6]);
+            for (int a = 0; a < 3; ++a) {
+                g[j][a] = sx[3*(lo+j)+a];
+                if (double_layer) g[j][4+a] = q[lo+j]*sn[3*(lo+j)+a];
             }
+            g[j][3] = q[lo+j];
         }
-
         for (size_t t = 0; t < m; t += 8) {
-            __m256d x[2], y[2], z[2], tt[2], limit[2], s[2] = {0}, d[2] = {0};
-            for (int i = 0; i < 2; ++i) {
-                const double *r = tx + 3*(t+4*i);
-                x[i] = _mm256_setr_pd(r[0], r[3], r[6], r[9]) - origin[0];
-                y[i] = _mm256_setr_pd(r[1], r[4], r[7], r[10]) - origin[1];
-                z[i] = _mm256_setr_pd(r[2], r[5], r[8], r[11]) - origin[2];
-                tt[i] = x[i]*x[i] + y[i]*y[i] + z[i]*z[i];
-                limit[i] = tt[i]*0x1p-6 + 0x1p-100;
-                if (lo && single) s[i] = _mm256_loadu_pd(single+t+4*i);
-                if (lo && double_layer) d[i] = _mm256_loadu_pd(double_layer+t+4*i);
-            }
-            #pragma GCC unroll 2
+            const size_t left = m-t < 8 ? m-t : 8;
+            _Alignas(32) double c[5][8] = {0};
+            for (size_t i = 0; i < 8; ++i)
+                for (int a = 0; a < 3; ++a) c[a][i] = tx[3*(t + (i < left ? i : 0))+a];
+            vec s[2] = {0}, d[2] = {0};
+            #pragma GCC unroll 3
             for (size_t j = 0; j < count; ++j) {
                 const double *f = g[j];
                 #pragma GCC unroll 2
                 for (int i = 0; i < 2; ++i) {
-                    __m256d r2 = tt[i] + f[3];
-                    r2 = _mm256_fmadd_pd(x[i], _mm256_set1_pd(f[0]), r2);
-                    r2 = _mm256_fmadd_pd(y[i], _mm256_set1_pd(f[1]), r2);
-                    r2 = _mm256_fmadd_pd(z[i], _mm256_set1_pd(f[2]), r2);
-                    // Retry with direct differences if centering risks cancellation
-                    // or the reciprocal-square-root seed would be out of range.
-                    if (_mm256_movemask_pd(_mm256_or_pd(_mm256_cmp_pd(r2, limit[i], _CMP_LT_OQ),
-                            _mm256_cmp_pd(r2, _mm256_set1_pd(0x1p126), _CMP_GT_OQ)))) return 0;
-
-                    // Overlap FP64 division and sqrt for one source with an RSQRTPS
-                    // seed and three FP64 Newton steps for the other.
-                    __m256d inv;
-                    if ((j & 1) == 0) {
-                        inv = _mm256_set1_pd(1.0) / _mm256_sqrt_pd(r2);
-                    } else {
-                        inv = _mm256_cvtps_pd(_mm_rsqrt_ps(_mm256_cvtpd_ps(r2)));
-                        for (int k = 0; k < 3; ++k)
-                            inv *= _mm256_fnmadd_pd(0.5*r2, inv*inv, _mm256_set1_pd(1.5));
+                    vec x = _mm256_load_pd(c[0]+4*i)-f[0], y = _mm256_load_pd(c[1]+4*i)-f[1], z = _mm256_load_pd(c[2]+4*i)-f[2];
+                    vec r2 = _mm256_fmadd_pd(z, z, _mm256_fmadd_pd(y, y, x*x));
+                    // Division and square root have their own unit: one source of three goes there.
+                    vec root = r2;
+                    if (j%3 == 0) root = _mm256_sqrt_pd(r2);
+                    if (single) {
+                        vec inv = j%3 ? inverse_power(r2, 1) : (vec)(1.0/root);
+                        s[i] = _mm256_fmadd_pd(_mm256_set1_pd(f[3]), inv, s[i]);
                     }
-                    if (single) s[i] = _mm256_fmadd_pd(_mm256_set1_pd(q[lo+j]), inv, s[i]);
                     if (double_layer) {
-                        __m256d dot = _mm256_fmadd_pd(x[i], _mm256_set1_pd(f[4]), _mm256_set1_pd(f[7]));
-                        dot = _mm256_fmadd_pd(y[i], _mm256_set1_pd(f[5]), dot);
-                        dot = _mm256_fmadd_pd(z[i], _mm256_set1_pd(f[6]), dot);
-                        d[i] = _mm256_fmadd_pd(dot, inv*inv*inv, d[i]);
+                        vec dot = _mm256_fmadd_pd(z, _mm256_set1_pd(f[6]), _mm256_fmadd_pd(y, _mm256_set1_pd(f[5]), x*f[4]));
+                        if (j%3) d[i] = _mm256_fmadd_pd(dot, inverse_power(r2, 3), d[i]);
+                        else d[i] += dot/(r2*root);
                     }
                 }
             }
             for (int i = 0; i < 2; ++i) {
-                if (single) _mm256_storeu_pd(single+t+4*i, s[i]);
-                if (double_layer) _mm256_storeu_pd(double_layer+t+4*i, d[i]);
+                bad |= _mm256_movemask_pd(_mm256_cmp_pd(s[i]-s[i], d[i]-d[i], _CMP_NEQ_UQ));
+                _mm256_store_pd(c[3]+4*i, s[i]);
+                _mm256_store_pd(c[4]+4*i, d[i]);
+            }
+            for (size_t i = 0; i < left; ++i) {
+                if (single) single[t+i] = (lo ? single[t+i] : 0) + c[3][i];
+                if (double_layer) double_layer[t+i] = (lo ? double_layer[t+i] : 0) + c[4][i];
             }
         }
     }
-    return 1;
+    return !bad;
 }
 
 int lp16_laplace_avx2(size_t m, const double *tx, size_t n, const double *sx, const double *sn,
@@ -195,15 +161,9 @@ int lp16_laplace_avx2(size_t m, const double *tx, size_t n, const double *sx, co
         if (!double_layer) return derivatives(m, tx, n, sx, sn, q, NULL, single, NULL, NULL);
         return derivatives(m, tx, n, sx, sn, q, NULL, single, double_layer, NULL);
     }
-    size_t full = m/8*8;
-    if (full && value8(full, tx, n, sx, sn, q, single, double_layer)) {
-        if (full == m) return 1;
-        m -= full;
-        tx += 3*full;
-        if (single) single += full;
-        if (double_layer) double_layer += full;
-    }
-    return evaluate(m, tx, n, sx, sn, q, single, double_layer);
+    if (!single) return potentials(m, tx, n, sx, sn, q, NULL, double_layer);
+    if (!double_layer) return potentials(m, tx, n, sx, sn, q, single, NULL);
+    return potentials(m, tx, n, sx, sn, q, single, double_layer);
 }
 
 // Each lane accumulates one target in source order. Output is xx, xy, xz, yy, yz, zz.

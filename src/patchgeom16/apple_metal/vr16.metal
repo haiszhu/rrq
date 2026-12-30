@@ -58,7 +58,7 @@ static inline float2 store(Pair v)
 // The levels: nodes, the balls of each, and the kernel's first level, as group has it, and its last.
 struct Rule {
     int nodes[levels], groups[levels];
-    int first, last;
+    int first, last, ikernel;
 };
 
 // Step 1: x(3,R), nx(3,R) and w(R) of a patch, from the positions sx and the tangents du and dv at its 136 nodes, by
@@ -66,12 +66,10 @@ struct Rule {
 kernel void upsample16(const device float2 *sx [[buffer(0)]], const device float2 *du [[buffer(1)]],
                        const device float2 *dv [[buffer(2)]], const device float2 *p [[buffer(3)]],
                        const device float2 *weight [[buffer(4)]], device float2 *x [[buffer(5)]],
-                       device float2 *nx [[buffer(6)]], device float2 *w [[buffer(7)]], constant Rule &rule [[buffer(8)]],
-                       threadgroup float2 *source [[threadgroup(0)]], uint patch [[threadgroup_position_in_grid]],
+                       device float2 *nx [[buffer(6)]], device float2 *w [[buffer(7)]], constant int *nodes [[buffer(8)]],
+                       const device int *offsets [[buffer(9)]], threadgroup float2 *source [[threadgroup(0)]], uint patch [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]])
 {
-    int rows = 0;
-    for (int l = 0; l < levels; ++l) rows += rule.nodes[l];
     for (int i = int(lane); i < 3 * vr; i += int(threads)) {
         const int from = 3 * vr * int(patch) + i, c = i % 3, k = i / 3;
         source[9 * k + c] = sx[from];
@@ -79,29 +77,32 @@ kernel void upsample16(const device float2 *sx [[buffer(0)]], const device float
         source[9 * k + 6 + c] = dv[from];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int row = int(lane); row < rows; row += int(threads)) {
-        int level = 0, before = 0;
-        while (row >= before + rule.nodes[level]) before += rule.nodes[level++];
-        const device float2 *a = p + vr * before + (row - before);
-        Pair geo[9];
-        for (int c = 0; c < 9; ++c) geo[c] = Pair{0, 0};
-        for (int k = 0; k < vr; ++k) {
-            const Pair value = load(a[rule.nodes[level] * k]);
-            for (int c = 0; c < 9; ++c) geo[c] = geo[c] + value * load(source[9 * k + c]);
+    int before = 0;
+    for (int level = 0; level < levels; before += nodes[level++]) {
+        const int start = offsets[levels * patch + level];
+        if (start < 0) continue;
+        for (int row = int(lane); row < nodes[level]; row += int(threads)) {
+            const device float2 *a = p + vr * before + row;
+            Pair geo[9];
+            for (int c = 0; c < 9; ++c) geo[c] = Pair{0, 0};
+            for (int k = 0; k < vr; ++k) {
+                const Pair value = load(a[nodes[level] * k]);
+                for (int c = 0; c < 9; ++c) geo[c] = geo[c] + value * load(source[9 * k + c]);
+            }
+            const thread Pair *u = geo + 3, *v = geo + 6;
+            Pair n[3], square = Pair{0, 0};
+            for (int c = 0; c < 3; ++c) {
+                n[c] = u[(c + 1) % 3] * v[(c + 2) % 3] - u[(c + 2) % 3] * v[(c + 1) % 3];
+                square = square + n[c] * n[c];
+            }
+            const Pair jacobian = root(square), inverse = reciprocal(jacobian);
+            const int at = start + row;
+            for (int c = 0; c < 3; ++c) {
+                x[3 * at + c] = store(geo[c]);
+                nx[3 * at + c] = store(n[c] * inverse);
+            }
+            w[at] = store(jacobian * load(weight[before + row]));
         }
-        const thread Pair *u = geo + 3, *v = geo + 6;
-        Pair n[3], square = Pair{0, 0};
-        for (int c = 0; c < 3; ++c) {
-            n[c] = u[(c + 1) % 3] * v[(c + 2) % 3] - u[(c + 2) % 3] * v[(c + 1) % 3];
-            square = square + n[c] * n[c];
-        }
-        const Pair jacobian = root(square), inverse = reciprocal(jacobian);
-        const int at = rows * int(patch) + row;
-        for (int c = 0; c < 3; ++c) {
-            x[3 * at + c] = store(geo[c]);
-            nx[3 * at + c] = store(n[c] * inverse);
-        }
-        w[at] = store(jacobian * load(weight[row]));
     }
 }
 
@@ -113,33 +114,38 @@ static inline float3 point(const device float2 *x, int i)
 // Step 2, by the high floats. Each level has a few subregions, with one ball each. A target takes the first level whose
 // balls all exclude it: group is 3 near the patch, 4 on it, and level l is l + first - 1. counts has the targets of
 // the four levels, then those near and on the patch.
-kernel void route16(const device float2 *x [[buffer(0)]], const device float2 *w [[buffer(1)]],
-                    const device int *offsets [[buffer(2)]], const device int *types [[buffer(3)]],
-                    const device int *start [[buffer(4)]], const device float2 *tx [[buffer(5)]],
-                    const device int *self [[buffer(6)]], device int *group [[buffer(7)]],
-                    device atomic_int *counts [[buffer(8)]], constant Rule &rule [[buffer(9)]],
+kernel void route16(const device float2 *x [[buffer(0)]], const device int *start [[buffer(1)]],
+                    const device float2 *tx [[buffer(2)]], const device int *self [[buffer(3)]],
+                    device int *group [[buffer(4)]], device atomic_int *counts [[buffer(5)]],
+                    constant Rule &rule [[buffer(6)]], constant char4 *cells [[buffer(7)]],
                     uint patch [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
                     uint threads [[threads_per_threadgroup]])
 {
-    threadgroup float4 ball[64];
-    int rows = 0, balls = 0;
-    for (int l = 0; l < levels; ++l) {
-        rows += rule.nodes[l];
-        balls += rule.groups[l];
-    }
-    x += 3 * rows * int(patch);
-    w += rows * int(patch);
-    for (int k = int(lane); k < balls; k += int(threads)) {
-        float3 c = 0;
-        float area = 0, r2 = 0;
-        for (int i = offsets[k]; i < offsets[k + 1]; ++i) {
-            c += w[i].x * point(x, i);
-            area += w[i].x;
+    threadgroup float4 ball[44];
+    const float3 a = point(x, 3 * patch), b = point(x, 3 * patch + 1), d = point(x, 3 * patch + 2);
+    const float area = 0.5f * length(cross(b - a, d - a));
+    const bool stokes3 = rule.ikernel >= 10 && rule.ikernel <= 12;
+    if (lane == 0) {
+        const float3 c = (a + b + d) / 3.0f, z[3] = {a - c, b - c, d - c};
+        const float factor = rule.ikernel == 1 ? 1.4f : stokes3 ? 1.5f : 1.35f;
+        float r2 = area;
+        for (int k = 0; k < 3; ++k) {
+            r2 = max(r2, length_squared(z[k]));
+            const float3 h = (5.0f / 12.0f) * z[k];
+            const float inner = max(max(area / 6.0f, length_squared(z[k] - h)),
+                max(length_squared(h + 0.5f * z[(k + 1) % 3]), length_squared(h + 0.5f * z[(k + 2) % 3])));
+            ball[k + 1] = float4(c + h, factor * factor * inner);
         }
-        c /= area;
-        for (int i = offsets[k]; i < offsets[k + 1]; ++i) r2 = max(r2, length_squared(point(x, i) - c));
-        if (types[k] == 1) area *= 0.5f; // a square subregion
-        ball[k] = float4(c, 1.4f * 1.4f * max(r2, area));
+        ball[0] = float4(c, 1.4f * 1.4f * r2);
+    }
+    if (rule.last > 2 && lane < 40) {
+        const char4 t = cells[lane];
+        const float3 u = (b - a) / 16.0f, v = (d - a) / 16.0f;
+        const float3 h = (u + v) / (t.w ? 2.0f : 3.0f);
+        const float r2 = max(max(area / 256.0f, length_squared(h)),
+                             max(length_squared(u - h), length_squared(v - h)));
+        const float scale = (stokes3 && lane < 10 ? 1.35f : 1.4f) * t.z;
+        ball[lane + 4] = float4(a + float(t.x)*u + float(t.y)*v + float(t.z)*h, scale*scale*r2);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int j = start[patch] + int(lane); j < start[patch + 1]; j += int(threads)) {
