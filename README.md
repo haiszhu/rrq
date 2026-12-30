@@ -40,21 +40,22 @@ kdtree_compile
 
 ## References
 1. Hai Zhu, and Shravan Veerapaneni. 2022. “High-Order Close Evaluation of Laplace Layer Potentials: A Differential Geometric Approach.” *SIAM Journal on Scientific Computing*.
-2. Shidong Jiang, and Hai Zhu. 2024. “Recursive reduction quadrature for the evaluation of Laplace layer potentials in three dimensions.” *arXiv preprint arXiv:2411.08342*.
+2. Shidong Jiang, and Hai Zhu. 2026. “Recursive reduction quadrature for the evaluation of Laplace layer potentials in three dimensions.” *Communications on Pure and Applied Mathematics*.
 
 ## Supported kernels
 
-- A set of kernels: $\mathcal{K}=\lbrace\Delta u=0;\ (\Delta+k^2)u=0;\ \mu\Delta\mathbf{u}-\nabla p=0,\ \nabla \cdot\mathbf{u}=0\rbrace\times\lbrace\mathcal{S},\mathcal{D},\mathcal{S}',\mathcal{D}'\rbrace$
-
-- rrq: $\mathcal{K}_{\mathrm{rrq}}=\lbrace\Delta u=0\rbrace\times\lbrace\mathcal{S},\mathcal{D}\rbrace\subsetneq\mathcal{K}$
-
 - rrq16: $\mathcal{K}_{\mathrm{rrq16}}=\lbrace\Delta u=0;\ (\Delta+k^2)u=0;\ \mu\Delta\mathbf{u}-\nabla p=0,\ \nabla \cdot\mathbf{u}=0\rbrace\times\lbrace\mathcal{S},\mathcal{D},\mathcal{S}',\mathcal{D}'\rbrace$
 
-- wish list: $\mathcal{K}\setminus\mathcal{K}_{\mathrm{rrq}}$ and complexification
+- rrq8: $\mathcal{K}_{\mathrm{rrq8}}=\lbrace\Delta u=0;\ (\Delta+k^2)u=0;\ \mu\Delta\mathbf{u}-\nabla p=0,\ \nabla \cdot\mathbf{u}=0\rbrace\times\lbrace\mathcal{S},\mathcal{D},\mathcal{S}',\mathcal{D}'\rbrace$
 
-Development is ongoing and the wish-list kernels will certainly be implemented if they can be done, though no timeline is fixed given my limited bandwidth.
+- rrq4: $\mathcal{K}_{\mathrm{rrq4}}=\lbrace\Delta u=0;\ (\Delta+k^2)u=0;\ \mu\Delta\mathbf{u}-\nabla p=0,\ \nabla \cdot\mathbf{u}=0\rbrace\times\lbrace\mathcal{S},\mathcal{D},\mathcal{S}',\mathcal{D}'\rbrace$
 
-There are three main components, and I would appreciate help on any of them: kernel-splitting, line quadrature, and quaternion approximation. 
+- wish list: unified pipeline and complexification, different orders to take advantage of different hardware features
+
+Development is ongoing and the wish-list kernels will certainly be implemented if they can be done.
+
+There are three main components, and I would appreciate help on any of them: kernel-splitting, line quadrature, and quaternion approximation. Each component has been broken down into smaller modules to improve readability, 
+simplify algorithm, and implementation optimization (mostly with LLM assistance).
 
 The underlying ideas are largely intuitive, but the implementation details can be a bit involved unfortunately. Some rely on established literature, some introduce new ingredients, some are not used off the shelf but adapted to the specific needs of rrq, and a few still require fixes, which are planned. For example, the local-to-local translation operator is adapted from [FMM3D](https://github.com/flatironinstitute/FMM3D), and the singularity-swap line quadrature is adaptived from the [linequad](https://github.com/ludvigak/linequad).
 
