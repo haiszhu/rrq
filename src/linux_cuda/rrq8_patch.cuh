@@ -106,7 +106,7 @@ __device__ inline int pair_row(const Tables<T>& tab,const Patch<T>& p,const T *t
     if constexpr(stokes(kernel)) qa8::sto3d_rows<T,A,layer>(local(f),maps,x,a,lap,w,row);
     else if constexpr(helmholtz(kernel)) {
         const T y[3]={T(target[0]-f.center[0]),T(target[1]-f.center[1]),T(target[2]-f.center[2])};
-        lp8::helm3d_rows<T,kernel>(y,f.y,f.normal,f.weight,wave,lap,row);
+        lp8::helm3d_rows<T,kernel,nv>(y,f.y,f.normal,f.weight,wave,lap,row);
     } else for(int k=0;k<qa8::rows(layer);++k) for(int j=0;j<nv;++j) row[size_t(k)*nv+j]=A(lap[k][j]);
     return failures;
 }

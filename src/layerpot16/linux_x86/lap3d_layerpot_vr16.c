@@ -29,10 +29,10 @@ static int coordinates_in_range(const double *coordinates, size_t n)
 {
     size_t j = 0;
     for (; j+4 <= 3*n; j += 4)
-        if (_mm256_movemask_pd(invalid_scale(_mm256_loadu_pd(coordinates+j), 0x1p80))) return 0;
+        if (_mm256_movemask_pd(invalid_scale(_mm256_loadu_pd(coordinates+j), 0x1p60))) return 0;
     for (; j < 3*n; ++j) {
         double magnitude = fabs(coordinates[j]);
-        if (!(magnitude <= 0x1p80) || (magnitude != 0 && magnitude < 0x1p-100)) return 0;
+        if (!(magnitude <= 0x1p60) || (magnitude != 0 && magnitude < 0x1p-100)) return 0;
     }
     return 1;
 }
@@ -64,22 +64,17 @@ static int run_laplace(lp16_laplace_kernel *scalar, int gradient, int64_t m, con
                        const double *rho, double *single, double *double_layer)
 {
     if (!lp16_valid_counts(m, n, 3 * sizeof(double))) return 2;
-    if (m < 4 || n < 16 || (!single && !double_layer) || !lp16_x86_avx2_enabled() ||
+    if (!n || (!single && !double_layer) || !lp16_x86_avx2_enabled() ||
         !coordinates_in_range(tx, m) || !coordinates_in_range(sx, n) ||
         (double_layer && !coordinates_in_range(sn, n))) {
         return scalar(m, tx, n, sx, sn, sw, rho, single, double_layer);
     }
 
-    size_t vector_targets = (size_t)m / 4 * 4;
     double *q = malloc((size_t)n * sizeof(*q));
     int completed = q && pack_weights(n, sw, rho, q) &&
-        lp16_laplace_avx2(vector_targets, tx, n, sx, sn, q, single, double_layer, gradient);
+        lp16_laplace_avx2(m, tx, n, sx, sn, q, single, double_layer, gradient);
     free(q);
-    if (!completed) return scalar(m, tx, n, sx, sn, sw, rho, single, double_layer);
-
-    size_t offset = vector_targets * (gradient ? 3 : 1);
-    return scalar(m - (int64_t)vector_targets, tx + 3*vector_targets, n, sx, sn, sw, rho,
-                  single ? single + offset : NULL, double_layer ? double_layer + offset : NULL);
+    return completed ? 0 : scalar(m, tx, n, sx, sn, sw, rho, single, double_layer);
 }
 
 int lp16_lap3d_backend_r64(int64_t m, const double *tx, int64_t n, const double *sx,

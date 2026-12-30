@@ -540,6 +540,9 @@ static inline void interpolate_pass(const device Region *regions, const device u
                                     threadgroup Pair *density, uint3 group, uint self, uint3 size)
 {
     const uint patch = group.x * PATCHES64, level = group.y, part = group.z;
+    bool occupied = false;
+    for (uint k = 0; k < PATCHES64; ++k) occupied |= regions[levels * (patch + k) + level].count != 0;
+    if (!occupied) return;
     for (uint e = self; e < vr * PATCHES64; e += size.x) {
         const uint k = e % PATCHES64;
         density[e] = regions[levels * (patch + k) + level].count

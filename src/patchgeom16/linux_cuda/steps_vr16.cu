@@ -68,7 +68,7 @@ int pg16_gpu_interpolate_r64(void *batch)
     const size_t P=g.patches,n=P*g.R;
     if(!reserve(g.x,3*n) || !reserve(g.nx,3*n) || !reserve(g.w,n)) return -7;
     orient<<<(g.patches+31)/32,32>>>(g.patches,g.snx,g.du,g.dv,g.summary);
-    upsample<<<g.patches,256>>>(layout_of(g),g.sx,g.du,g.dv,g.interp,g.weight,g.x,g.nx,g.w,g.summary);
+    upsample<<<g.patches,256>>>(layout_of(g),g.sx,g.du,g.dv,g.interp,g.weight,g.x,g.nx,g.w,g.summary,g.regions);
     return started();
 }
 
@@ -79,7 +79,7 @@ int pg16_gpu_route_r64(void *batch)
     auto& g=*static_cast<rrq16::Batch*>(batch);
     if(!g.pairs) return 0;
     const Layout layout=layout_of(g);
-    const NodeView base{g.sx,g.snx,g.sw},nodes{g.x,g.nx,g.w};
+    const NodeView base{g.sx,g.snx,g.sw};
     const size_t P=g.patches;
     const int q=29*rrq16::ng;
     Candidate *candidates;
@@ -90,7 +90,8 @@ int pg16_gpu_route_r64(void *batch)
     if(!reserve(candidates,P) || !reserve(balls,P*layout.ball[4]) || !reserve(kind,g.pairs) || !reserve(counts,classes*P) ||
        !reserve(ranges,P) || !reserve(g.regions,4*P) || !reserve(g.close_start,P+1)) return -7;
     cudaMemsetAsync(counts,0,classes*P*sizeof(int),0);
-    bounds<<<g.patches,64>>>(layout,base,nodes,g.group_start,g.group_type,balls,candidates,g.summary,0,g.patches,(const double*)nullptr);
+    bounds<<<g.patches,64>>>(layout,base,NodeView{},nullptr,nullptr,balls,candidates,g.summary,0,g.patches,
+        nullptr,g.vertices,g.kernel);
     classify_pairs<<<g.patches,128>>>(layout,g.start,g.tx,g.hself,candidates,balls,kind,counts);
 
     // Wait for the counts: they give the sizes of the arrays from here on.

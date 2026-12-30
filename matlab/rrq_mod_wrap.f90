@@ -1,4 +1,4 @@
-subroutine rrq_density_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,group,nv,sx,snx,sw,nin,sigma,nd,nf,f, &
+subroutine rrq_density_r64_wrap(ikernel,zk,ref,device,npatches,local_start,m,tx,group,nv,sx,snx,sw,nin,sigma,nd,nf,f, &
       back,info)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_f_pointer, c_null_ptr
@@ -20,7 +20,7 @@ subroutine rrq_density_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,g
       back,info)
 end subroutine
 
-subroutine rrq_frame_r64_mex(ikernel,ref,device,npatches,nv,sx,snx,sw,r_vert,frame,qhat,info)
+subroutine rrq_frame_r64_wrap(ikernel,ref,device,npatches,nv,sx,snx,sw,r_vert,frame,qhat,info)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_f_pointer, c_null_ptr
   use rrq_mod, only: rrq_tables, rrq_frame_r64
@@ -35,7 +35,7 @@ subroutine rrq_frame_r64_mex(ikernel,ref,device,npatches,nv,sx,snx,sw,r_vert,fra
   call rrq_frame_r64(ikernel,tables,device,npatches,nv,sx,snx,sw,r_vert,frame,qhat,info)
 end subroutine
 
-subroutine rrq_edge_r64_mex(ref,device,npatches,nv,sx,ne,sxbd,sxbd_deriv,nr,edge,deriv,info)
+subroutine rrq_edge_r64_wrap(ref,device,npatches,nv,sx,ne,sxbd,sxbd_deriv,nr,edge,deriv,info)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_f_pointer, c_null_ptr
   use rrq_mod, only: rrq_tables, rrq_edge_r64
@@ -50,7 +50,7 @@ subroutine rrq_edge_r64_mex(ref,device,npatches,nv,sx,ne,sxbd,sxbd_deriv,nr,edge
   call rrq_edge_r64(tables,device,npatches,nv,sx,ne,sxbd,sxbd_deriv,nr,edge,deriv,info)
 end subroutine
 
-subroutine rrq_close_r64_mex(ikernel,ref,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info)
+subroutine rrq_close_r64_wrap(ikernel,ref,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info,nlist,nclose,near_ids)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_f_pointer, c_null_ptr
   use rrq_mod, only: rrq_tables, rrq_close_r64
@@ -60,14 +60,31 @@ subroutine rrq_close_r64_mex(ikernel,ref,device,npatches,local_start,m,group,fra
   integer(int64), intent(in) :: m,local_start(npatches+1)
   real(r64), intent(in) :: frame(13,npatches),qhat(3,npatches),uc(nc,nf,m),back(1,*)
   real(r64), intent(inout) :: pot(nout,m)
-  integer, intent(out) :: info
+  integer, intent(inout) :: info
+  integer :: ip
+  integer(int64) :: j
+  integer, intent(in) :: nlist
+  integer(int64), intent(in) :: nclose(nlist),near_ids(*)
   type(rrq_tables), pointer :: tables
   call c_f_pointer(transfer(ref,c_null_ptr),tables)
-  call rrq_close_r64(ikernel,tables,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info)
+  if(nlist==0)then
+    call rrq_close_r64(ikernel,tables,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info)
+  else
+    info=-1
+    if(nlist/=npatches.or.device/=0)return
+    do ip=1,npatches
+      if(nclose(ip)<0.or.nclose(ip)>local_start(ip+1)-local_start(ip))return
+      do j=local_start(ip),local_start(ip)+nclose(ip)-1
+        if(near_ids(j)<local_start(ip).or.near_ids(j)>=local_start(ip+1))return
+      end do
+    end do
+    call rrq_close_r64(ikernel,tables,device,npatches,local_start,m,group,frame,qhat,nc,nf,uc,back,nout,pot,info, &
+        nclose,near_ids)
+  end if
 end subroutine
 
-subroutine rrq_close_matrix_r64_mex(ikernel,zk,ref,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P, &
-      nin,far,nc,near,nout,A,info)
+subroutine rrq_close_matrix_r64_wrap(ikernel,zk,ref,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P, &
+      nin,far,nc,near,nout,A,info,nlist,nclose,near_ids,inplace)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_f_pointer, c_null_ptr
   use layerpot, only: lp_work
@@ -80,22 +97,42 @@ subroutine rrq_close_matrix_r64_mex(ikernel,zk,ref,device,npatches,local_start,m
   real(r64), intent(in) :: tx(3,m),frame(13,npatches),qhat(3,npatches),sx(3,nv,npatches),snx(3,nv,npatches), &
       sw(nv,npatches),P(nv,nv,npatches),far(1,*),near(1,*)
   real(r64), intent(inout) :: A(1,*)
-  integer, intent(out) :: info
+  integer, intent(inout) :: info
+  integer :: ip
+  integer(int64) :: j
+  integer, intent(in) :: nlist
+  integer(int64), intent(in) :: nclose(nlist),near_ids(*)
+  integer, intent(in) :: inplace
   type(rrq_tables), pointer :: tables
   type(lp_work), save :: work
   call c_f_pointer(transfer(ref,c_null_ptr),tables)
-  call rrq_close_matrix_r64(ikernel,zk,tables,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P,nin, &
-      work,far,nc,near,nout,A,info)
+  if(nlist==0.and.inplace==0)then
+    call rrq_close_matrix_r64(ikernel,zk,tables,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P,nin, &
+        work,far,nc,near,nout,A,info)
+  else
+    info=-1
+    if(nlist/=npatches)return
+    do ip=1,npatches
+      if(nclose(ip)<0.or.nclose(ip)>local_start(ip+1)-local_start(ip))return
+      do j=local_start(ip),local_start(ip)+nclose(ip)-1
+        if(near_ids(j)<local_start(ip).or.near_ids(j)>=local_start(ip+1))return
+      end do
+    end do
+    call rrq_close_matrix_r64(ikernel,zk,tables,device,npatches,local_start,m,tx,group,frame,qhat,nv,sx,snx,sw,P,nin, &
+        work,far,nc,near,nout,A,info,nclose,near_ids,inplace=inplace/=0)
+  end if
 end subroutine
 
-subroutine rrq_reference_r64_mex(nv,ref,edge,sizes,info)
-  use iso_fortran_env, only: int64
+subroutine rrq_reference_r64_wrap(nv,ref,edge,sizes,part,uv,w,info)
+  use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_loc
   use rrq_mod, only: rrq_tables, rrq_reference_r64
   implicit none
   integer, intent(in) :: nv
-  integer(int64), intent(out) :: ref(5)
-  integer, intent(out) :: edge(3),sizes(13,9),info
+  integer(int64), intent(inout) :: ref(5)
+  integer, intent(inout) :: edge(3),sizes(13,12),info
+  integer, intent(inout) :: part(3,3,6,13)
+  real(r64), intent(inout) :: uv(2,nv),w(nv)
   type(rrq_tables), pointer :: tables
   allocate(tables)
   call rrq_reference_r64(nv,tables,info)
@@ -103,10 +140,12 @@ subroutine rrq_reference_r64_mex(nv,ref,edge,sizes,info)
       transfer(c_loc(tables%linepot),0_int64),transfer(c_loc(tables%solidangle),0_int64)]
   edge=[tables%qa%nr,tables%qa%ng,tables%qa%ncorr]
   sizes=reshape([tables%pg%n,tables%qa%nd,tables%qa%nf,tables%qa%nc,tables%qa%nfit,tables%qa%nmap,tables%nback,tables%pg%ngpu, &
-      tables%qa%ngpu],[13,9])
+      tables%qa%ngpu,tables%nmoment,tables%pg%nptr,merge(1,0,tables%inplace)],[13,12])
+  part=tables%pg%part
+  uv=tables%pg%uv; w=tables%vr_w
 end subroutine
 
-subroutine rrq_har_r64_mex(ref,npatches,local_start,m,ids,self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma,fetch, &
+subroutine rrq_har_r64_wrap(ref,npatches,local_start,m,ids,self,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv,nin,sigma,fetch, &
       nh,hm,start,hids,pself,hself,hx,hnx,hw,hts,hps,hvert,hxbd,hxbd_deriv,hsigma,info)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_f_pointer, c_null_ptr
@@ -146,7 +185,7 @@ subroutine rrq_har_r64_mex(ref,npatches,local_start,m,ids,self,nv,sx,snx,sw,rts,
       nh,a,hm,b,c,d,x,nx,w,ts,ps,v,hne,xbd,xbd_deriv,s,info)
 end subroutine
 
-subroutine rrq_copy_in_r64_mex(device,npatches,local_start,m,tx,tnx,self,hself,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv, &
+subroutine rrq_copy_in_r64_wrap(device,npatches,local_start,m,tx,tnx,self,hself,nv,sx,snx,sw,rts,rps,r_vert,ne,sxbd,sxbd_deriv, &
       nin,sigma,address,info)
   use iso_fortran_env, only: r64=>real64, int64
   use iso_c_binding, only: c_loc
@@ -175,7 +214,7 @@ subroutine rrq_copy_in_r64_mex(device,npatches,local_start,m,tx,tnx,self,hself,n
       c_loc(hts),c_loc(hps),c_loc(hvert),c_loc(hxbd),c_loc(hxbd_deriv),c_loc(hsigma)],address)
 end subroutine
 
-subroutine rrq_copy_out_r64_mex(device,nt,m,ids,nout,u,pot,info)
+subroutine rrq_copy_out_r64_wrap(device,nt,m,ids,nout,u,pot,info)
   use iso_fortran_env, only: r64=>real64, int64
   use rrq_device, only: rrq_copy_out_r64
   implicit none

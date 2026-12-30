@@ -31,6 +31,16 @@ module rrq8_cuda
     real(c_double) :: beside(nlev,9), over(nlev,9), surface(nlev,2), on_surface
   end type
 
+  ! Order 4, see launch.h of patchgeom16. rrq4_gpu_reference_r64 points these to its tables, and rrq_device.f90 edge_dp and corners.
+  type, bind(C), public :: rrq4_tables
+    type(c_ptr) :: mid_interp=c_null_ptr, mid_weights=c_null_ptr, gl=c_null_ptr, wgl=c_null_ptr, leg=c_null_ptr
+    type(c_ptr) :: first=c_null_ptr, last=c_null_ptr, shift=c_null_ptr, rho_off=c_null_ptr, rho=c_null_ptr
+    type(c_ptr) :: hermite=c_null_ptr, foci=c_null_ptr, curvature=c_null_ptr, cubic=c_null_ptr, gl4=c_null_ptr, hermite8=c_null_ptr
+    type(c_ptr) :: panel=c_null_ptr, wparam=c_null_ptr, harmonic_value=c_null_ptr, harmonic_index=c_null_ptr
+    type(c_ptr) :: koorn_du=c_null_ptr, koorn_dv=c_null_ptr, edge_interp=c_null_ptr, weights=c_null_ptr, edge_dp=c_null_ptr, corners=c_null_ptr
+    integer(c_int) :: rows=0
+  end type
+
   type, bind(C), public :: rrq8_sources
     integer(c_int) :: patches=0
     type(c_ptr) :: sx=c_null_ptr, snx=c_null_ptr, du=c_null_ptr, dv=c_null_ptr
@@ -114,16 +124,17 @@ module rrq8_cuda
       import :: c_ptr
       type(c_ptr), value :: plan
     end subroutine
-    ! The step-by-step flow, in FP32 with the fits in FP64: rrq8_steps.cu. Its arrays are addresses on the device.
-    integer(c_int) function rrq8_cuda_reserve_r32(ikernel,npatches,m,address) bind(C)
+    ! The step-by-step flow of orders 8 and 4, in FP32 with the fits in FP64: rrq8_steps.cu. Its arrays are addresses on the device.
+    integer(c_int) function rrq8_cuda_reserve_r32(ikernel,nv,npatches,m,address) bind(C)
       import :: c_int,int64
-      integer(c_int), intent(in) :: ikernel,npatches
+      integer(c_int), intent(in) :: ikernel,nv,npatches
       integer(int64), intent(in) :: m
       integer(int64), intent(out) :: address(10)
     end function
-    integer(c_int) function rrq8_cuda_copy_in_r32(tables,sources,start,m,tx,tnx,self,hself,nin,sigma,address) bind(C)
-      import :: c_int,c_double,int64,rrq8_tables,rrq8_sources
-      type(rrq8_tables), intent(in) :: tables
+    integer(c_int) function rrq8_cuda_copy_in_r32(tables,nv,sources,start,m,tx,tnx,self,hself,nin,sigma,address) bind(C)
+      import :: c_int,c_double,int64,c_ptr,rrq8_sources
+      type(c_ptr), value :: tables                           ! rrq8_tables or rrq4_tables
+      integer(c_int), intent(in) :: nv
       type(rrq8_sources), intent(in) :: sources
       integer(int64), intent(in) :: start(*),m
       real(c_double), intent(in) :: tx(3,*),tnx(3,*),sigma(*)

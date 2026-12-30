@@ -1,4 +1,4 @@
-! The geometry of a patch: its halves when it is cut, its nodes at a finer rule, the balls around them, and the level of
+! The geometry of a patch: its halves when it is cut, its nodes at a finer rule, the balls and ellipsoids around them, and the level of
 ! each target. The body of each routine is here. Only
 ! its inner loops are in the platform's folder, with their arguments described in orders/.
 module patchgeom
@@ -11,6 +11,7 @@ module patchgeom
   use pg_vr4
   implicit none
   private
+  real(dp), parameter, public :: pg_cuts(3)=[0.4614_dp,0.5459_dp,0.5792_dp]     ! where a cut can meet the longest edge of a bent patch
   public :: pg_child_r64, pg_surface_bend_r64, pg_upsample_r64, pg_interpolate_r64, pg_route_r64
   public :: bernstein_rho, bernstein_rho_off
   public :: pg_tables, pg_gpu_reserve, pg_gpu_copy, pg_gpu_free
@@ -18,7 +19,7 @@ module patchgeom
   public :: pg_route_grouped_r64, pg_build_batch_r64
 
   ! The loops of one order, in the platform's folder. Their interfaces and arguments are in orders/.
-  public :: pg8_interpolate_r64,pg4_interpolate_r64,pg4_density_r64,pg16_route_r64,pg8_route_r64,pg4_route_r64
+  public :: pg8_interpolate_r64,pg4_interpolate_r64,pg4_density_r64,pg16_route_r64,pg8_route_r64,pg4_route_r64,pg16_nodes_autogen
 
   type :: pg_batch
     integer(c_int) :: targets=0
@@ -32,8 +33,10 @@ contains
   ! Step 1 of the pipeline: the finer nodes x of all levels of ikernel, with their unit normals nx, weights w and the
   ! density rho. With the rule's nodes u_i and weights w_i, and P the interpolation from the patch's nodes u_j,
   !   x(u_i) = P x_j,  N = x_u x x_v at u_i,  w = w_i |N|,  nx = +-N/|N|,  rho = P sigma_j.
-  ! info=-1 for normals that vanish, -3 for a device that is not written yet.
-  subroutine pg_interpolate_r64(ikernel,ref,device,npatches,nv,sx,snx,rts,rps,nin,sigma,n,x,nx,w,rho,info)
+  ! With lists, only occupied levels are defined. For order 4 Laplace DLP the apply returns dipoles in pack, the matrix centered
+  ! x and weighted nx. Both put the origin in pack(1:3,0,p). Without lists the separate outputs above are unchanged.
+  ! info=-1 for an invalid orientation, -2 for invalid mid geometry on the listed path, -3 for an unsupported device.
+  subroutine pg_interpolate_r64(ikernel,ref,device,npatches,nv,sx,snx,rts,rps,nin,sigma,n,x,nx,w,rho,info,ptr,pack)
     integer, intent(in) :: ikernel
     type(pg_tables), intent(in) :: ref
     integer, intent(in) :: device,npatches,nv
@@ -43,14 +46,39 @@ contains
     integer, intent(in) :: n                                      ! ref%n(ikernel)
     real(dp), intent(out) :: x(3,n,npatches),nx(3,n,npatches),w(n,npatches),rho(nin,n,npatches)
     integer, intent(out) :: info
+    integer(int64), optional, target, intent(in) :: ptr(0:ref%nptr(ikernel)-1,npatches)
+    real(dp), optional, intent(out) :: pack(8,0:merge(min(1,nin)*n,-1,nv==10.and.ikernel==1),npatches)
     real(dp) :: normal(3,136),orient,area                         ! as large as order 16 needs
     integer(int64) :: bad
-    integer :: p,i
-    if(device/=0)then                                             ! the GPU. No code yet: order 4
+    integer(int64), pointer :: offsets(:)
+    integer(int64), target :: used(0:6)
+    integer :: p,i,l,first,last
+    if(device/=0)then                                             ! the GPU
       info=pg8_gpu_interpolate_r32(ikernel,ref%gpu,nv,npatches,sx,nin,sigma,x,nx)
       return
     end if
+    info=-1
+    nullify(offsets)
     do p=1,npatches
+      first=1; last=ref%nlevel(ikernel)
+      if(present(ptr).and.ref%nptr(ikernel)>0)then
+        offsets(0:)=>ptr(:,p)
+        if(ref%nlist(ikernel)>last)then                           ! lists that share a level: the targets of each level
+          used=0
+          do l=1,last
+            used(l)=used(l-1)
+            do i=1,ref%nlist(ikernel)
+              if(any(ref%part(1,:,i,ikernel)==l))used(l)=used(l)+ptr(i,p)-ptr(i-1,p)
+            end do
+          end do
+          offsets(0:)=>used
+        end if
+        if(offsets(0)==offsets(last))cycle
+        if(last==2)then
+          if(offsets(0)==offsets(1))first=2
+          if(offsets(1)==offsets(2))last=1
+        end if
+      end if
       ! N at the patch's nodes, and the sign that turns it along snx for the whole patch.
       orient=0
       do i=1,nv
@@ -60,22 +88,39 @@ contains
       info=-1
       if(.not.ieee_is_finite(orient).or.abs(orient)<=0)return
       orient=sign(1._dp,orient)
+      if(nv==10.and.ikernel==1.and.associated(offsets))then
+        if(.not.present(pack))return
+        if(pg4_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),normal,nin,sigma(:,:,p),n, &
+             x(:,:,p),nx(:,:,p),rho(:,:,p),info,orient,offsets,pack(:,:,p))/=0)return
+        if(info/=0)then
+          info=-2
+          return
+        end if
+        cycle
+      end if
       ! x, w_i N and rho at the finer nodes.
-      if(pg16_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),nin,sigma(1,1,p),n,x(1,1,p),nx(1,1,p),rho(1,1,p))/=0)then
-        if(pg8_interpolate(ikernel,ref,sx(1,1,p),normal,nin,sigma(1,1,p),n,x(1,1,p),nx(1,1,p),rho(1,1,p))/=0)then
+      if(pg16_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),normal,nin,sigma(1,1,p),n, &
+           x(1,1,p),nx(1,1,p),rho(1,1,p),offsets)/=0)then
+        if(pg8_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),normal,nin,sigma(1,1,p),n, &
+             x(1,1,p),nx(1,1,p),rho(1,1,p),first,last)/=0)then
           if(pg4_interpolate(ikernel,ref,sx(1,1,p),rts(1,1,p),rps(1,1,p),normal,nin,sigma(1,1,p),n, &
-               x(1,1,p),nx(1,1,p),rho(1,1,p),info)/=0)return
+               x(1,1,p),nx(1,1,p),rho(1,1,p),info,ptr=offsets)/=0)return
         end if
       end if
       bad=0
-      do i=1,n
-        area=sqrt(nx(1,i,p)**2+nx(2,i,p)**2+nx(3,i,p)**2)
-        bad=bad+merge(0,1,area>0)+merge(0,1,area<=huge(area))    ! apart, so that the loop is vector code
-        w(i,p)=area
-        area=orient/area
-        nx(1,i,p)=nx(1,i,p)*area
-        nx(2,i,p)=nx(2,i,p)*area
-        nx(3,i,p)=nx(3,i,p)*area
+      do l=first,last
+        if(associated(offsets))then
+          if(offsets(l)==offsets(l-1))cycle
+        end if
+        do i=ref%first(l,ikernel)+1,ref%last(l,ikernel)
+          area=sqrt(nx(1,i,p)**2+nx(2,i,p)**2+nx(3,i,p)**2)
+          bad=bad+merge(0,1,area>0)+merge(0,1,area<=huge(area))    ! apart, so that the loop is vector code
+          w(i,p)=area
+          area=orient/area
+          nx(1,i,p)=nx(1,i,p)*area
+          nx(2,i,p)=nx(2,i,p)*area
+          nx(3,i,p)=nx(3,i,p)*area
+        end do
       end do
       if(bad>0)return
     end do
@@ -83,9 +128,10 @@ contains
   end subroutine
 
   ! Step 2 of the pipeline: the group of each target, by its distance from the patch. Up to 2 is far enough for a sum over
-  ! the finer nodes of a level, the higher the finer: level l of ref is group l+2-nlevel. 3 is near and 4 on the patch.
+  ! finer nodes, the higher the finer: list l of ref is group l+2-nlist. 3 is near and 4 on the patch.
   ! hself is self, but false on the pieces of a cut patch, where a target can be far from one piece and near another.
-  subroutine pg_route_r64(ikernel,ref,device,npatches,local_start,m,tx,self,hself,nv,sx,rts,rps,r_vert,n,x,w,group,info,tnx)
+  ! When requested, ids(ptr(l-1,p)+1:ptr(l,p)) indexes tx for list l of patch p. Near and self follow.
+  subroutine pg_route_r64(ikernel,ref,device,npatches,local_start,m,tx,self,hself,nv,sx,rts,rps,r_vert,n,x,w,group,info,tnx,ptr,ids)
     integer, intent(in) :: ikernel
     type(pg_tables), intent(in) :: ref
     integer, intent(in) :: device,npatches
@@ -97,34 +143,41 @@ contains
     integer, intent(in) :: n
     real(dp), intent(in) :: x(3,n,npatches),w(n,npatches)
     integer, intent(out) :: group(m),info
-    real(dp), intent(in), optional :: tnx(3,m)                    ! target normals, Stokes traction only
-    real(dp) :: bend(7)
-    integer(int64) :: a,k
-    integer :: p
-    if(device/=0)then                                             ! the GPU. No code yet: order 4
-      info=pg8_gpu_route_r32(ikernel,ref%gpu,ref%margin,nv,m,local_start,tx,hself,sx,group)
+    real(dp), intent(in), optional :: tnx(3,m)                    ! target normals, for the Stokes SLPn of order 4 on the GPU
+    integer(int64), optional, intent(out) :: ptr(0:ref%nptr(ikernel)-1,npatches),ids(m)
+    integer(int64) :: a,k,j,next(-3:4)
+    integer :: p,l,status,first
+    if(device/=0)then                                             ! the GPU
+      info=pg8_gpu_route_r32(ikernel,ref%gpu,ref%margin,nv,m,local_start,tx,hself,sx,group,tnx)
       return
     end if
+    info=-1
+    if(present(ptr).and.m>0.and..not.present(ids))return
     info=0
     do p=1,npatches
       a=local_start(p); k=local_start(p+1)-a
-      if(k==0)cycle
-      ! The first level that is far enough: outside its balls at order 16, outside its ellipses at orders 8 and 4.
-      if(pg16_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),n,x(:,:,p),w(:,p),group(a:a+k-1),info)==0)then
-        if(info/=0)return
+      if(k==0)then
+        if(present(ptr))ptr(:,p)=a-1
         cycle
       end if
-      if(nv==36)call pg_surface_bend_r64(sx(:,:,p),r_vert(:,:,p),ref%on_surface,bend)
-      if(pg8_classify(ikernel,ref,k,tx(:,a:a+k-1),self(a:a+k-1),hself(a:a+k-1),sx(:,:,p),r_vert(:,:,p),bend, &
-           group(a:a+k-1))==0)cycle
-      if(present(tnx))then
-        if(pg4_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),rts(:,:,p),rps(:,:,p),group(a:a+k-1), &
-             tnx(:,a:a+k-1))==0)cycle
-      else
-        if(pg4_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),rts(:,:,p),rps(:,:,p),group(a:a+k-1))==0)cycle
+      status=pg16_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),r_vert(:,:,p),group(a:a+k-1))
+      if(status/=0)status=pg8_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),r_vert(:,:,p),group(a:a+k-1))
+      if(status/=0)status=pg4_classify(ikernel,ref,k,tx(:,a:a+k-1),hself(a:a+k-1),sx(:,:,p),r_vert(:,:,p),group(a:a+k-1))
+      if(status/=0)then
+        info=-2                                                   ! no such order
+        return
       end if
-      info=-2                                                     ! no such order
-      return
+      if(.not.present(ptr).or.ref%nptr(ikernel)==0)cycle
+      ptr(0,p)=a-1
+      first=3-ref%nlist(ikernel)
+      do l=first,4
+        ptr(l-first+1,p)=ptr(l-first,p)+count(group(a:a+k-1)==l,kind=int64)
+      end do
+      next(first:4)=ptr(0:4-first,p)
+      do j=a,a+k-1
+        l=group(j); next(l)=next(l)+1
+        ids(next(l))=j
+      end do
     end do
   end subroutine
 
@@ -209,7 +262,7 @@ contains
     if(.not.all(ieee_is_finite(source)))return
     allocate(geo(m,9))
     ! geo = p source, the positions and the two tangents at the nodes of the level. In the platform's folder.
-    call pg16_interpolate_r64(m,nv,p,m,source,geo,m)
+    call pg16_upsample_r64(m,nv,p,m,source,geo,m)
     if(.not.all(ieee_is_finite(geo)))return
     do j=1,m
       x(:,j)=sx(:,1)+geo(j,1:3)
@@ -370,7 +423,7 @@ contains
       if(.not.all(ieee_is_finite(balls)).or.any(balls(4,:)<0))return
     end if
     ! For each target the first level whose balls all exclude it, by the loop in the platform's folder.
-    call pg16_classify_r64(n,tx,self0,nself,c,r2,offsets,centers,radii2,counts,ids,info,width,balls)
+    call pg16_route_grouped_r64(n,tx,self0,nself,c,r2,offsets,centers,radii2,counts,ids,info,width,balls)
   end subroutine
 
   ! Build source-major lists for any subset of the sources. The target IDs

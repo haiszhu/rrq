@@ -1,4 +1,4 @@
-// Order 8: the Helmholtz layers near and on a patch from the Laplace layers, for device code.
+// Orders 8 and 4: the Helmholtz layers near and on a patch from the Laplace layers, for device code.
 // The CPU has them in helm3d_close_vr8.c, which gives the formulas.
 #pragma once
 #include "layerpot_vr8.cuh"
@@ -47,10 +47,10 @@ template<class T> __device__ inline void split_factors(Complex<T> k,T r2,Complex
     }
 }
 
-// row(2,36,outputs) at the target x from the rows lap(.,36) of the Laplace layer, and for the
+// row(2,nv,outputs) at the target x from the rows lap(.,nv) of the Laplace layer, and for the
 // DLPn also of the DLP in lap[3]. x and the nodes y have one origin. normal are the unit
 // normals and weight the quadrature weights over 4 pi.
-template<class T,int kernel,class Row> __device__ inline void helm3d_rows(const T *x,const T (*y)[3],const T (*normal)[3],const T *weight,Complex<T> k,
+template<class T,int kernel,int nv,class Row> __device__ inline void helm3d_rows(const T *x,const T (*y)[3],const T (*normal)[3],const T *weight,Complex<T> k,
     const T (*lap)[nv],Row row)
 {
     const Complex<T> k2=k*k;

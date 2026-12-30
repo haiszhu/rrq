@@ -45,9 +45,9 @@ struct NodeStorage {
 // contiguous rows of each level's column-major P(n,136). Accumulate
 // the two tangents before taking the cross product and normalizing.
 static __global__ void upsample(Layout layout,const double* x,const double* du,const double* dv,
-        const double* interp,const double* ref,double* mx,double* mn,double* mw,int* bad) {
+        const double* interp,const double* ref,double* mx,double* mn,double* mw,int* bad,const int4* regions=nullptr) {
     const int p=blockIdx.x;
-    // Cancel row-sum error on the global translation as in pg16_upsample_r64.
+    // Cancel row-sum error on the global translation as in pg_upsample_r64.
     const Vec origin=point(x,p*vr);
     __shared__ double source[9][vr];
     for(int i=threadIdx.x;i<vr;i+=blockDim.x) {
@@ -61,6 +61,7 @@ static __global__ void upsample(Layout layout,const double* x,const double* du,c
     }
     __syncthreads();
     for(int l=0;l<4;++l) {
+        if(regions && !regions[4*p+l].w) continue;
         const int offset=layout.node[l],n=layout.node[l+1]-offset;
         const double* matrix=interp+size_t(offset)*vr;
         for(int i=threadIdx.x;i<n;i+=blockDim.x) {

@@ -1,12 +1,16 @@
 /* Order 4 with AVX2, FP64. orders/vr4.f90 describes the arguments, and apple_arm64/vr4.c has the same functions with NEON
  * and more on the method. Results differ from those of portable/vr4.c by rounding. */
 #pragma GCC target("avx2,fma")
-#include <immintrin.h>
-#include <math.h>
-#include <stdint.h>
+#include "../orders/vr4_autogen.h"
+#include "classify.h"
+
+int pg4_classify_r64(const double *uv, int ikernel, int m, const double *edge_mid, const double *sx, const double *tx, const double *v,
+                     int32_t *group)
+{
+    return classify_levels(4, LIMIT[ikernel - 1], 0, ON_SURFACE, UNEVEN, uv, m, edge_mid, sx, tx, v, group);
+}
 
 typedef __m256d v4;
-#define INLINE static inline __attribute__((always_inline))
 #define ALL _mm256_set1_pd
 #define FMA _mm256_fmadd_pd
 #define FNMA _mm256_fnmadd_pd
@@ -168,8 +172,7 @@ INLINE v4 off_surface(const double *S, double reach, double tilt, const v4 d[3],
 /* The group of each target: the first level whose ellipses around the edges and medians all exclude it, then near, then
  * self. ids has the groups one after another, in input order. For a chord pq the ratio of a target y is
  * (|y - p| + |y - q|)/|p - q|, at least twice its distance from the chord's midpoint over |p - q|: beyond a sphere around
- * x0 every ratio passes level 1, and most targets need no more than that test. Without counts, group[i] is the group of target i,
- * counted from -3 to 4, and ids is not used. */
+ * x0 every ratio passes level 1, and most targets need no more than that test. */
 void pg4_route_r64(int64_t m, const double *tx, const double *tnx, const double *x0, const int32_t *self,
                    const double *points, const double *rho, const double *rho_off, const double *surface, double reach, double tilt,
                    int32_t *group, int64_t *counts, int64_t *ids)
@@ -200,7 +203,7 @@ void pg4_route_r64(int64_t m, const double *tx, const double *tnx, const double 
     const v4 far2 = ALL(most*most*(1 + 1e-12)), least = ALL(1e-24*size2), half = ALL(0.5);
     const int exact = !(size2 > 1e-12 && most < 1e18);
     const v4 ox = ALL(x0[0]), oy = ALL(x0[1]), oz = ALL(x0[2]);
-    for (int g = 0; counts && g < NGROUP; ++g) counts[g] = 0;
+    for (int g = 0; g < NGROUP; ++g) counts[g] = 0;
     for (int64_t i = 0; i < m; i += LANES) {
         const int n = m - i < LANES ? (int)(m - i) : LANES;
         v4 d[3];
@@ -232,12 +235,10 @@ void pg4_route_r64(int64_t m, const double *tx, const double *tnx, const double 
         for (int l = 0; l < n; ++l) own[l] = self[i + l];
         const __m128i other = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)own), _mm_setzero_si128());
         g = _mm_blendv_epi8(_mm_set1_epi32(NLEVEL + 1), g, other);
-        if (!counts) g = _mm_sub_epi32(g, _mm_set1_epi32(3));
         _mm_storeu_si128((__m128i *)own, g);
         for (int l = 0; l < n; ++l) group[i + l] = own[l];
-        for (int l = 0; counts && l < n; ++l) ++counts[own[l]];
+        for (int l = 0; l < n; ++l) ++counts[own[l]];
     }
-    if (!counts) return;
     at[0] = 0;
     for (int g = 1; g < NGROUP; ++g) at[g] = at[g - 1] + counts[g - 1];
     for (int64_t i = 0; i < m; ++i) ids[at[group[i]]++] = i + 1;

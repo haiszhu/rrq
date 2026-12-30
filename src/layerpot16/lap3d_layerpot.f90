@@ -1,5 +1,5 @@
 ! Laplace layer potentials by quadrature: u(x_i) = sum_j K(x_i-y_j) w_j sigma_j for targets x_i away from the nodes y_j, and
-! the matrix K w itself for paired nodes. K is one of the five kernels of function kernel below. The targets come with their
+! the matrix K w itself for paired nodes. K is one of the five kernels of kernel_autogen below. The targets come with their
 ! nodes, or with a region 1:4 each, whose rule the density is first interpolated to (lp_regions.f90).
 ! Each routine first tries the platform's tuned kernel (orders/vr16.f90, vr8.f90 and vr4.f90). The plain sums follow in the same
 ! routine or in direct and paired_matrix, one code for the three orders.
@@ -17,7 +17,7 @@ module lp_lap3d_mod
        lp4_lap3ddlpnn_direct
   implicit none
   private
-  public :: kernel                                           ! for the sum of all operators in layerpot.f90
+  public :: kernel_autogen                                   ! for the sum of all operators in layerpot.f90
   public :: lp_lap3d_rule_r64
   public :: lp_lap3dslp_direct_r64, lp_lap3ddlp_direct_r64, lp_lap3dsdlp_direct_r64, lp_lap3dslpn_direct_r64
   public :: lp_lap3ddlpnn_direct_r64, lp_lap3ddlpn_direct_r64, lp_lap3dsdlpn_direct_r64, lp_lap3ddlp_paired_matrix_r64
@@ -36,38 +36,13 @@ module lp_lap3d_mod
   integer,parameter :: DLP=1, SLPn=2, SLP=3, DLPn=4, DLPnn=5
   real(r64),parameter :: pi=acos(-1._r64)
 contains
-
   ! The kernels at d=x-y for a source of unit weight with normal n, R=|d| and u=d/R. All are zero at d=0.
   !   SLP     1/(4 pi R)
   !   DLP     (n.u)/(4 pi R^2)
   !   SLPn    -u/(4 pi R^2), the target gradient of the SLP
   !   DLPn    (n - 3 (n.u) u)/(4 pi R^3), the target gradient of the DLP
   !   DLPnn   3 ((n.u) (5 u u^T - I) - u n^T - n u^T)/(4 pi R^4), its Hessian as xx, xy, xz, yy, yz, zz
-  pure function kernel(layer,d,n) result(k)
-    integer,intent(in) :: layer
-    real(r64),intent(in) :: d(3),n(3)
-    real(r64) :: k(6),u(3),r,s
-    integer,parameter :: ix(6)=[1,1,1,2,2,3], iy(6)=[1,2,3,2,3,3]
-    real(r64),parameter :: diag(6)=[1,0,0,1,0,1]
-
-    k=0
-    r=sqrt(dot_product(d,d))
-    if(r<=1.e-150_r64)return
-    s=1/r
-    u=d*s
-    select case(layer)
-    case(SLP)
-      k(1)=s/(4*pi)
-    case(DLP)
-      k(1)=dot_product(n,u)*(s**2/(4*pi))
-    case(SLPn)
-      k(:3)=-u*(s**2/(4*pi))
-    case(DLPn)
-      k(:3)=(n-3*dot_product(n,u)*u)*(s**3/(4*pi))
-    case(DLPnn)
-      k=(dot_product(n,u)*(5*u(ix)*u(iy)-diag)-u(ix)*n(iy)-n(ix)*u(iy))*(3*s**4/(4*pi))
-    end select
-  end function
+  include 'lap3d_kernel_autogen.f90'
 
   ! pot(:,i) = sum_j K(x_i-y_j) w_j (sigma_j-sigma_x(i)), nc components.
   subroutine direct(layer,nc,m,tx,n,sx,sw,sigma,pot,snx,sigma_x)
@@ -86,7 +61,7 @@ contains
       total=0
       do j=1,n
         if(present(snx))normal=snx(:,j)
-        total=total+kernel(layer,tx(:,i)-sx(:,j),normal)*(sw(j)*(sigma(j)-shift))
+        total=total+kernel_autogen(layer,tx(:,i)-sx(:,j),normal)*(sw(j)*(sigma(j)-shift))
       end do
       pot(:,i)=total(:nc)
     end do
@@ -513,7 +488,7 @@ contains
       real(r64) :: v(6),normal(3)
       normal=0
       if(present(snx))normal=snx(:,l)
-      v=sw(l)*kernel(layer,tx(:,i)-sx(:,l),normal)
+      v=sw(l)*kernel_autogen(layer,tx(:,i)-sx(:,l),normal)
     end function
   end subroutine
 

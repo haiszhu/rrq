@@ -266,8 +266,7 @@ __global__ void finish_dlpn(StokesClose<double> b,const double *volume,const dou
             const size_t h=3*j+e, first=(3*p+e)*5*n;
             const int slot=b.swap_slot[h];
             const double *z=slot>=0 ? b.swap_root+32*size_t(slot) : nullptr;
-            // project_swaps moved the direct w3 of a real root to its slot.
-            const double *w3=z ? b.w1+h*n : slot<-1 ? b.swap_root+32*size_t(-2-slot) : b.w3+h*n;
+            const double *w3=(z ? b.w1 : b.w3)+h*n;
             const double *w5=(z ? b.w1 : b.w5)+h*n;
             auto density=[&](const double *v,int k) {
                 const size_t i=first+k;

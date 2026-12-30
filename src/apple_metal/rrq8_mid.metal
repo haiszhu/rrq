@@ -21,7 +21,7 @@ kernel void mid(device const Patch *patches [[buffer(0)]], device const packed_f
     device const Patch &p = patches[patch];
     for (int j = id; j < NV; j += threads) {
         float4 v[PARTS];
-        nodal(p, j, sigma + IN * NV * patch, v);
+        nodal(p, tables, j, sigma + IN * NV * patch, v);
         for (int c = 0; c < PARTS; ++c) source[PARTS * j + c] = v[c];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

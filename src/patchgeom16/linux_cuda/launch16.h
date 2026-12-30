@@ -21,7 +21,6 @@ struct Batch {
     int samples_nr;                            // 16, or 464 at all levels
     // The tables. The four mid levels have R nodes in all, in groups with a ball each.
     int nodes[4],groups[4],levels,R;
-    const int *group_start,*group_type;
     const double *interp,*weight,*gl,*wgl,*leg,*hi,*lo,*wparam,*refine;
     const double *polynomials,*coefficients;   // for Helmholtz, on the host: 136 at the nodes, one a column, and the inverse
     double zk[2];                              // its wavenumber

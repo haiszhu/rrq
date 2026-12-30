@@ -1,4 +1,5 @@
 # Unified Fortran library. Run make cpu, mpi, metal, mpi-metal or cuda from src.
+# Use make python for the CPU bridge and make generate to refresh the checked-in kernels.
 # Link with -fopenmp and BLAS/LAPACK. Modules and the archive are under build/rrq/<target>.
 BUILD_MK := $(abspath $(lastword $(MAKEFILE_LIST)))
 ROOT := $(abspath $(dir $(BUILD_MK))/..)
@@ -57,7 +58,6 @@ FORTRAN := $(PG)/orders/tables.f90 $(call orders,$(PG)) $(PG)/patchgeom.f90 \
     $(addprefix $(LP)/,lap3d_layerpot.f90 lap3d_close.f90 sto3d_close.f90 helm3d_layerpot.f90 helm3d_close.f90 sto3d_layerpot.f90 layerpot.f90)
 ORDER_SRC := src/rrq16_mod.f90 src/rrq8_mod.f90 src/rrq4_mod.f90
 KERNELS := $(OUT)/kernels.stamp
-CORE_LIB := $(OUT)/libpatch.a
 F_OBJ := $(foreach f,$(FORTRAN),$(OUT)/$(subst /,_,$(f)).o)
 DIRS := $(addsuffix /$(PLATFORM),$(PG) $(QA) $(RF) $(SSQ) $(LINE) $(SA) $(LP))
 NATIVE := $(LQ)/lap3d_simd.c $(patsubst $(ROOT)/%,%,$(foreach d,$(DIRS),$(wildcard $(ROOT)/$(d)/*.c $(ROOT)/$(d)/*.S)))
@@ -69,11 +69,11 @@ MESH_SRC := src/rrq_device.f90 src/rrq_mod.f90
 GPU_INC := -I$(ROOT)/src -I$(ROOT)/$(LQ) -I$(ROOT)/$(QA_SRC)
 MESH_FLAGS := $(DEFS) -fopenmp
 .DELETE_ON_ERROR:
-# One native GPU backend per platform. Only orders 16 and 8 run on a GPU.
+# One native GPU backend per platform. Device tables are shared with the mesh interface.
 ifeq ($(PLATFORM),apple_arm64)
 GPU := metal
 GPU_CPP := -DRRQ_METAL
-GPU_TABLES := $(addprefix src/apple_metal/,rrq16_metal.f90 rrq16_sources.f90 rrq8_metal.f90 rrq8_tables.f90)
+GPU_TABLES := $(addprefix src/apple_metal/,rrq16_metal.f90 rrq16_sources.f90 rrq8_metal.f90 rrq8_tables.f90) src/rrq4_tables.f90
 METAL_DIRS := $(addsuffix /apple_metal,src $(PG) $(LP) $(QA) $(RF) $(SSQ) $(LINE) $(SA))
 METAL_SRC := $(patsubst $(ROOT)/%,%,$(foreach d,$(METAL_DIRS),$(wildcard $(ROOT)/$(d)/*.m $(ROOT)/$(d)/*.S)))
 SHADERS := $(foreach d,$(METAL_DIRS),$(wildcard $(ROOT)/$(d)/*.metal))
@@ -92,7 +92,7 @@ $(OUT)/gpu/%.S.o: $(ROOT)/%.S $(SHADERS) $(BUILD_MK)
 else
 GPU := cuda
 GPU_CPP := -DRRQ_CUDA
-GPU_TABLES := $(addprefix src/linux_cuda/,rrq16_cuda.f90 rrq8_cuda.f90)
+GPU_TABLES := $(addprefix src/linux_cuda/,rrq16_cuda.f90 rrq8_cuda.f90) src/rrq4_tables.f90
 GPU_PLAN := src/linux_cuda/rrq_cuda.f90
 CUDA_ARCH ?= sm_89
 NVCC ?= nvcc
@@ -131,6 +131,30 @@ $(CLOSE8) $(FIT8):
 -include $(GPU_OBJ:.o=.d)
 endif
 
+BRIDGES := $(addprefix $(ROOT)/matlab/,rrq rrq_mod patchgeom layerpot) \
+    $(ROOT)/external/QuatApproximation/matlab/quatapprox \
+    $(addprefix $(ROOT)/external/LineQuaaadrature/matlab/,line3_weights asvestas_solid_angle)
+INTERFACES := $(addsuffix .mw,$(BRIDGES))
+WRAPPERS := $(addsuffix _wrap.f90,$(BRIDGES))
+
+PYTHON ?= python3
+ifeq ($(SYSTEM),Darwin)
+PY_LIBS := -framework Accelerate
+else
+PY_LIBS := -Wl,-Bsymbolic $(BLAS_LIBS)
+endif
+.PHONY: python generate
+python: $(OUT)/librrq_wrap.so
+$(OUT)/librrq_wrap.so: $(WRAPPERS) $(OUT)/cpu/librrq.a
+	@mkdir -p "$(OUT)/python"
+	cd "$(OUT)/python" && $(FC) $(FFLAGS) $(MESH_FLAGS) -I$(OUT)/cpu -I$(OUT) -I$(REF_DIR) -c $(WRAPPERS)
+	$(FC) -shared -fopenmp $(addprefix $(OUT)/python/,$(notdir $(WRAPPERS:.f90=.o))) \
+	    $(OUT)/cpu/librrq.a $(PY_LIBS) -o "$@"
+
+generate:
+	$(PYTHON) -B "$(ROOT)/python/pg_generate.py"
+	$(PYTHON) -B "$(ROOT)/python/lp_generate.py"
+
 ifeq ($(abspath $(firstword $(MAKEFILE_LIST))),$(BUILD_MK))
 .PHONY: mex steps
 mex steps:
@@ -160,11 +184,10 @@ $(GPU_LIBS_OUT): TABLES = $(GPU_TABLES)
 $(GPU_LIBS_OUT): PLAN = $(GPU_PLAN)
 $(GPU_LIBS_OUT): $(addprefix $(ROOT)/,$(GPU_TABLES) $(GPU_PLAN)) $(GPU_OBJ)
 
-# Only the standalone patch examples need the per-order apply and matrix routines.
 MESH_FILES = $(ORDER_SRC) $(TABLES) $(MESH_SRC) $(PLAN) src/rrq.f90
 $(OUT)/cpu/librrq.a $(OUT)/mpi/librrq.a $(GPU_LIBS_OUT): $(addprefix $(ROOT)/,$(ORDER_SRC) $(MESH_SRC) src/rrq.f90) $(KERNELS) $(CPU_OBJ)
 	@mkdir -p $(@D)
-	cd "$(@D)" && $(MESH_FC) $(FFLAGS) $(MESH_FLAGS) $(MESH_CPP) -DRRQ_TABLES_ONLY -I. -I$(OUT) -I$(REF_DIR) \
+	cd "$(@D)" && $(MESH_FC) $(FFLAGS) $(MESH_FLAGS) $(MESH_CPP) -I. -I$(OUT) -I$(REF_DIR) \
 	    -c $(addprefix $(ROOT)/,$(MESH_FILES))
 	@$(AR) rcs "$@.tmp" $(addprefix $(@D)/,$(notdir $(MESH_FILES:.f90=.o))) \
 	    $(F_OBJ) $(addprefix $(REF_DIR)/,$(notdir $(REF_SRC:.f90=.o))) $(filter %.o,$^)
@@ -177,7 +200,9 @@ $(REF_LIB): $(addprefix $(ROOT)/,$(REF_SRC) $(REF_DATA)) $(BUILD_MK)
 	@cd "$(@D)" && $(AR) rcs "$@" $(notdir $(REF_SRC:.f90=.o))
 
 # Unique object names keep the seven copies of orders/vr*.f90 distinct.
-$(KERNELS): $(addprefix $(ROOT)/,$(FORTRAN)) $(REF_LIB) $(BUILD_MK)
+GENERATED := $(foreach o,16 8 4,$(PG)/orders/vr$(o)_autogen.f90 $(PG)/orders/vr$(o)_autogen.h) \
+    $(addprefix $(LP)/,lap3d_kernel_autogen.f90 helm3d_kernel_autogen.f90 sto3d_kernel_autogen.f90)
+$(KERNELS): $(addprefix $(ROOT)/,$(FORTRAN) $(GENERATED)) $(REF_LIB) $(BUILD_MK)
 	@echo "Building patch kernels for $(PLATFORM)"
 	@set -e; cd "$(OUT)"; for f in $(FORTRAN); do \
 	    flags=; case "$$f" in */line3_weights.f90) flags=-fstack-arrays;; esac; \
@@ -185,15 +210,10 @@ $(KERNELS): $(addprefix $(ROOT)/,$(FORTRAN)) $(REF_LIB) $(BUILD_MK)
 	done
 	@touch "$@"
 
-$(CORE_LIB): $(addprefix $(ROOT)/,$(ORDER_SRC)) $(KERNELS)
-	@cd "$(OUT)" && $(FC) $(FFLAGS) $(DEFS) -I$(REF_DIR) -c $(addprefix $(ROOT)/,$(ORDER_SRC))
-	@$(AR) rcs "$@.tmp" $(addprefix $(OUT)/,$(notdir $(ORDER_SRC:.f90=.o))) $(F_OBJ)
-	@mv "$@.tmp" "$@"
-
 ifeq ($(PLATFORM),apple_arm64)
 $(OUT)/$(LP)/apple_arm64/%.c.o: ARCH_FLAGS := -mcpu=native
 endif
-$(filter %8.c.o,$(OBJ)): CFLAGS += -ffp-contract=fast -fno-math-errno
+$(filter %8.c.o %gl4.c.o,$(OBJ)): CFLAGS += -ffp-contract=fast -fno-math-errno
 $(OUT)/$(LINE)/$(PLATFORM)/line_nodal.c.o: CFLAGS += -fno-math-errno
 
 $(OUT)/%.gpu.o: $(ROOT)/%/portable/gpu.c $(BUILD_MK)
@@ -209,3 +229,12 @@ $(OUT)/%.S.o: $(ROOT)/%.S $(BUILD_MK)
 	@$(CC) -O3 -c $< -o $@
 
 -include $(CPU_OBJ:.o=.d)
+
+# Serial surface-only Laplace DLP, one warmup and the median of five local applies.
+.PHONY: benchmark
+benchmark: $(OUT)/cpu/benchmark
+	@export OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1; \
+	for order in 4 8 16; do "$<" $$order || exit 1; done
+
+$(OUT)/cpu/benchmark: $(ROOT)/test/benchmark.f90 $(OUT)/cpu/librrq.a
+	@$(FC) $(FFLAGS) $(MESH_FLAGS) -I$(OUT)/cpu -I$(OUT) -I$(REF_DIR) "$<" $(OUT)/cpu/librrq.a $(BLAS_LIBS) -o "$@"

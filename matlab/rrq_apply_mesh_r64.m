@@ -31,14 +31,13 @@ case 2
   [start,htx,htnx,self,hself,hx,hnx,hw,hts,hps,hvert,hxbd,hxbd_deriv,hsigma] = rrq_copy_in_r64_mex(device,nh,start,m,tx(:,ids),tnx(:,ids),self,hself, ...
       nv,hx,hnx,hw,hts,hps,hvert,ne,hxbd,hxbd_deriv,nin,hsigma);
 
-  % 1. finer nodes on every patch, with the density on them
-  [n,x,nx,w,rho] = pg_interpolate_r64_mex(ikernel,ref,device,nh,nv,hx,hnx,hts,hps,nin,hsigma);
-
-  % 2. sort the targets: up to 2 far enough, the higher the finer the nodes, 3 near, 4 on the patch
-  group = pg_route_r64_mex(ikernel,ref,device,nh,start,m,htx,self,hself,nv,hx,hts,hps,hvert,n,x,w,htnx);
+  % 2. route targets before interpolating
+  [group,ptr,mid_ids] = pg_route_r64_mex(ikernel,ref,device,nh,start,m,htx,self,hself,nv,hx,hts,hps,hvert,0,[],[],htnx);
+  % 1. finer nodes on occupied levels
+  [n,x,nx,w,rho,pack] = pg_interpolate_r64_mex(ikernel,ref,device,nh,nv,hx,hnx,hts,hps,nin,hsigma,ptr);
 
   % 3. far enough: sum over the finer nodes
-  u = lp_direct_r64_mex(ikernel,zk,ref,device,nh,start,m,htx,group,n,x,nx,w,nin,rho,nout,htnx);
+  u = lp_direct_r64_mex(ikernel,zk,ref,device,nh,start,m,htx,group,n,x,nx,w,nin,rho,nout,htnx,ptr,mid_ids,pack);
 
   % 4. near and on the patch: fit the density once, in each patch's own frame
   % f(nd,nv,nf,nh) has the densities to fit: the density itself, for Helmholtz times a few smooth functions; back puts the results together
@@ -48,17 +47,17 @@ case 2
   fit = qa_build_fit_r64_mex(ikernel,ref,device,nh,frame,nv,hx,hnx,hts,hps,hvert,nr,edge,deriv,nd,nf,f);
 
   % 5. weights on the three edges
-  [rfc,troot,weff1,weff3,weff5,correction] = linepot_build_ssq_weights_r64_mex(ikernel,ref,device,nh,start,m,htx,group,nr,edge);
+  [rfc,troot,weff1,weff3,weff5,correction,tswap,wswap] = linepot_build_ssq_weights_r64_mex(ikernel,ref,device,nh,start,m,htx,group,nr,edge);
   [weff1,weff3,weff5] = linepot_line3weights_uniform_refinement_r64_mex(ikernel,ref,device,nh,start,m,htx,group,nr,edge,rfc,weff1,weff3,weff5);
 
   % 6. solid angle, with 2 pi for targets on the patch
-  [weff1,weff3,weff5,omega] = solidangle_evaluate_solid_angle_integral_fast_r64_mex(ikernel,ref,device,nh,start,m,htx,self,hself,group,qhat,nr,edge,deriv,hvert,rfc,troot,weff1,weff3,weff5);
+  [nmoment,moments,omega] = solidangle_evaluate_solid_angle_integral_fast_r64_mex(ikernel,ref,device,nh,start,m,htx,self,hself,group,qhat,nr,edge,deriv,hvert,rfc,troot,weff1,weff3,weff5,tswap,wswap);
 
   % 7. edge integrals, in each patch's own frame
-  [nc,uc] = qa_translate_edge_integrand_r64_mex(ikernel,ref,device,nh,start,m,htx,group,frame,qhat,nr,edge,deriv,nd,nf,fit,rfc,troot,weff1,weff3,weff5,correction,omega,htnx);
+  [nc,uc,nclose,near_ids] = qa_translate_edge_integrand_r64_mex(ikernel,ref,device,nh,start,m,htx,group,frame,qhat,nr,edge,deriv,nd,nf,fit,rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,htnx,tswap,wswap);
 
   % 8. put together and back to the original axes, added to u
-  u = rrq_close_r64_mex(ikernel,ref,device,nh,start,m,group,frame,qhat,nc,nf,uc,back,nout,u);
+  u = rrq_close_r64_mex(ikernel,ref,device,nh,start,m,group,frame,qhat,nc,nf,uc,back,nout,u,nclose,near_ids);
 
   % wait, add up the patches' values at each target, copy out once
   [pot,info] = rrq_copy_out_r64_mex(device,nt,m,ids,nout,u);

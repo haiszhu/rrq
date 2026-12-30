@@ -25,15 +25,25 @@
 //
 // SEPARATE = 1 has one kernel for each step, in its submodule and with order 16's names and an 8. SEPARATE = 0 has the
 // kernels that take several steps at once: mid, close_rows and Stokes' close. Both call the same functions.
+//
+// Order 4 compiles this file too, with ORDER 4 before it. After it comes vr4.metal, with its own Patch.
 #include <metal_stdlib>
 using namespace metal;
+
+#ifndef ORDER
+#define ORDER 8
+#endif
+#define NAME_(name, order) name##order
+#define NAME(name, order) NAME_(name, order)        // of a kernel, with its order
 
 enum { LAPLACE = 0, HELMHOLTZ = 1, STOKES = 2 };
 enum { DLP = 0, SLP = 1, SLPN = 2, DLPN = 3 };
 enum {
-    NV = 36,                                        // nodes, columns of the fit and modes
-    NMID = 654,                                     // nodes of the six mid rules, the patch's own first
-    NE = 24,                                        // edge nodes
+    NV = ORDER * (ORDER + 1) / 2,                   // nodes, columns of the fit and modes
+    NQ = ORDER == 4 ? 15 : NV,                      // what the finer nodes come from: at order 4 the nodes and 5 bubbles
+    OWN = ORDER == 4 ? 0 : NV,                      // the patch's own nodes, first of the finer ones
+    NE = 3 * ORDER,                                 // edge nodes
+    NG = 8,                                         // nodes of an edge for the weights: at order 4 the fit has four
     BLOCK = 36,                                     // consecutive targets in one ball
     TOP = LAYER == SLP ? 8 : 7,                     // degree of the fields at the edges
     NS = (TOP + 1) * (TOP + 1),
@@ -50,10 +60,12 @@ enum {
     NC = K * (NB + NE) + (LAYER == DLPN ? 4 * NE : 0), // coefficients of a mode
     // What the mid sums take to a rule's nodes, in float4: see nodal.
     PARTS = EQUATION == STOKES ? 2 + DOUBLE : EQUATION == HELMHOLTZ || DOUBLE ? 2 : 1,
+    FIELDS = ORDER == 8 ? PARTS : EQUATION == STOKES ? 3 : 2, // and what is interpolated: at order 4 always with the normal
     TERMS = 10
 };
 
 // As launch.h has them.
+#if ORDER == 8
 struct Patch {
     float m[3][3], m_lo[3][3], c[3], c_lo[3];       // local x = m (x - c), the rows of m
     float alpha, orientation;                       // sign of the edges' winding against the normals
@@ -64,15 +76,22 @@ struct Patch {
     float y[NE][3], y_lo[NE][3], dy[NE][3];         // edges 3->1, 1->2, 2->3
     float edge[3][8][3], edge_lo[3][8][3];          // their powers of t
 };
-struct Tables {
+#endif
+struct Tables {                                     // sized for order 8. Order 4 fills the corners of the arrays
+    int first[6], last[6];                          // the finer nodes of a level, from first to last - 1. The last level ends them
     float t[8], t_lo[8], w[8], lambda[8], leg[8][8]; // Gauss-Legendre, barycentric weights, (k+1/2) P_k(t_i) w_i
     float cut[6], over[6], surface[6];              // see classify
     float ellipse[2];                               // inverse squares of the axes of the swap's ellipse
-    float mode[NV][NV], to_mode[NV][NV];            // [mode][node] values, [node][mode] coefficients of a node
-    float du[NV][NV], dv[NV][NV], edge[NE][NV];     // [to][from] of a patch's nodes: derivatives, values at the edges
+    float mode[36][36], to_mode[36][36];            // [mode][node] values, [node][mode] coefficients of a node
+    float du[36][36], dv[36][36], edge[24][36];     // [to][from] of a patch's nodes: derivatives, values at the edges
     float power[8][8];                              // [k][node] the coefficient of t^k on an edge
     float wave[2], wave2, series[5][TERMS][2];      // wavenumber, its |k|^2 and the series of phase
     int terms;
+    float panel[80][2], cubic[88][4];               // order 4: nodes and weights of the levels 0 to 3 of an edge, and there and
+                                                    // at the NG nodes the cubics that are 1 at one of its four nodes
+    float harmonic[64][4];                          // and the rows that take a fit to its harmonic fields, with the places
+    int place[64][4];                               // of their terms, from 0
+    float hermite[15][30], foci[6][10], curvature[3][10], misfit; // and what nodal and classify of vr4.metal take from the nodes
 };
 struct Call {                                       // of the merged kernels
     int targets, blocks;                            // of route

@@ -32,6 +32,8 @@ typedef struct rrq8_metal_sources {
     double margin;                       /* scales the distance of the rules' cuts from the patch: more is more
                                             accurate and slower, 0 for 1 */
     double zk[2];                        /* the Helmholtz wavenumber, real and imaginary part */
+    const double *rts, *rps;             /* (3,10,P) dx/du and dx/dv: order 4, for steps 1 to 8, with 10 nodes above and 4
+                                            on an edge. NULL for order 8 */
 } rrq8_metal_sources;
 
 typedef struct rrq8_metal_targets {
@@ -65,7 +67,7 @@ int rrq8_metal_apply_c32(rrq8_metal_plan *plan, const float *sigma, float *u);
 
 /* A group's inputs for the steps one by one, copied to the GPU, and the result copied back. address has the device arrays
    start(2,m), the patch of each target and its number, tx(3,m,2), high and low parts, tnx(3,m), self(m) and hself(m), the
-   patches, each in its own frame, and sigma(nin,36,P). -1 for a patch that is degenerate or not finite, -100 for one too
+   patches, each in its own frame, and sigma(nin,36,P), or (nin,10,P) at order 4. -1 for a patch that is degenerate or not finite, -100 for one too
    bent, as above, -4 without a GPU. */
 int rrq8_metal_copy_in_r32(const rrq8_metal_sources *sources, const rrq8_metal_tables *tables, const int64_t *local_start,
                            int64_t m, const double *tx, const double *tnx, const int *self, const int *hself, int nin,

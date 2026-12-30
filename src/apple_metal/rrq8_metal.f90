@@ -27,12 +27,18 @@ module rrq8_metal
     type(c_ptr) :: ball=c_null_ptr            ! (4,P) center and r2, null for 2.5 sqrt(area)
     real(c_double) :: margin=0                ! 0 for 1
     complex(c_double_complex) :: zk=0         ! the Helmholtz wavenumber
+    type(c_ptr) :: rts=c_null_ptr, rps=c_null_ptr ! order 4 alone
   end type
   type, bind(C) :: rrq8_metal_tables
     type(c_ptr) :: mid_interp=c_null_ptr, mid_weights=c_null_ptr
     type(c_ptr) :: gl=c_null_ptr, wgl=c_null_ptr, leg=c_null_ptr
     type(c_ptr) :: koorn_v=c_null_ptr, koorn_u=c_null_ptr
     type(c_ptr) :: koorn_du=c_null_ptr, koorn_dv=c_null_ptr, edge_interp=c_null_ptr
+    type(c_ptr) :: first=c_null_ptr, last=c_null_ptr, shift=c_null_ptr, rho_off=c_null_ptr, rho=c_null_ptr ! from here on order 4 alone
+    type(c_ptr) :: hermite=c_null_ptr, foci=c_null_ptr, curvature=c_null_ptr, cubic=c_null_ptr
+    type(c_ptr) :: gl4=c_null_ptr, hermite8=c_null_ptr, panel=c_null_ptr, wparam=c_null_ptr, weights=c_null_ptr
+    type(c_ptr) :: harmonic_value=c_null_ptr, harmonic_index=c_null_ptr
+    integer(c_int) :: rows=0
   end type
   type, bind(C) :: rrq8_metal_targets
     integer(c_int) :: targets=0

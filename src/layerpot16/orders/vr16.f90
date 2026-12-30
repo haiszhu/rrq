@@ -261,7 +261,7 @@ module lp16_kernels_mod
     end function
   end interface
 contains
-  ! One level's sum over its n nodes, pot(:,i) = sum_j K(tx(:,i)-x_j) w_j rho_j for the nt targets i of ids. The kernels take
+  ! The sum over n nodes, pot(:,i) = pot(:,i) + sum_j K(tx(:,i)-x_j) w_j rho_j for the nt targets i of ids. The kernels take
   ! the targets and give the sums one after another.
   integer function lp16_direct(ikernel,zk,nv,nt,ids,tx,n,x,nx,w,nin,rho,nout,pot,tnx)
     integer, intent(in) :: ikernel,nv,nin,nout
@@ -301,45 +301,87 @@ contains
       case(13); lp16_direct=lp16_sto3dn_backend_r64(nt,t,a,n,x,nx,w,rho,ud=u)
       end select
       if(lp16_direct/=0)return
-      do k=1,nout                                     ! by rows: a column alone is a call of memcpy
-        pot(k,ids)=u(k,:)
+      do k=1,nout
+        pot(k,ids)=pot(k,ids)+u(k,:)
       end do
     end block
   end function
 
-  ! One batch of a level's rows, for the matrix: K w at the nodes x of rule r times the interpolation P from the patch's own, by the
-  ! even and odd halves of both. nc is the number of values at a target, 6 for a symmetric Stokes block, and half is for the products.
-  integer function lp16_paired_matrix(ikernel,zk,ref,r,nt,t,a,n,x,nx,w,nc,K,half,rows)
-    integer, intent(in) :: ikernel,r,nc
+  ! One batch of rows, for the matrix: K w at the nodes x of a rule times the interpolation P from the patch's own, by the even and odd
+  ! halves of both. A part of the rectangles' rules, after its first at nodes, goes to their 3 x 256 GL16 nodes in half, from GL24 by
+  ! ref%half in both directions as in step 1, and the product waits for the list's last part: done is .true. until then. nc is the
+  ! number of values at a target, 6 for a symmetric Stokes block, and half is for the products.
+  integer function lp16_paired_matrix(ikernel,zk,ref,rule,at,last,nt,t,a,n,x,nx,w,nc,K,half,rows,done)
+    integer, intent(in) :: ikernel,rule,at,nc
+    logical, intent(in) :: last
     complex(c_double_complex), intent(in) :: zk
     type(pg_tables), intent(in) :: ref
     integer(c_int64_t), intent(in) :: nt,n
     real(c_double), intent(in) :: t(3,nt),a(3,nt),x(3,n),nx(3,n),w(n)
-    real(c_double), intent(inout) :: K(nc*nt*n),half(nc*nt,ref%nv),rows(nc*nt,ref%nv)
-    integer :: j,m,ldp
+    real(c_double), intent(inout), target :: K(nc*nt,*),half(nc*nt,*)
+    real(c_double), intent(inout) :: rows(nc*nt,ref%nv)
+    logical, intent(inout) :: done
+    integer, parameter :: gl16=2                                    ! the rule of the 3 x 256 nodes
+    integer(c_int), target :: single(n)
+    integer(c_int), pointer, contiguous :: pa(:),pb(:)
+    real(c_double), pointer, contiguous :: Kw(:,:)
+    integer :: j,q,m,r,ldp,neven,nodd
+    logical :: whole
     external :: dgemm
     lp16_paired_matrix=1
+    done=.false.
     if(ref%nv/=136)return
-    associate(pa=>ref%pair_a(:,r),pb=>ref%pair_b(:,r),neven=>ref%neven(r),nodd=>ref%nodd(r),pa0=>ref%pair_a(:,0),pb0=>ref%pair_b(:,0))
+    r=rule; neven=ref%neven(r); nodd=ref%nodd(r)
+    whole=neven+nodd==n
+    Kw=>K(:,:n)
+    if(whole)then
+      pa=>ref%pair_a(:,r); pb=>ref%pair_b(:,r)
+    else
+      single=[(j,j=1,int(n))]; pa=>single; pb=>single; neven=int(n); nodd=0
+      if(r==gl16)Kw=>half(:,at+1:at+int(n))
+    end if
     select case(ikernel)
-    case(1); lp16_paired_matrix=lp16_lap3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
-    case(2); lp16_paired_matrix=lp16_lap3dslpn_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
-    case(3); lp16_paired_matrix=lp16_lap3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
-    case(4); lp16_paired_matrix=lp16_lap3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
-    case(5); lp16_paired_matrix=lp16_lap3ddlpnn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
-    case(6); lp16_paired_matrix=lp16_helm3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,zk,pa,pb,neven,nodd,K)
-    case(7); lp16_paired_matrix=lp16_helm3dslp_paired_matrix_r64(nt,t,n,x,w,zk,pa,pb,neven,nodd,K)
-    case(8); lp16_paired_matrix=lp16_helm3dslpn_paired_matrix_r64(nt,t,n,x,w,zk,pa,pb,neven,nodd,K)
-    case(9); lp16_paired_matrix=lp16_helm3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,zk,pa,pb,neven,nodd,K)
-    case(10); lp16_paired_matrix=lp16_sto3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,K)
-    case(11); lp16_paired_matrix=lp16_sto3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,K)
-    case(12); lp16_paired_matrix=lp16_sto3dslpn_paired_matrix_r64(nt,t,a,n,x,w,pa,pb,neven,nodd,K)
-    case(13); lp16_paired_matrix=lp16_sto3ddlpn_paired_matrix_r64(nt,t,a,n,x,nx,w,pa,pb,neven,nodd,K)
+    case(1); lp16_paired_matrix=lp16_lap3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,Kw)
+    case(2); lp16_paired_matrix=lp16_lap3dslpn_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,Kw)
+    case(3); lp16_paired_matrix=lp16_lap3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,Kw)
+    case(4); lp16_paired_matrix=lp16_lap3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,Kw)
+    case(5); lp16_paired_matrix=lp16_lap3ddlpnn_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,Kw)
+    case(6); lp16_paired_matrix=lp16_helm3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,zk,pa,pb,neven,nodd,Kw)
+    case(7); lp16_paired_matrix=lp16_helm3dslp_paired_matrix_r64(nt,t,n,x,w,zk,pa,pb,neven,nodd,Kw)
+    case(8); lp16_paired_matrix=lp16_helm3dslpn_paired_matrix_r64(nt,t,n,x,w,zk,pa,pb,neven,nodd,Kw)
+    case(9); lp16_paired_matrix=lp16_helm3ddlpn_paired_matrix_r64(nt,t,n,x,nx,w,zk,pa,pb,neven,nodd,Kw)
+    case(10); lp16_paired_matrix=lp16_sto3ddlp_paired_matrix_r64(nt,t,n,x,nx,w,pa,pb,neven,nodd,Kw)
+    case(11); lp16_paired_matrix=lp16_sto3dslp_paired_matrix_r64(nt,t,n,x,w,pa,pb,neven,nodd,Kw)
+    case(12); lp16_paired_matrix=lp16_sto3dslpn_paired_matrix_r64(nt,t,a,n,x,w,pa,pb,neven,nodd,Kw)
+    case(13); lp16_paired_matrix=lp16_sto3ddlpn_paired_matrix_r64(nt,t,a,n,x,nx,w,pa,pb,neven,nodd,Kw)
     end select
     if(lp16_paired_matrix/=0)return
-    m=int(nc*nt); ldp=size(ref%p_even,1)
+    m=int(nc*nt)
+    if(.not.whole)then
+      if(r/=gl16)then
+        do q=0,int(n)/576-1
+          call dgemm('N','N',24*m,16,24,1._c_double,K(1,576*q+1),24*m,ref%half(1,1),24,0._c_double,half(1,769),24*m)
+          do j=0,15
+            call dgemm('N','N',m,16,24,1._c_double,half(1,769+24*j),m,ref%half(1,1),24,0._c_double,half(1,at/576*256+256*q+16*j+1),m)
+          end do
+        end do
+      end if
+      done=.not.last
+      if(done)return
+      r=gl16; neven=ref%neven(r); nodd=ref%nodd(r)
+      pa=>ref%pair_a(:,r); pb=>ref%pair_b(:,r)
+      do j=1,nodd
+        K(:,j)=half(:,pa(j))+half(:,pb(j))
+        K(:,neven+j)=half(:,pa(j))-half(:,pb(j))
+      end do
+      do j=nodd+1,neven
+        K(:,j)=half(:,pa(j))
+      end do
+    end if
+    ldp=size(ref%p_even,1)
     call dgemm('N','N',m,72,neven,1._c_double,K,m,ref%p_even(1,1,r),ldp,0._c_double,half,m)
-    call dgemm('N','N',m,64,nodd,1._c_double,K(1+m*neven),m,ref%p_odd(1,1,r),ldp,0._c_double,half(1,73),m)
+    call dgemm('N','N',m,64,nodd,1._c_double,K(1,neven+1),m,ref%p_odd(1,1,r),ldp,0._c_double,half(1,73),m)
+    associate(pa0=>ref%pair_a(:,0),pb0=>ref%pair_b(:,0))
     do j=1,64
       rows(:,pa0(j))=half(:,j)+half(:,72+j)
       rows(:,pb0(j))=half(:,j)-half(:,72+j)
