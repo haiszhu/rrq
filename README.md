@@ -55,18 +55,16 @@ kdtree_compile
 Development is ongoing and the wish-list kernels will certainly be implemented if they can be done.
 
 There are three main components, and I would appreciate help on any of them: kernel-splitting, line quadrature, and quaternion approximation. Each component has been broken down into smaller modules to improve readability, 
-simplify algorithm, and implementation optimization (mostly with LLM assistance).
+simplify algorithm, and help implementation optimization (mostly with LLM assistance).
 
-The underlying ideas are largely intuitive, but the implementation details can be a bit involved unfortunately. Some rely on established literature, some introduce new ingredients, some are not used off the shelf but adapted to the specific needs of rrq, and a few still require fixes, which are planned. For example, the local-to-local translation operator is adapted from [FMM3D](https://github.com/flatironinstitute/FMM3D), and the singularity-swap line quadrature is adaptived from the [linequad](https://github.com/ludvigak/linequad).
+The underlying ideas are largely intuitive, but the implementation details can be a bit involved unfortunately. Some rely on established literature, some introduce new ingredients, some are not used off the shelf but adapted to the specific needs of rrq, and a few still require fixes (done, non-adaptive now), which are planned. For example, the local-to-local translation operator is adapted from [FMM3D](https://github.com/flatironinstitute/FMM3D), and the singularity-swap line quadrature is adapted from the [linequad](https://github.com/ludvigak/linequad).
 
 ## To do list
 
-- [x] solid angle fix
+- [x] solid angle fix (no need for adaptive integration, which allows better performance scaling for lower order)
 - [x] Helmholtz16
 - [x] Stokes16..
-- [ ] rrq4 and rrq8
-* (to do) check, and move all line quadrature to LQ submodule, move all quaternion approximation and locloc related to QA
-* (to do) quaternion approximation on curved element (thm)
-* (to do) laplace slpn, dlpn, maybe (no legacy code available...) slpnn, dlpnn 
-* (to do) helmholtz slpn + dlpn
-* (to do) stokes (no legacy code available...) slpn, dlp, dlpn...
+- [x] rrq4, rrq8, and rrq16
+- [ ] quaternion approximation on curved element (thm)
+- [ ] QA submodule redo
+- [ ] define operators and naive auto generated code for clarity and validation
